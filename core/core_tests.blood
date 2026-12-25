@@ -211,3 +211,20 @@ test "native sfz parser handles pitch names, control/group inheritance, and mult
     let sfz = "<control>\ndefault_path=samples/\n<global>\nloop_mode=one_shot\nampeg_release=0.08\n<group> key=c2 // Metal Kick\n<region> lovel=0 hivel=63 sample=kick soft.wav\n<region> lovel=64 hivel=127 sample=kick hard.wav\n<group> lokey=d2 hikey=d2\n<region> sample=snare_slam.wav volume=2.5\n"
     assert(parse_sfz_region_count(sfz) == 3u64)
 }
+
+test "pure-blood FIPS 180-4 sha256 matches official NIST test vectors and curated pack manifest is pinned" {
+    assert(sha256_hex(std.bytes.of_str("").view_of()) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assert(sha256_hex(std.bytes.of_str("abc").view_of()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    let packs = curated_sound_packs()
+    assert(packs.len() >= 8u64)
+    let verified_cnt: u64 = 0u64
+    for pk in packs {
+        assert(pk.page_url.starts_with("https://"))
+        if pk.is_direct_verified() {
+            assert(pk.download_url.starts_with("https://codeload.github.com/"))
+            assert(pk.sha256.len() == 64u64)
+            verified_cnt += 1u64
+        }
+    }
+    assert(verified_cnt >= 5u64)
+}

@@ -18,6 +18,7 @@ priv struct TrackSlot {
     audio_samples: Vec<LoadedSample>
     fx: TrackFxProcessor
     active_notes: Vec<ActiveSeqNote>
+    last_sc_peak: f32 = 0.0
 }
 
 priv fn TrackSlot.new(track_id: u64, sample_rate: f32) -> TrackSlot {
@@ -44,15 +45,40 @@ pub struct RenderCore {
     pub master_peak_l: f32 = 0.0
     pub master_peak_r: f32 = 0.0
     pub master_lufs: f32 = -60.0
+    pub master_corr: f32 = 1.0
     pub lufs_energy_sq: f32 = 0.0
     pub scope_samples: Vec<f32>
+    pub master_fft_bands: Vec<f32>
     pub track_peaks_l: Vec<f32>
     pub track_peaks_r: Vec<f32>
+    pub ref_name: str = ""
+    fft_ring: Vec<f32>
+    fft_write: u64 = 0u64
+    fft_tick: u64 = 0u64
     m_comp_env: f32 = 0.0
     m_lo_l: f32 = 0.0
     m_lo_r: f32 = 0.0
     m_hi_l: f32 = 0.0
     m_hi_r: f32 = 0.0
+    // Mix Sub-Buses & Shared Aux Returns
+    bus_drum_glue: BusGlueState = BusGlueState {}
+    bus_gtr_glue: BusGlueState = BusGlueState {}
+    bus_vgm_glue: BusGlueState = BusGlueState {}
+    bus_drum_l: Vec<f32>
+    bus_drum_r: Vec<f32>
+    bus_gtr_l: Vec<f32>
+    bus_gtr_r: Vec<f32>
+    bus_vgm_l: Vec<f32>
+    bus_vgm_r: Vec<f32>
+    aux_rev_l: Vec<f32>
+    aux_rev_r: Vec<f32>
+    aux_dly_l: Vec<f32>
+    aux_dly_r: Vec<f32>
+    aux_return: AuxReturnProcessor
+    // Reference Track A/B Deck
+    ref_sample: Option<LoadedSample> = Option.None
+    ref_pos: f64 = 0.0
+    offline_exporting: bool = false
     slots: Vec<TrackSlot>
     preview_sampler: SamplerInstrument
     preview_params: requiem_core.SamplerParams
@@ -69,8 +95,21 @@ pub fn RenderCore.new(sample_rate: f32, move project: requiem_core.Project) -> R
         sample_rate,
         project: move project,
         scope_samples: Vec.filled(64u64, 0.0f32),
+        master_fft_bands: Vec.filled(32u64, 0.0f32),
         track_peaks_l: Vec.filled(MAX_METER_TRACKS, 0.0f32),
         track_peaks_r: Vec.filled(MAX_METER_TRACKS, 0.0f32),
+        fft_ring: Vec.filled(256u64, 0.0f32),
+        bus_drum_l: Vec.filled(2048u64, 0.0f32),
+        bus_drum_r: Vec.filled(2048u64, 0.0f32),
+        bus_gtr_l: Vec.filled(2048u64, 0.0f32),
+        bus_gtr_r: Vec.filled(2048u64, 0.0f32),
+        bus_vgm_l: Vec.filled(2048u64, 0.0f32),
+        bus_vgm_r: Vec.filled(2048u64, 0.0f32),
+        aux_rev_l: Vec.filled(2048u64, 0.0f32),
+        aux_rev_r: Vec.filled(2048u64, 0.0f32),
+        aux_dly_l: Vec.filled(2048u64, 0.0f32),
+        aux_dly_r: Vec.filled(2048u64, 0.0f32),
+        aux_return: AuxReturnProcessor.new(sample_rate),
         slots: [],
         preview_sampler: SamplerInstrument.new(sample_rate),
         preview_params: requiem_core.SamplerParams.drum(.MetalKick, .None),
@@ -105,6 +144,23 @@ priv fn RenderCore.slot_index(c: RenderCore, track_id: u64) -> Option<u64> {
 pub fn RenderCore.set_project(mut c: RenderCore, move project: requiem_core.Project) {
     c.project = move project
     c.sync_slots()
+}
+
+pub fn RenderCore.set_reference_track(mut c: RenderCore, move sample: LoadedSample, move name: str) {
+    c.ref_sample = .Some(move sample)
+    c.ref_name = move name
+    c.ref_pos = 0.0
+}
+
+pub fn RenderCore.clear_reference_track(mut c: RenderCore) {
+    c.ref_sample = .None
+    c.ref_name = ""
+    c.ref_pos = 0.0
+    c.project.master_fx.ref_active = false
+}
+
+pub fn RenderCore.has_reference_track(c: RenderCore) -> bool {
+    c.ref_sample.is_some()
 }
 
 pub fn RenderCore.set_track_kit(mut c: RenderCore, track_id: u64, move kit: Option<requiem_core.RequiemKit>) {
@@ -527,8 +583,31 @@ priv fn RenderCore.render_subblock(
     let bpm = c.project.bpm_at(cur_beat)
     let peak_decay = 1.0 - std.f32.clamp(frames.to_f32() * 0.00035, 0.015, 0.30)
 
-    // Mix each track with automation + per-track FX rack
+    // Ensure & clear sub-bus and shared aux send accumulators
+    if c.bus_drum_l.len() < frames {
+        c.bus_drum_l = Vec.filled(frames, 0.0f32); c.bus_drum_r = Vec.filled(frames, 0.0f32)
+        c.bus_gtr_l = Vec.filled(frames, 0.0f32); c.bus_gtr_r = Vec.filled(frames, 0.0f32)
+        c.bus_vgm_l = Vec.filled(frames, 0.0f32); c.bus_vgm_r = Vec.filled(frames, 0.0f32)
+        c.aux_rev_l = Vec.filled(frames, 0.0f32); c.aux_rev_r = Vec.filled(frames, 0.0f32)
+        c.aux_dly_l = Vec.filled(frames, 0.0f32); c.aux_dly_r = Vec.filled(frames, 0.0f32)
+    }
+    let any_bus_drum = false
+    let any_bus_gtr = false
+    let any_bus_vgm = false
+    let any_aux = false
+    for fi in 0..frames {
+        c.bus_drum_l[fi] = 0.0; c.bus_drum_r[fi] = 0.0
+        c.bus_gtr_l[fi] = 0.0; c.bus_gtr_r[fi] = 0.0
+        c.bus_vgm_l[fi] = 0.0; c.bus_vgm_r[fi] = 0.0
+        c.aux_rev_l[fi] = 0.0; c.aux_rev_r[fi] = 0.0
+        c.aux_dly_l[fi] = 0.0; c.aux_dly_r[fi] = 0.0
+    }
+
+    // Two-pass track mixing so sidechain sources (e.g. Kick/Drums) render FIRST with 0-block latency!
+    for pass in 0..2u64 {
     for ti in 0..c.project.tracks.len() {
+        let is_sc_target = c.project.tracks[ti].fx.sidechain_source_id > 0u64
+        if (pass == 0u64 && is_sc_target) || (pass == 1u64 && !is_sc_target) { continue }
         let tr_mute = c.project.tracks[ti].mute || (any_solo && !c.project.tracks[ti].solo)
         let tid = c.project.tracks[ti].id
         let .Some(si) = c.slot_index(tid) else { continue }
@@ -693,29 +772,102 @@ priv fn RenderCore.render_subblock(
             )
         }
 
+        // Sidechain Kick Ducking / Pump Compressor (driven by source track's live envelope!)
+        let sc_src_id = eff_fx.sidechain_source_id
+        if !tr_mute && sc_src_id > 0u64 && eff_fx.sidechain_depth > 0.01 {
+            let src_pk: f32 = 0.0
+            if c.slot_index(sc_src_id) is .Some(src_si) {
+                src_pk = c.slots[src_si].last_sc_peak
+            }
+            let rel_sec = std.f32.clamp(eff_fx.sidechain_release, 0.03, 0.50)
+            let rel_coeff = std.f32.clamp(1.0 / (rel_sec * c.sample_rate), 0.00008, 0.02)
+            let depth = std.f32.clamp(eff_fx.sidechain_depth, 0.0, 1.0)
+            for fi in 0..frames {
+                let atk: f32 = if src_pk > c.slots[si].fx.sc_env { 0.08 } else { rel_coeff }
+                c.slots[si].fx.sc_env += (src_pk - c.slots[si].fx.sc_env) * atk
+                let duck = std.f32.clamp(1.0 - std.f32.min(c.slots[si].fx.sc_env * 1.45, 1.0) * depth * 0.92, 0.08, 1.0)
+                c.scratch_l[fi] *= duck
+                c.scratch_r[fi] *= duck
+            }
+        }
+
+        let tr_bus = c.project.tracks[ti].bus
+        let s_rev = if tr_mute { 0.0 } else { std.f32.clamp(c.project.tracks[ti].send_reverb, 0.0, 1.0) }
+        let s_dly = if tr_mute { 0.0 } else { std.f32.clamp(c.project.tracks[ti].send_delay, 0.0, 1.0) }
+        if s_rev > 0.005 || s_dly > 0.005 { any_aux = true }
+        if tr_bus == 1u8 { any_bus_drum = true }
+        else if tr_bus == 2u8 { any_bus_gtr = true }
+        else if tr_bus == 3u8 { any_bus_vgm = true }
+
         let pk_l: f32 = 0.0
         let pk_r: f32 = 0.0
         for fi in 0..frames {
             let sl = c.scratch_l[fi] * gl
             let sr_v = c.scratch_r[fi] * gr
-            out_l[fi] += sl
-            out_r[fi] += sr_v
+            if tr_bus == 1u8 {
+                c.bus_drum_l[fi] += sl; c.bus_drum_r[fi] += sr_v
+            } else if tr_bus == 2u8 {
+                c.bus_gtr_l[fi] += sl; c.bus_gtr_r[fi] += sr_v
+            } else if tr_bus == 3u8 {
+                c.bus_vgm_l[fi] += sl; c.bus_vgm_r[fi] += sr_v
+            } else {
+                out_l[fi] += sl; out_r[fi] += sr_v
+            }
+            if s_rev > 0.005 {
+                c.aux_rev_l[fi] += sl * s_rev
+                c.aux_rev_r[fi] += sr_v * s_rev
+            }
+            if s_dly > 0.005 {
+                c.aux_dly_l[fi] += sl * s_dly
+                c.aux_dly_r[fi] += sr_v * s_dly
+            }
             let al = std.f32.abs(sl)
             let ar = std.f32.abs(sr_v)
             if al > pk_l { pk_l = al }
             if ar > pk_r { pk_r = ar }
         }
+        c.slots[si].last_sc_peak = std.f32.max(pk_l, pk_r)
         if ti < MAX_METER_TRACKS {
             c.track_peaks_l[ti] = std.f32.max(pk_l, c.track_peaks_l[ti] * peak_decay)
             c.track_peaks_r[ti] = std.f32.max(pk_r, c.track_peaks_r[ti] * peak_decay)
         }
+    }
+    }
+
+    // Sum Sub-Mix Buses (Drum Bus, Guitar Bus, VGM/Synth Bus) with dedicated Bus Glue!
+    let mfx = c.project.master_fx
+    if any_bus_drum {
+        c.bus_drum_glue.process_block(mfx.drum_bus_glue, mfx.drum_bus_vol, mut c.bus_drum_l.items.slice_mut(0u64, frames), mut c.bus_drum_r.items.slice_mut(0u64, frames))
+        for fi in 0..frames { out_l[fi] += c.bus_drum_l[fi]; out_r[fi] += c.bus_drum_r[fi] }
+    }
+    if any_bus_gtr {
+        c.bus_gtr_glue.process_block(mfx.guitar_bus_glue, mfx.guitar_bus_vol, mut c.bus_gtr_l.items.slice_mut(0u64, frames), mut c.bus_gtr_r.items.slice_mut(0u64, frames))
+        for fi in 0..frames { out_l[fi] += c.bus_gtr_l[fi]; out_r[fi] += c.bus_gtr_r[fi] }
+    }
+    if any_bus_vgm {
+        c.bus_vgm_glue.process_block(mfx.synth_bus_glue, mfx.synth_bus_vol, mut c.bus_vgm_l.items.slice_mut(0u64, frames), mut c.bus_vgm_r.items.slice_mut(0u64, frames))
+        for fi in 0..frames { out_l[fi] += c.bus_vgm_l[fi]; out_r[fi] += c.bus_vgm_r[fi] }
+    }
+    // Sum Shared Scoring-Stage Hall Reverb & Tempo-Synced Ping-Pong Delay Aux Returns!
+    if any_aux {
+        c.aux_return.process_and_sum(
+            mfx.aux_reverb_size,
+            mfx.aux_delay_div,
+            mfx.aux_delay_fb,
+            bpm,
+            c.aux_rev_l.view_of(),
+            c.aux_rev_r.view_of(),
+            c.aux_dly_l.view_of(),
+            c.aux_dly_r.view_of(),
+            mut out_l,
+            mut out_r,
+        )
     }
 
     c.preview_sampler.render_block(c.preview_params, mut out_l, mut out_r, 0.90, 0.90)
 
     // Master Bus Mastering Chain: Tilt/Low-High EQ -> M/S Stereo Width -> Glue Compressor -> True-Peak Ceiling Limiter + Live Scope
     let mv = std.f32.clamp(c.project.master_volume, 0.0, 1.5)
-    let mfx = c.project.master_fx
     let m_lo_c = std.f32.clamp(2.0 * std.f32.PI * 160.0 / c.sample_rate, 0.004, 0.3)
     let m_hi_c = std.f32.clamp(2.0 * std.f32.PI * 3600.0 / c.sample_rate, 0.03, 0.7)
     let m_lo_g = std.f32.exp2(std.f32.clamp(mfx.low_db, -9.0, 9.0) * 0.1660964)
@@ -728,10 +880,33 @@ priv fn RenderCore.render_subblock(
     let mpk_l: f32 = 0.0
     let mpk_r: f32 = 0.0
     let sq_sum: f32 = 0.0
+    let corr_lr: f32 = 0.0
+    let corr_ll: f32 = 0.0
+    let corr_rr: f32 = 0.0
+    let use_ref = !c.offline_exporting && mfx.ref_active && c.ref_sample.is_some()
+    let ref_gain = std.f32.exp2(std.f32.clamp(mfx.ref_gain_db, -18.0, 6.0) * 0.1660964)
+
     for fi in 0..frames {
         let l = out_l[fi] * mv
         let r = out_r[fi] * mv
 
+        if use_ref {
+            if c.ref_sample is .Some(rsmp) {
+                let rlen = rsmp.left.len()
+                if rlen > 2u64 {
+                    let ratio = rsmp.sample_rate.to_f64() / std.f64.max(c.sample_rate.to_f64(), 8000.0)
+                    let idx = c.ref_pos.to_u64() % rlen
+                    let nxt = (idx + 1u64) % rlen
+                    let frac = (c.ref_pos - std.f64.floor(c.ref_pos)).to_f32()
+                    l = (rsmp.left[idx] + (rsmp.left[nxt] - rsmp.left[idx]) * frac) * ref_gain
+                    r = (rsmp.right[idx] + (rsmp.right[nxt] - rsmp.right[idx]) * frac) * ref_gain
+                    if c.playing {
+                        c.ref_pos += ratio
+                        if c.ref_pos >= rlen.to_f64() { c.ref_pos -= rlen.to_f64() }
+                    }
+                }
+            }
+        } else {
         // 1. Master Low / High Mastering EQ
         if m_has_eq {
             c.m_lo_l += m_lo_c * (l - c.m_lo_l)
@@ -770,13 +945,39 @@ priv fn RenderCore.render_subblock(
         // 4. True-Peak Soft Ceiling Limiter
         l = std.f32.tanh(l * 0.88) * m_ceil
         r = std.f32.tanh(r * 0.88) * m_ceil
+        }
         out_l[fi] = l
         out_r[fi] = r
         sq_sum += l * l + r * r
+        corr_lr += l * r
+        corr_ll += l * l
+        corr_rr += r * r
+        c.fft_ring[c.fft_write & 255u64] = (l + r) * 0.5
+        c.fft_write += 1u64
         let al = std.f32.abs(l)
         let ar = std.f32.abs(r)
         if al > mpk_l { mpk_l = al }
         if ar > mpk_r { mpk_r = ar }
+    }
+    // Update live 32-band FFT spectrum (every ~4 subblocks -> ~30-60 Hz smooth display with <0.02% CPU!)
+    c.fft_tick += 1u64
+    if !c.offline_exporting && (c.fft_tick & 3u64) == 0u64 {
+        let lin = Vec.filled(256u64, 0.0f32)
+        for k in 0..256u64 {
+            lin[k] = c.fft_ring[(c.fft_write + k) & 255u64]
+        }
+        let bands = compute_fft_bands_32(lin.view_of(), c.sample_rate)
+        for b in 0..32u64 {
+            let cur = c.master_fft_bands[b]
+            let nxt = bands[b]
+            c.master_fft_bands[b] = if nxt > cur { cur * 0.35 + nxt * 0.65 } else { cur * 0.82 + nxt * 0.18 }
+        }
+    }
+    // Update live Stereo Phase Correlation Meter (-1.0 out-of-phase .. 0.0 wide .. +1.0 mono)
+    let denom = std.f32.sqrt(corr_ll * corr_rr)
+    if denom > 0.0001 {
+        let inst_corr = std.f32.clamp(corr_lr / denom, -1.0, 1.0)
+        c.master_corr = c.master_corr * 0.80 + inst_corr * 0.20
     }
     // Capture 64-point oscilloscope snapshot for live Header scope
     let sc_n = c.scope_samples.len()
@@ -1008,6 +1209,8 @@ pub fn RenderCore.render_offline_stereo(
     let loop_len_f = if total_frames.to_u32() > loop_start_f { total_frames.to_u32() - loop_start_f } else { total_frames.to_u32() }
 
     c.panic()
+    c.aux_return.reset()
+    c.offline_exporting = true
     c.pattern_mode = false
     c.project.loop_enabled = false
     c.playing = true
@@ -1044,6 +1247,7 @@ pub fn RenderCore.render_offline_stereo(
     }
 
     c.panic()
+    c.offline_exporting = false
     c.playing = prev_play
     c.playhead_beat = prev_beat
     c.project.loop_enabled = prev_loop

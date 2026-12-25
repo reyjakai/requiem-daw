@@ -25,6 +25,11 @@ pub extern service NativeSys {
     fn nam_unload(handle: i32) = "req_nam_unload"
     fn nam_unload_all() = "req_nam_unload_all"
     fn nam_process(handle: i32, mut buf_l: [f32], mut buf_r: [f32]) -> i32 = "req_nam_process"
+    fn pack_start_download(url: [u8], dest: [u8], sha: [u8]) -> i32 = "req_pack_start_download"
+    fn pack_poll_status(mut out_pct: [i32], mut out_msg: [u8]) -> i32 = "req_pack_poll_status"
+    fn pack_reset_status() = "req_pack_reset_status"
+    fn open_url(url: [u8]) -> i32 = "req_open_url"
+    fn sha256_file(path: [u8], mut out_hex: [u8]) -> i32 = "req_sha256_file"
     fn transcode_audio(in_wav: [u8], out_path: [u8], fmt_kind: i32, sample_rate: u32, loop_start: u32, loop_len: u32) -> i32 = "req_transcode_audio"
     fn reveal_in_explorer(path: [u8]) -> i32 = "req_reveal_in_explorer"
     fn poll_right_click(mut out_xy: [f32]) -> i32 = "req_poll_right_click"
@@ -286,4 +291,39 @@ pub fn env_userprofile() -> Option<str> needs { NativeSys } {
     }
     let s = std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()]) catch { _ => "" }
     if s.is_empty() { .None } else { .Some(move s) }
+}
+
+pub fn pack_start_download(url: str, dest_dir: str, expected_sha256: str) -> bool needs { NativeSys } {
+    let ub = std.bytes.of_str(url)
+    let db = std.bytes.of_str(dest_dir)
+    let sb = std.bytes.of_str(expected_sha256)
+    NativeSys.pack_start_download(ub.view_of(), db.view_of(), sb.view_of()) != 0
+}
+
+pub fn pack_poll_status() -> (i32, i32, str) needs { NativeSys } {
+    let pct = Vec.filled(1u64, 0i32)
+    let msg = Vec.filled(256u64, 0u8)
+    let st = NativeSys.pack_poll_status(mut pct.items.slice_mut(0u64, 1u64), mut msg.items.slice_mut(0u64, 256u64))
+    let mlen: u64 = 0u64
+    while mlen < 256u64 && msg[mlen] != 0u8 { mlen += 1u64 }
+    let s = if mlen > 0u64 { std.text.from_utf8_slice(msg.view_of()[0u64..mlen]) catch { _ => "" } } else { "" }
+    (st, pct[0u64], move s)
+}
+
+pub fn pack_reset_status() needs { NativeSys } {
+    NativeSys.pack_reset_status()
+}
+
+pub fn open_https_url(url: str) -> bool needs { NativeSys } {
+    let ub = std.bytes.of_str(url)
+    NativeSys.open_url(ub.view_of()) != 0
+}
+
+pub fn sha256_file_hex(path: str) -> Option<str> needs { NativeSys } {
+    let pb = std.bytes.of_str(path)
+    let out = Vec.filled(64u64, 0u8)
+    let n = NativeSys.sha256_file(pb.view_of(), mut out.items.slice_mut(0u64, 64u64))
+    if n != 64 { return .None }
+    let s = std.text.from_utf8_slice(out.view_of()[0u64..64u64]) catch { _ => "" }
+    if s.len() == 64u64 { .Some(move s) } else { .None }
 }

@@ -68,6 +68,7 @@ pub fn draw_header(s: DawState, mut v: ui.View<Msg>) {
             v.button_styled("m_file", "File", if s.open_menu == .File { menu_act_st } else { menu_st }, .SetMenu { menu: .File })
             v.button_styled("m_add", "Add", if s.open_menu == .Add { menu_act_st } else { menu_st }, .SetMenu { menu: .Add })
             v.button_styled("m_view", "View", if s.open_menu == .View { menu_act_st } else { menu_st }, .SetMenu { menu: .View })
+            v.button_styled("m_packs", "Packs", if s.show_packs_modal { menu_act_st } else { menu_st }, .OpenPacksModal)
 
             // Transport Cluster (Play, Stop, Loop, Record, Typing Piano)
             v.row("transport", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
@@ -138,6 +139,7 @@ pub fn draw_open_menu(s: DawState, mut v: ui.View<Msg>) {
                 draw_pill(mut v, "f_mid", "Export MIDI...", false, c_crimson(), .ExportMidi)
                 draw_pill(mut v, "f_wav", "Export Audio...", true, c_crimson(), .OpenExportModal)
                 draw_pill(mut v, "f_stems", "Export Stems...", false, c_amber(), .ExportStems)
+                draw_pill(mut v, "f_packs", "Verified Free Packs...", false, c_emerald(), .OpenPacksModal)
                 draw_pill(mut v, "f_boss", "Boss Metal Demo", false, c_crimson(), .LoadBossMetal)
                 draw_pill(mut v, "f_cyber", "Cyberspace Demo", false, c_crimson(), .LoadCyberspace)
                 draw_pill(mut v, "f_close", "x", false, c_crimson(), .SetMenu { menu: .None })
@@ -486,15 +488,39 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
 
             if s.inspector_tab == .Master {
                 let mfx = s.core.project.master_fx
-                v.scroll("mfx_scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+                v.scroll("mfx_scroll", ui.Box { w: .Fill, h: .Fill, gap: 7.0 }) { mut v =>
                     v.text("mfx_h", "MASTER BUS MASTERING CHAIN", sec_st)
                     v.row("mfx_p", ui.Box { gap: 4.0 }) { mut v =>
                         draw_pill(mut v, "mp_met", "Metal Master", false, c_crimson_hi(), .ApplyMasterPreset { kind: .MetalMaster })
                         draw_pill(mut v, "mp_vgm", "VGM Arcade", false, c_amber(), .ApplyMasterPreset { kind: .VgmArcade })
                         draw_pill(mut v, "mp_cln", "Flat", false, c_emerald(), .ApplyMasterPreset { kind: .CleanFlat })
                     }
-                    v.text("mfx_sc_h", "LIVE MASTER WAVEFORM", sec_st)
-                    draw_mini_scope(mut v, "insp_scope", 244.0, 48.0, s.core.scope_samples.view_of())
+                    v.text("mfx_fft_h", "LIVE MASTER FFT SPECTRUM (30Hz - 18kHz)", sec_st)
+                    draw_fft_eq_graph(mut v, "mst_fft", 244.0, 62.0, s.core.master_fft_bands.view_of(), requiem_core.TrackFxParams {}, false) { _fx, _fy => .Noop }
+
+                    // Stereo Phase Correlation Meter (-1..+1) + LUFS
+                    v.row("mf_corr_r", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.text("cl", "PHASE CORR (-1 / +1)", sec_st)
+                        v.text("cv", "${fmt_f2(s.core.master_corr)} | ${fmt_f1(s.core.master_lufs)} LUFS", dim_st)
+                    }
+                    draw_phase_corr_meter(mut v, "mst_corr", 244.0, 12.0, s.core.master_corr)
+
+                    // Reference Track A/B Comparator
+                    v.text("ref_h", "REFERENCE TRACK A/B COMPARATOR", sec_st)
+                    v.row("ref_r1", ui.Box { gap: 4.0 }) { mut v =>
+                        draw_pill(mut v, "ref_ld", if s.core.has_reference_track() { "Ref: ${s.core.ref_name}" } else { "Load Ref (.wav)..." }, s.core.has_reference_track(), c_amber(), .LoadRefTrackDialog)
+                        draw_pill(mut v, "ref_ab", if mfx.ref_active { "A/B: REF" } else { "A/B: MIX" }, mfx.ref_active, c_crimson_hi(), .ToggleRefAB)
+                        if s.core.has_reference_track() {
+                            draw_pill(mut v, "ref_clr", "x", false, c_crimson(), .ClearRefTrack)
+                        }
+                    }
+                    if s.core.has_reference_track() {
+                        v.row("mf_rg", ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
+                            v.text("l", "Ref Trim", dim_st)
+                            draw_h_slider(mut v, "s", 118.0, (mfx.ref_gain_db + 18.0) / 24.0, c_amber()) { vn => .SetMasterParam { param: .RefGainDb, norm: vn } }
+                            v.text("v", "${fmt_f1(mfx.ref_gain_db)}dB", dim_st)
+                        }
+                    }
 
                     v.text("mfx_dyn", "SSL-STYLE GLUE & LIMITER", sec_st)
                     v.row("mf_gl", ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
@@ -525,22 +551,99 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                         v.text("v", "${(mfx.stereo_width * 100.0).to_u64()}%", dim_st)
                     }
 
-                    let lufs_st = v.style(ui.Style { color: .Some(c_emerald()), font: f_mono() })
-                    v.text("mf_lufs", "Momentary Loudness: ${fmt_f1(s.core.master_lufs)} LUFS", lufs_st)
-                    v.text("mf_tip", "Tip: 0% M/S Width checks mono compatibility for VGM & metal mixes!", dim_st)
+                    v.text("mfx_bus", "SUB-MIX BUSES (DRUM / GUITAR / VGM)", sec_st)
+                    v.row("mb_dg", ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
+                        v.text("l", "Drum Glue", dim_st)
+                        draw_h_slider(mut v, "s", 118.0, mfx.drum_bus_glue, c_emerald()) { vn => .SetMasterParam { param: .DrumBusGlue, norm: vn } }
+                        v.text("v", "${(mfx.drum_bus_glue * 100.0).to_u64()}%", dim_st)
+                    }
+                    v.row("mb_gg", ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
+                        v.text("l", "Guitar Glue", dim_st)
+                        draw_h_slider(mut v, "s", 118.0, mfx.guitar_bus_glue, c_crimson_hi()) { vn => .SetMasterParam { param: .GuitarBusGlue, norm: vn } }
+                        v.text("v", "${(mfx.guitar_bus_glue * 100.0).to_u64()}%", dim_st)
+                    }
+                    v.row("mb_vg", ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
+                        v.text("l", "VGM Glue", dim_st)
+                        draw_h_slider(mut v, "s", 118.0, mfx.synth_bus_glue, c_amber()) { vn => .SetMasterParam { param: .SynthBusGlue, norm: vn } }
+                        v.text("v", "${(mfx.synth_bus_glue * 100.0).to_u64()}%", dim_st)
+                    }
+
+                    let aux_div_lbl = match mfx.aux_delay_div { 0u8 => "1/8", 1u8 => "3/16.", 2u8 => "1/4", _ => "1/2" }
+                    v.row("mfx_aux_h", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.text("t", "SHARED AUX RETURNS", sec_st)
+                        draw_pill(mut v, "aux_dv", "Dly: ${aux_div_lbl}", false, c_amber(), .CycleAuxDelayDiv)
+                    }
+                    v.row("ma_rs", ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
+                        v.text("l", "Hall Size", dim_st)
+                        draw_h_slider(mut v, "s", 118.0, (mfx.aux_reverb_size - 0.2) / 0.8, c_emerald()) { vn => .SetMasterParam { param: .AuxRevSize, norm: vn } }
+                        v.text("v", fmt_f2(mfx.aux_reverb_size), dim_st)
+                    }
+                    v.row("ma_df", ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
+                        v.text("l", "Dly Fdbk", dim_st)
+                        draw_h_slider(mut v, "s", 118.0, mfx.aux_delay_fb / 0.84, c_amber()) { vn => .SetMasterParam { param: .AuxDlyFb, norm: vn } }
+                        v.text("v", fmt_f2(mfx.aux_delay_fb), dim_st)
+                    }
                 }
             } else if s.inspector_tab == .FxRack {
                 let fx = tr.fx
-                v.scroll("fx_scroll", ui.Box { w: .Fill, h: .Fill, gap: 7.0 }) { mut v =>
+                v.scroll("fx_scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
                     v.text("fx_p_lbl", "HOMEMADE FX PRESETS", sec_st)
                     v.row("fx_p1", ui.Box { gap: 4.0 }) { mut v =>
                         draw_pill(mut v, "fp_mr", "Metal Amp", false, c_crimson(), .ApplyFxPreset { kind: .MetalRhythm })
                         draw_pill(mut v, "fp_sh", "Shred", false, c_crimson(), .ApplyFxPreset { kind: .LeadShred })
-                        draw_pill(mut v, "fp_8b", "8-Bit", false, c_amber(), .ApplyFxPreset { kind: .BitCrusher8 })
+                        draw_pill(mut v, "fp_bg", "Bass Grit", false, c_amber(), .ApplyFxPreset { kind: .MetalBassGrit })
                     }
                     v.row("fx_p2", ui.Box { gap: 4.0 }) { mut v =>
-                        draw_pill(mut v, "fp_dr", "Metal Drums", false, c_emerald(), .ApplyFxPreset { kind: .MetalDrumBus })
-                        draw_pill(mut v, "fp_by", "Bypass All", false, c_crimson(), .ApplyFxPreset { kind: .BypassAll })
+                        draw_pill(mut v, "fp_dr", "Drums", false, c_emerald(), .ApplyFxPreset { kind: .MetalDrumBus })
+                        draw_pill(mut v, "fp_8b", "8-Bit", false, c_amber(), .ApplyFxPreset { kind: .BitCrusher8 })
+                        draw_pill(mut v, "fp_by", "Bypass", false, c_crimson(), .ApplyFxPreset { kind: .BypassAll })
+                    }
+
+                    // 0. Live FFT Spectrum + Interactive 4-Band Visual Parametric EQ Curve!
+                    v.text("eq_v_h", "LIVE FFT & 4-BAND PARAMETRIC EQ (DRAG)", sec_st)
+                    draw_fft_eq_graph(mut v, "fx_fft_eq", 244.0, 68.0, s.core.master_fft_bands.view_of(), fx, true) { fx_n, fy_n =>
+                        Msg.SetEqMidPoint { freq_norm: fx_n, gain_norm: fy_n }
+                    }
+                    v.row("eq_pr", ui.Box { gap: 3.0 }) { mut v =>
+                        draw_pill(mut v, "eq_gc", "Gtr Carve", false, c_crimson_hi(), .ApplyFxPreset { kind: .EqGuitarCarve })
+                        draw_pill(mut v, "eq_bp", "Bass Pkt", false, c_amber(), .ApplyFxPreset { kind: .EqBassPocket })
+                        draw_pill(mut v, "eq_vg", "VGM Air", false, c_emerald(), .ApplyFxPreset { kind: .EqVgmSparkle })
+                        draw_pill(mut v, "eq_fl", "Flat", false, c_crimson(), .ApplyFxPreset { kind: .EqFlat })
+                    }
+                    draw_fx_row(mut v, "fx_hp", "Low-Cut Hz", "${fx.eq_hpf_hz.to_u64()}", (fx.eq_hpf_hz - 20.0) / 280.0, c_crimson_hi(), .EqHpfHz)
+                    draw_fx_row(mut v, "fx_el", "Low dB", fmt_f1(fx.eq_low_db), (fx.eq_low_db + 12.0) / 24.0, c_text_pri(), .EqLow)
+                    let mf_norm = std.f32.clamp(std.f32.log2(std.f32.max(fx.eq_mid_freq, 180.0) / 180.0) / 5.05, 0.0, 1.0)
+                    draw_fx_row(mut v, "fx_mf", "Mid Hz", "${fx.eq_mid_freq.to_u64()}", mf_norm, c_amber(), .EqMidFreq)
+                    draw_fx_row(mut v, "fx_em", "Mid dB", fmt_f1(fx.eq_mid_db), (fx.eq_mid_db + 12.0) / 24.0, c_amber(), .EqMid)
+                    draw_fx_row(mut v, "fx_eh", "High dB", fmt_f1(fx.eq_high_db), (fx.eq_high_db + 12.0) / 24.0, c_text_pri(), .EqHigh)
+                    draw_fx_row(mut v, "fx_lp", "Hi-Cut Hz", "${fx.eq_lpf_hz.to_u64()}", (fx.eq_lpf_hz - 2500.0) / 17500.0, c_emerald(), .EqLpfHz)
+
+                    // 0b. Channel Strip Utility + Bus Routing + Aux Sends
+                    v.text("ut_h", "ROUTING, AUX SENDS & CHANNEL UTILITY", sec_st)
+                    v.row("ut_r1", ui.Box { gap: 4.0 }) { mut v =>
+                        draw_pill(mut v, "ut_bus", "Bus: ${requiem_core.mix_bus_label(tr.bus)}", tr.bus > 0u8, c_amber(), .ToggleFx { which: .CycleBus })
+                        draw_pill(mut v, "ut_ph", "Phase", fx.phase_invert, c_crimson_hi(), .ToggleFx { which: .PhaseInvert })
+                        draw_pill(mut v, "ut_mb", "Mono<120", fx.mono_bass, c_emerald(), .ToggleFx { which: .MonoBass })
+                    }
+                    draw_fx_row(mut v, "fx_pg", "Pre-Gain", "${fmt_f1(fx.pre_gain_db)}dB", (fx.pre_gain_db + 18.0) / 36.0, c_text_pri(), .PreGainDb)
+                    draw_fx_row(mut v, "fx_sw", "Width", "${(fx.stereo_width * 100.0).to_u64()}%", fx.stereo_width / 1.8, c_crimson_hi(), .StereoWidth)
+                    draw_fx_row(mut v, "fx_sr", "Aux Hall", fmt_f2(tr.send_reverb), tr.send_reverb, c_emerald(), .SendReverb)
+                    draw_fx_row(mut v, "fx_sd", "Aux Delay", fmt_f2(tr.send_delay), tr.send_delay, c_amber(), .SendDelay)
+
+                    // 0c. Sidechain Kick Ducking / Pump Compressor
+                    let sc_src_lbl = "OFF"
+                    if fx.sidechain_source_id > 0u64 {
+                        for otr in s.core.project.tracks {
+                            if otr.id == fx.sidechain_source_id { sc_src_lbl = otr.name.clone(); break }
+                        }
+                    }
+                    v.row("sc_h", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.text("t", "SIDECHAIN DUCKING", sec_st)
+                        draw_pill(mut v, "sc_src", "From: ${sc_src_lbl}", fx.sidechain_source_id > 0u64, c_emerald(), .ToggleFx { which: .CycleSidechainSource })
+                    }
+                    if fx.sidechain_source_id > 0u64 {
+                        draw_fx_row(mut v, "fx_scd", "Duck Depth", "${(fx.sidechain_depth * 100.0).to_u64()}%", fx.sidechain_depth, c_crimson_hi(), .SidechainDepth)
+                        draw_fx_row(mut v, "fx_scr", "Release ms", "${(fx.sidechain_release * 1000.0).to_u64()}", (fx.sidechain_release - 0.04) / 0.36, c_amber(), .SidechainRelease)
                     }
 
                     // 1. CryptAmp (4x Oversampled TS808 + 5150 Preamp + Neural Amp `.nam` + Real FIR 4x12 Cab IR!)
@@ -572,6 +675,15 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                     }
                     draw_pill(mut v, "cab_ir_btn", "Load Cab IR (.wav)...", tr.cab_ir_path.is_some(), c_emerald(), .LoadCabIrDialog)
 
+                    // 1b. CryptBass (Darkglass B7K-style Split-Band Metal Bass Grit!)
+                    v.row("bg_h", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.text("t", "CRYPTBASS (DARKGLASS GRIT)", sec_st)
+                        draw_pill(mut v, "bg_on", if fx.bass_grit_enabled { "ON" } else { "OFF" }, fx.bass_grit_enabled, c_amber(), .ToggleFx { which: .BassGrit })
+                    }
+                    draw_fx_row(mut v, "fx_bgd", "Grind Drive", fmt_f2(fx.bass_grit_drive), fx.bass_grit_drive, c_crimson_hi(), .BassGritDrive)
+                    draw_fx_row(mut v, "fx_bgb", "Sub / Grit", fmt_f2(fx.bass_grit_blend), fx.bass_grit_blend, c_amber(), .BassGritBlend)
+                    draw_fx_row(mut v, "fx_bgt", "Clank Tone", fmt_f2(fx.bass_grit_tone), fx.bass_grit_tone, c_emerald(), .BassGritTone)
+
                     // 2. VGM Crusher
                     v.row("cr_h", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
                         v.text("t", "VGM CRUSHER (RETRO 8-BIT)", sec_st)
@@ -590,16 +702,10 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                     draw_fx_row(mut v, "fx_ds", "Bus Smash", fmt_f2(fx.drum_smash), fx.drum_smash, c_crimson_hi(), .DrumSmash)
                     draw_fx_row(mut v, "fx_dr", "Metal Room", fmt_f2(fx.drum_room), fx.drum_room, c_amber(), .DrumRoom)
 
-                    // 4. 3-Band EQ
-                    v.text("eq_h", "3-BAND STUDIO EQ", sec_st)
-                    draw_fx_row(mut v, "fx_el", "Low dB", fmt_f1(fx.eq_low_db), (fx.eq_low_db + 12.0) / 24.0, c_text_pri(), .EqLow)
-                    draw_fx_row(mut v, "fx_em", "Mid dB", fmt_f1(fx.eq_mid_db), (fx.eq_mid_db + 12.0) / 24.0, c_text_pri(), .EqMid)
-                    draw_fx_row(mut v, "fx_eh", "High dB", fmt_f1(fx.eq_high_db), (fx.eq_high_db + 12.0) / 24.0, c_text_pri(), .EqHigh)
-
                     // 5. Tempo-Synced Stereo Ping-Pong Delay + Gothic Hall Reverb
                     let div_lbl = match fx.delay_div { 0u8 => "1/8", 1u8 => "3/16.", 2u8 => "1/4", _ => "1/2" }
                     v.row("dl_h", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
-                        v.text("t", "PING-PONG DELAY & REVERB", sec_st)
+                        v.text("t", "INSERT DELAY & REVERB", sec_st)
                         draw_pill(mut v, "dl_div", "Sync: ${div_lbl}", false, c_crimson(), .ToggleFx { which: .DelayDivCycle })
                     }
                     draw_fx_row(mut v, "fx_dm", "Delay Mix", fmt_f2(fx.delay_mix), fx.delay_mix, c_amber(), .DelayMix)
@@ -1310,6 +1416,94 @@ pub fn draw_export_modal_overlay(s: DawState, mut v: ui.View<Msg>) {
                     "Export ${s.export_fmt.label()}..."
                 }
                 draw_pill(mut v, "ex_go", go_lbl, true, c_emerald(), .RunExportAudio)
+            }
+        }
+    }
+}
+
+/// Curated SHA-256 Verified Free & Open-Source Sound Packs Modal (SFZ Drums, Guitars, Bass, VGM Orchestra, .nam Amps).
+pub fn draw_packs_modal_overlay(s: DawState, mut v: ui.View<Msg>) {
+    if !s.show_packs_modal { return }
+    let bg_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(6u8, 7u8, 10u8, 0.72)) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(c_panel()),
+        border: .Some(c_emerald()),
+        border_w: 1.5,
+        radius: 8.0,
+        pad: ui.Insets { left: 16.0, top: 14.0, right: 16.0, bottom: 14.0 },
+    })
+    let row_st = v.style(ui.Style {
+        bg: .Some(c_raised()),
+        border: .Some(c_border()),
+        border_w: 1.0,
+        radius: 5.0,
+        pad: ui.Insets { left: 10.0, top: 7.0, right: 10.0, bottom: 7.0 },
+    })
+    let ttl_st = v.style(ui.Style { color: .Some(c_text_pri()), font: f_heading() })
+    let sec_st = v.style(ui.Style { color: .Some(c_emerald()), font: f_micro() })
+    let name_st = v.style(ui.Style { color: .Some(c_text_pri()), font: f_body() })
+    let dim_st = v.style(ui.Style { color: .Some(c_text_dim()), font: f_micro() })
+    let mono_st = v.style(ui.Style { color: .Some(c_amber()), font: f_micro_mono() })
+
+    let packs = requiem_core.curated_sound_packs()
+
+    v.col("packs_bg", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: bg_st }) { mut v =>
+        v.col("packs_card", ui.Box { w: .Fixed { pt: 680.0 }, h: .Fixed { pt: 560.0 }, gap: 8.0, style: card_st }) { mut v =>
+            v.row("pk_hdr", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("pk_ttl", "VERIFIED FREE & OPEN-SOURCE SOUND PACKS", ttl_st)
+                draw_pill(mut v, "pk_x", "x", false, c_crimson(), .ClosePacksModal)
+            }
+            v.text("pk_sec", "TLS 1.2/1.3 HTTPS-only  |  Pinned FIPS 180-4 SHA-256 verification before unzip  |  Audio-only allowlist (zero executables)", sec_st)
+
+            // Live Download & SHA-256 Verification Progress Banner
+            if s.pack_dl_status != 0 {
+                let banner_col = if s.pack_dl_status < 0 { c_crimson_hi() } else if s.pack_dl_status == 4 { c_emerald() } else { c_amber() }
+                let b_st = v.style(ui.Style {
+                    bg: .Some(c_well()),
+                    border: .Some(banner_col),
+                    border_w: 1.0,
+                    radius: 4.0,
+                    pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0 },
+                })
+                v.row("pk_prog", ui.Box { align: .Center, justify: .SpaceBetween, style: b_st }) { mut v =>
+                    v.text("pm", s.pack_dl_msg, name_st)
+                    v.text("pp", if s.pack_dl_status == 1 { "${s.pack_dl_pct}%" } else if s.pack_dl_status == 4 { "VERIFIED OK" } else if s.pack_dl_status < 0 { "BLOCKED" } else { "..." }, mono_st)
+                }
+            }
+
+            v.scroll("pk_list", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+                for i in 0..packs.len() {
+                    let pk = packs[i]
+                    let direct = pk.is_direct_verified()
+                    v.row("pk_${i}", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0, style: row_st }) { mut v =>
+                        v.col("pk_info", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                            v.row("pk_top", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                                v.text("nm", pk.name, name_st)
+                                v.text("cat", "[${pk.category.label()} | ${pk.license} | ${pk.size_label}]", mono_st)
+                            }
+                            v.text("ds", pk.description, dim_st)
+                            if direct {
+                                let short_sha = pk.sha256[0u64..16u64].clone()
+                                v.text("sh", "SHA-256 pinned: ${short_sha}...  (${pk.author})", sec_st)
+                            } else {
+                                v.text("sh", "Official community hub: ${pk.page_url}", dim_st)
+                            }
+                        }
+                        v.row("pk_acts", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+                            if direct {
+                                draw_pill(mut v, "pk_dl_${i}", "Install (SHA-256)", true, c_emerald(), .DownloadVerifiedPack { idx: i })
+                                draw_pill(mut v, "pk_src_${i}", "Source", false, c_amber(), .OpenPackUrl { url: pk.page_url.clone() })
+                            } else {
+                                draw_pill(mut v, "pk_web_${i}", "Open Official Site", false, c_amber(), .OpenPackUrl { url: pk.page_url.clone() })
+                            }
+                        }
+                    }
+                }
+            }
+
+            v.row("pk_foot", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                draw_pill(mut v, "pk_add_local", "+ Add Custom Local Folder (.sfz / .nam / .wav)...", false, c_crimson_hi(), .AddBrowserFolder)
+                draw_pill(mut v, "pk_done", "Done", false, c_crimson(), .ClosePacksModal)
             }
         }
     }

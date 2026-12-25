@@ -88,6 +88,7 @@ fn draw_studio(s: DawState, mut v: ui.View<Msg>) {
         draw_synth_rack_overlay(s, mut v)
         draw_note_props_overlay(s, mut v)
         draw_export_modal_overlay(s, mut v)
+        draw_packs_modal_overlay(s, mut v)
     }
 }
 
@@ -685,6 +686,51 @@ pub fn main() -> u8 {
                 let _ = std.sys.Stdio.write_out(std.bytes.of_str("Live NAM OK! peak=${fmt_f2(pk)} (${npath})\n").view_of()) catch { _ => () }
                 return 0u8
             }
+            if args[i] == "--test-pack-verify" && i + 1u64 < args.len() {
+                let dest_root = args[i + 1u64]
+                let packs = requiem_core.curated_sound_packs()
+                let pk = packs[0u64] // TicTokMen.RetroDrums1 (1.9 MB verified SHA-256)
+                // 1. Test REJECTION of tampered SHA-256 hash!
+                let bad_dir = std.path.join(dest_root, "bad_hash_test")
+                let bad_sha = "0000000000000000000000000000000000000000000000000000000000000000"
+                let _ = requiem_native.pack_start_download(pk.download_url, bad_dir, bad_sha)
+                let st1: i32 = 1
+                let msg1 = ""
+                let t1: u64 = 0u64
+                while (st1 == 1 || st1 == 2 || st1 == 3) && t1 < 600u64 {
+                    std.time.sleep(std.time.millis(50))
+                    let ps = requiem_native.pack_poll_status()
+                    st1 = ps.0; msg1 = ps.2.clone()
+                    t1 += 1u64
+                }
+                let _ = std.sys.Stdio.write_out(std.bytes.of_str("Tampered hash test: status=${st1} msg='${msg1}'\n").view_of()) catch { _ => () }
+                if st1 != -2 { return 2u8 }
+                requiem_native.pack_reset_status()
+
+                // 2. Test REAL verified HTTPS download + SHA-256 check + safe extraction + live SFZ load!
+                let ok_dir = std.path.join(dest_root, pk.id)
+                let started = requiem_native.pack_start_download(pk.download_url, ok_dir, pk.sha256)
+                if !started { return 3u8 }
+                let st2: i32 = 1
+                let msg2 = ""
+                let t2: u64 = 0u64
+                while (st2 == 1 || st2 == 2 || st2 == 3) && t2 < 1200u64 {
+                    std.time.sleep(std.time.millis(50))
+                    let ps = requiem_native.pack_poll_status()
+                    st2 = ps.0; msg2 = ps.2.clone()
+                    t2 += 1u64
+                }
+                let _ = std.sys.Stdio.write_out(std.bytes.of_str("Verified pack test: status=${st2} msg='${msg2}'\n").view_of()) catch { _ => () }
+                if st2 != 4 { return 4u8 }
+                // Load the freshly downloaded & extracted SFZ directly!
+                let sfz_path = std.path.join(ok_dir, "Tic Tok Men RetroDrums 1.sfz")
+                let kopt: Option<requiem_core.RequiemKit> = try requiem_core.load_sfz_file(sfz_path)
+                if kopt is .Some(kit) {
+                    let _ = std.sys.Stdio.write_out(std.bytes.of_str("Loaded extracted SFZ OK! regions=${kit.regions.len()} frames=${kit.left.len()}\n").view_of()) catch { _ => () }
+                    return 0u8
+                }
+                return 5u8
+            }
         }
 
         let state = DawState.init()
@@ -694,9 +740,18 @@ pub fn main() -> u8 {
         if std.sys.Env.var("REQUIEM_OPEN_EXPORT") is .Some(v) {
             if v == "1" { state.show_export_modal = true }
         }
+        if std.sys.Env.var("REQUIEM_OPEN_PACKS") is .Some(v) {
+            if v == "1" { state.show_packs_modal = true }
+        }
         if std.sys.Env.var("REQUIEM_BOSS_DEMO") is .Some(v) {
             if v == "1" {
                 state.core.set_project(requiem_core.Project.boss_battle_metal())
+                state.core.playing = true
+                let tl = Vec.filled(512u64, 0.0f32)
+                let tr = Vec.filled(512u64, 0.0f32)
+                for _ in 0..10u64 {
+                    state.core.render_block(mut tl.items.slice_mut(0u64, 512u64), mut tr.items.slice_mut(0u64, 512u64))
+                }
                 state.queue_track_loads()
                 state.show_automation = true
                 state.inspector_tab = .FxRack

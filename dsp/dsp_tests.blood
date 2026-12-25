@@ -357,3 +357,58 @@ test "4x oversampled cryptamp with 256-tap mesa v30 and custom wav cabinet ir co
     let rms_c = rms_stereo(l.view_of(), r.view_of())
     assert(rms_c > 0.05 && rms_c < 1.8)
 }
+
+test "fft spectrum analyzer, 4-band eq curve, cryptbass grit, mono-bass, sidechain & buses" {
+    // 1. Real 256-pt Radix-2 FFT peaks around 1 kHz bin for 1 kHz sine wave
+    let s1k = Vec.filled(256u64, 0.0f32)
+    for i in 0..256u64 {
+        s1k[i] = std.f32.sin(i.to_f32() * 1000.0 * std.f32.TAU / 44100.0) * 0.8
+    }
+    let bands = compute_fft_bands_32(s1k.view_of(), 44100.0)
+    assert(bands.len() == 32u64)
+    let peak_b: u64 = 0u64
+    let peak_v: f32 = 0.0
+    for b in 0..32u64 {
+        if bands[b] > peak_v { peak_v = bands[b]; peak_b = b }
+    }
+    assert(peak_v > 0.50 && peak_b >= 14u64 && peak_b <= 21u64)
+
+    // 2. Parametric EQ curve responds accurately to HPF + Mid Boost + LPF
+    let eq_fx = requiem_core.TrackFxParams { eq_hpf_hz: 120.0, eq_mid_freq: 1000.0, eq_mid_db: 6.0, eq_lpf_hz: 6000.0 }
+    assert(eval_eq_curve_db(eq_fx, 40.0) < -6.0)
+    assert(eval_eq_curve_db(eq_fx, 1000.0) > 4.5)
+    assert(eval_eq_curve_db(eq_fx, 16000.0) < -6.0)
+
+    // 3. CryptBass Split-Band Grit + Mono-Bass keeps sub-100Hz mono while adding harmonic grit
+    let fp = TrackFxProcessor.new(44100.0)
+    let bl = Vec.filled(1024u64, 0.0f32)
+    let br = Vec.filled(1024u64, 0.0f32)
+    for i in 0..1024u64 {
+        bl[i] = std.f32.sin(i.to_f32() * 65.0 * std.f32.TAU / 44100.0) * 0.6 + std.f32.sin(i.to_f32() * 600.0 * std.f32.TAU / 44100.0) * 0.25
+        br[i] = std.f32.sin(i.to_f32() * 65.0 * std.f32.TAU / 44100.0) * 0.1 + std.f32.sin(i.to_f32() * 600.0 * std.f32.TAU / 44100.0) * 0.25
+    }
+    let bg_fx = requiem_core.TrackFxParams { bass_grit_enabled: true, bass_grit_drive: 0.75, bass_grit_blend: 0.65, mono_bass: true }
+    fp.process_block(bg_fx, 160.0, mut bl.items.slice_mut(0u64, 1024u64), mut br.items.slice_mut(0u64, 1024u64))
+    assert(rms_stereo(bl.view_of(), br.view_of()) > 0.15)
+
+    // 4. Sidechain Ducking + Sub-Mix Buses + Shared Aux Returns + Master FFT & Phase Correlation
+    provide { requiem_core.VstHost.Null, requiem_core.NamHost.Null } {
+        let p = requiem_core.Project.boss_battle_metal()
+        // Duck Metal Bass (track 3) from Double Kick (track 4)
+        let kick_id = p.tracks[4u64].id
+        p.tracks[3u64].fx.sidechain_source_id = kick_id
+        p.tracks[3u64].fx.sidechain_depth = 0.75
+        let core = RenderCore.new(44100.0, move p)
+        core.playing = true
+        let ol = Vec.filled(512u64, 0.0f32)
+        let or_b = Vec.filled(512u64, 0.0f32)
+        for _ in 0..8u64 {
+            core.render_block(mut ol.items.slice_mut(0u64, 512u64), mut or_b.items.slice_mut(0u64, 512u64))
+        }
+        assert(rms_stereo(ol.view_of(), or_b.view_of()) > 0.05)
+        assert(core.master_corr >= -1.0 && core.master_corr <= 1.0)
+        let fft_sum: f32 = 0.0
+        for v in core.master_fft_bands { fft_sum += v }
+        assert(fft_sum > 0.5)
+    }
+}
