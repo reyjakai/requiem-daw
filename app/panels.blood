@@ -284,11 +284,11 @@ pub fn draw_tracks_column(s: DawState, mut v: ui.View<Msg>) {
                             let sw_st = v.style(ui.Style { bg: .Some(rgb_color(tr.color, 1.0)), radius: 2.0 })
                             v.rect("sw", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fixed { pt: 16.0 }, style: sw_st })
                             v.text("nm", tr.name, name_st)
-                            v.on_input { move ev =>
-                                match ev.kind {
-                                    .Down { button: .Left, .. } => .Send(.SelectTrack { idx: ti })
-                                    _ => .Pass
-                                }
+                        }
+                        v.on_input { move ev =>
+                            match ev.kind {
+                                .Down { button: .Left, .. } => .Send(.SelectTrack { idx: ti })
+                                _ => .Pass
                             }
                         }
                         v.row("tr_btns", ui.Box { w: .Hug, align: .Center, gap: 3.0 }) { mut v =>
@@ -404,11 +404,11 @@ pub fn draw_tracks_column(s: DawState, mut v: ui.View<Msg>) {
                                 v.text("fb_b", "FALLBK", fb_st)
                             }
                             v.text("inst", tr.instrument.short_label(), sub_st)
-                            v.on_input { move ev =>
-                                match ev.kind {
-                                    .Down { button: .Left, .. } => .Send(.SelectTrack { idx: ti })
-                                    _ => .Pass
-                                }
+                        }
+                        v.on_input { move ev =>
+                            match ev.kind {
+                                .Down { button: .Left, .. } => .Send(.SelectTrack { idx: ti })
+                                _ => .Pass
                             }
                         }
                         draw_h_slider(mut v, "vol", 64.0, tr.volume / 1.25, rgb_color(tr.color, 0.92)) { v_norm =>
@@ -416,11 +416,11 @@ pub fn draw_tracks_column(s: DawState, mut v: ui.View<Msg>) {
                         }
                         v.text("pan", fmt_f2(tr.pan), pan_st)
                     }
-                    v.on_input { move ev =>
-                        match ev.kind {
-                            .Down { button: .Left, .. } => .Send(.SelectTrack { idx: ti })
-                            _ => .Pass
-                        }
+                }
+                v.on_input { move ev =>
+                    match ev.kind {
+                        .Down { button: .Left, .. } => .Send(.SelectTrack { idx: ti })
+                        _ => .Pass
                     }
                 }
             }
@@ -757,7 +757,12 @@ pub fn draw_mixer(s: DawState, mut v: ui.View<Msg>) {
                             v.button_styled("m", "M", m_st, .ToggleMute { idx: ti })
                             v.button_styled("s", "S", s_st, .ToggleSolo { idx: ti })
                         }
-                        v.on_click(.SelectTrack { idx: ti })
+                    }
+                    v.on_input { move ev =>
+                        match ev.kind {
+                            .Down { button: .Left, .. } => .Send(.SelectTrack { idx: ti })
+                            _ => .Pass
+                        }
                     }
                 }
                 v.on_input { move ev =>

@@ -88,11 +88,11 @@ pub fn draw_browser(s: DawState, mut v: ui.View<Msg>) {
                     v.row("ex_boss_r", ui.Box { align: .Center, justify: .SpaceBetween, gap: 3.0 }) { mut v =>
                         v.button_box("ex_boss", "Crimson Citadel", .Fill, .Hug, item_st, .LoadBossMetal)
                         v.button_styled("ex_boss_m", "...", add_st, .OpenBrowserCtx { kind: 3u8, name: "Crimson Citadel Boss (180 BPM)", path: "" })
-                        v.on_input { move ev =>
-                            match ev.kind {
-                                .Move if !already_hov => .Send(.HoverBrowserItem { kind: 3u8, name: "Crimson Citadel Boss (180 BPM)", path: "" })
-                                _ => .Pass
-                            }
+                    }
+                    v.on_input { move ev =>
+                        match ev.kind {
+                            .Move if !already_hov => .Send(.HoverBrowserItem { kind: 3u8, name: "Crimson Citadel Boss (180 BPM)", path: "" })
+                            _ => .Pass
                         }
                     }
                 }
@@ -101,11 +101,11 @@ pub fn draw_browser(s: DawState, mut v: ui.View<Msg>) {
                     v.row("ex_cyber_r", ui.Box { align: .Center, justify: .SpaceBetween, gap: 3.0 }) { mut v =>
                         v.button_box("ex_cyber", "Cyberspace (DP3Softworks)", .Fill, .Hug, item_st, .LoadCyberspace)
                         v.button_styled("ex_cyber_m", "...", add_st, .OpenBrowserCtx { kind: 0u8, name: "Cyberspace (DP3Softworks)", path: "" })
-                        v.on_input { move ev =>
-                            match ev.kind {
-                                .Move if !already_hov => .Send(.HoverBrowserItem { kind: 0u8, name: "Cyberspace (DP3Softworks)", path: "" })
-                                _ => .Pass
-                            }
+                    }
+                    v.on_input { move ev =>
+                        match ev.kind {
+                            .Move if !already_hov => .Send(.HoverBrowserItem { kind: 0u8, name: "Cyberspace (DP3Softworks)", path: "" })
+                            _ => .Pass
                         }
                     }
                 }
@@ -114,11 +114,11 @@ pub fn draw_browser(s: DawState, mut v: ui.View<Msg>) {
                     v.row("ex_noct_r", ui.Box { align: .Center, justify: .SpaceBetween, gap: 3.0 }) { mut v =>
                         v.button_box("ex_noct", "Nocturne Starter Beat", .Fill, .Hug, item_st, .LoadStarterBeat)
                         v.button_styled("ex_noct_m", "...", add_st, .OpenBrowserCtx { kind: 1u8, name: "Nocturne Starter Beat", path: "" })
-                        v.on_input { move ev =>
-                            match ev.kind {
-                                .Move if !already_hov => .Send(.HoverBrowserItem { kind: 1u8, name: "Nocturne Starter Beat", path: "" })
-                                _ => .Pass
-                            }
+                    }
+                    v.on_input { move ev =>
+                        match ev.kind {
+                            .Move if !already_hov => .Send(.HoverBrowserItem { kind: 1u8, name: "Nocturne Starter Beat", path: "" })
+                            _ => .Pass
                         }
                     }
                 }
@@ -235,11 +235,11 @@ pub fn draw_browser(s: DawState, mut v: ui.View<Msg>) {
                             v.row_ix(300u64 + ki, ui.Box { align: .Center, justify: .SpaceBetween, gap: 3.0 }) { mut v =>
                                 v.button_box("kt_ld", kit.name, .Fill, .Hug, item_st, .LoadKitPath { path: kit.path.clone() })
                                 v.button_styled("kt_m", "...", add_st, .OpenBrowserCtx { kind: 4u8, name: kit.name.clone(), path: kit.path.clone() })
-                                v.on_input { move ev =>
-                                    match ev.kind {
-                                        .Move if !already_hov => .Send(.HoverBrowserItem { kind: 4u8, name: kit.name.clone(), path: kit.path.clone() })
-                                        _ => .Pass
-                                    }
+                            }
+                            v.on_input { move ev =>
+                                match ev.kind {
+                                    .Move if !already_hov => .Send(.HoverBrowserItem { kind: 4u8, name: kit.name.clone(), path: kit.path.clone() })
+                                    _ => .Pass
                                 }
                             }
                         }
@@ -262,11 +262,11 @@ pub fn draw_browser(s: DawState, mut v: ui.View<Msg>) {
                             v.row_ix(400u64 + fi, ui.Box { align: .Center, justify: .SpaceBetween, gap: 3.0 }) { mut v =>
                                 v.button_box("fl_open", item.name, .Fill, .Hug, item_st, .LoadBrowserFlp { path: item.path.clone() })
                                 v.button_styled("fl_ctx", "...", add_st, .OpenBrowserCtx { kind: 2u8, name: item.name.clone(), path: item.path.clone() })
-                                v.on_input { move ev =>
-                                    match ev.kind {
-                                        .Move if !already_hov => .Send(.HoverBrowserItem { kind: 2u8, name: item.name.clone(), path: item.path.clone() })
-                                        _ => .Pass
-                                    }
+                            }
+                            v.on_input { move ev =>
+                                match ev.kind {
+                                    .Move if !already_hov => .Send(.HoverBrowserItem { kind: 2u8, name: item.name.clone(), path: item.path.clone() })
+                                    _ => .Pass
                                 }
                             }
                         }
