@@ -20,6 +20,10 @@ pub fn midi_to_hz(pitch: u8) -> f32 {
     440.0 * std.f32.exp2((pitch.to_f32() - 69.0) / 12.0)
 }
 
+pub fn midi_f_to_hz(midi: f32) -> f32 {
+    440.0 * std.f32.exp2((midi - 69.0) / 12.0)
+}
+
 priv fn make_sine_lut() -> Vec<f32> {
     let lut: Vec<f32> = Vec.with_capacity(LUT_SIZE + 1u64)
     for i in 0..=LUT_SIZE {
@@ -193,7 +197,15 @@ priv enum EnvStage {
 priv struct AdditiveVoice {
     active: bool = false
     pitch: u8 = 60u8
+    cur_midi: f32 = 60.0
+    slide_target_midi: f32 = 60.0
+    slide_rate: f32 = 0.0
+    sliding: bool = false
+    note_pan_l: f32 = 1.0
+    note_pan_r: f32 = 1.0
     velocity: f32 = 1.0
+    vel_target: f32 = 1.0
+    vel_rate: f32 = 0.0
     f0: f32 = 261.63
     age: f32 = 0.0
     env_stage: EnvStage = EnvStage.Idle
@@ -229,13 +241,25 @@ priv fn AdditiveVoice.trigger(
     mut v: AdditiveVoice,
     pitch: u8,
     velocity: f32,
+    fine_pitch: f32,
+    note_pan: f32,
     params: requiem_core.SynthParams,
     mut rng_seed: u32,
 ) {
     v.active = true
     v.pitch = pitch
+    v.cur_midi = pitch.to_f32() + std.f32.clamp(fine_pitch, -24.0, 24.0)
+    v.slide_target_midi = v.cur_midi
+    v.slide_rate = 0.0
+    v.sliding = false
+    let np = std.f32.clamp(note_pan, -1.0, 1.0)
+    let pa = (np + 1.0) * 0.25 * std.f32.PI
+    v.note_pan_l = std.f32.cos(pa) * 1.4142135
+    v.note_pan_r = std.f32.sin(pa) * 1.4142135
     v.velocity = std.f32.clamp(velocity, 0.05, 1.0)
-    v.f0 = midi_to_hz(pitch)
+    v.vel_target = v.velocity
+    v.vel_rate = 0.0
+    v.f0 = midi_f_to_hz(v.cur_midi)
     v.age = 0.0
     v.env_stage = .Attack
     v.env_val = 0.0
@@ -427,6 +451,17 @@ pub fn RequiemSynth.new(sample_rate: f32) -> RequiemSynth {
 }
 
 pub fn RequiemSynth.note_on(mut s: RequiemSynth, pitch: u8, velocity: f32, params: requiem_core.SynthParams) {
+    s.note_on_ex(pitch, velocity, 0.0, 0.0, params)
+}
+
+pub fn RequiemSynth.note_on_ex(
+    mut s: RequiemSynth,
+    pitch: u8,
+    velocity: f32,
+    fine_pitch: f32,
+    note_pan: f32,
+    params: requiem_core.SynthParams,
+) {
     let slot: u64 = 0u64
     let found = false
     for i in 0..s.voices.len() {
@@ -451,8 +486,45 @@ pub fn RequiemSynth.note_on(mut s: RequiemSynth, pitch: u8, velocity: f32, param
         }
     }
     let seed = s.rng_seed
-    s.voices[slot].trigger(pitch, velocity, params, mut seed)
+    s.voices[slot].trigger(pitch, velocity, fine_pitch, note_pan, params, mut seed)
     s.rng_seed = seed
+}
+
+/// FL-Studio-style Slide Note: smoothly glides all currently held voices toward `target_pitch`
+/// (and target velocity) across `duration_sec` without re-triggering envelopes!
+pub fn RequiemSynth.slide_to(
+    mut s: RequiemSynth,
+    target_pitch: u8,
+    fine_pitch: f32,
+    target_vel: f32,
+    duration_sec: f32,
+) {
+    let dur = std.f32.max(duration_sec, 0.004)
+    let tgt_m = target_pitch.to_f32() + std.f32.clamp(fine_pitch, -24.0, 24.0)
+    let tgt_v = std.f32.clamp(target_vel, 0.05, 1.0)
+    // Find the lowest sounding pitch so chords maintain relative intervals during a slide (FL behavior)
+    let ref_midi: Option<f32> = .None
+    for v in s.voices {
+        if v.active && v.env_stage != .Release {
+            if ref_midi is .Some(rm) {
+                if v.cur_midi < rm { ref_midi = .Some(v.cur_midi) }
+            } else {
+                ref_midi = .Some(v.cur_midi)
+            }
+        }
+    }
+    let .Some(base_m) = ref_midi else { return }
+    let delta = tgt_m - base_m
+    for v in mut s.voices {
+        if v.active && v.env_stage != .Release {
+            v.slide_target_midi = std.f32.clamp(v.cur_midi + delta, 12.0, 120.0)
+            v.slide_rate = (v.slide_target_midi - v.cur_midi) / dur
+            v.vel_target = tgt_v
+            v.vel_rate = (tgt_v - v.velocity) / dur
+            v.sliding = true
+            v.control_counter = 0u64
+        }
+    }
 }
 
 pub fn RequiemSynth.note_off(mut s: RequiemSynth, pitch: u8) {
@@ -521,8 +593,23 @@ pub fn RequiemSynth.render_block(
                 continue
             }
 
-            // Refresh spectral partial table every CONTROL_BLOCK samples
+            // Refresh spectral partial table every CONTROL_BLOCK samples (and advance FL pitch slide!)
             if s.voices[vi].control_counter == 0u64 {
+                if s.voices[vi].sliding {
+                    let dt = CONTROL_BLOCK.to_f32() * inv_sr
+                    let next_m = s.voices[vi].cur_midi + s.voices[vi].slide_rate * dt
+                    let done = (s.voices[vi].slide_rate >= 0.0 && next_m >= s.voices[vi].slide_target_midi) ||
+                               (s.voices[vi].slide_rate <= 0.0 && next_m <= s.voices[vi].slide_target_midi)
+                    if done {
+                        s.voices[vi].cur_midi = s.voices[vi].slide_target_midi
+                        s.voices[vi].velocity = s.voices[vi].vel_target
+                        s.voices[vi].sliding = false
+                    } else {
+                        s.voices[vi].cur_midi = next_m
+                        s.voices[vi].velocity = std.f32.clamp(s.voices[vi].velocity + s.voices[vi].vel_rate * dt, 0.05, 1.0)
+                    }
+                    s.voices[vi].f0 = midi_f_to_hz(s.voices[vi].cur_midi)
+                }
                 shape_spectrum(
                     s.scratch_base.view_of(),
                     params,
@@ -606,8 +693,8 @@ pub fn RequiemSynth.render_block(
                     u_sum += fast_sin_u32(ph, s.lut.view_of()) * s.voices[vi].active_amps[slot]
                 }
                 let scaled = u_sum * vg
-                sum_l += scaled * s.voices[vi].unison_pan_l[u]
-                sum_r += scaled * s.voices[vi].unison_pan_r[u]
+                sum_l += scaled * s.voices[vi].unison_pan_l[u] * s.voices[vi].note_pan_l
+                sum_r += scaled * s.voices[vi].unison_pan_r[u] * s.voices[vi].note_pan_r
             }
         }
 

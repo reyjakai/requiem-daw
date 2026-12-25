@@ -373,6 +373,8 @@ priv struct FlpNoteRaw {
     dur_beats: f64
     pitch: u8
     vel: f32
+    slide: bool
+    pan: f32
 }
 
 @derive(Copy)
@@ -537,9 +539,13 @@ pub fn import_flp_bytes(data: [u8], song_name: str) -> Project fails { FlpError 
                 let off: u64 = 0u64
                 while off + 24u64 <= chunk.len() {
                     let st = u32_le(chunk, off).to_f64() / ppq
+                    let flags = u16_le(chunk, off + 4u64)
+                    let is_slide = (flags & 0x0008u16) != 0u16
                     let rack_ch = u16_le(chunk, off + 6u64)
                     let dur = std.f64.max(u32_le(chunk, off + 8u64).to_f64() / ppq, 0.125)
                     let key = std.num.min(u16_le(chunk, off + 12u64), 127u16).to_u8()
+                    let pan_raw = chunk[off + 20u64].to_f32()
+                    let npan = std.f32.clamp((pan_raw - 64.0) / 64.0, -1.0, 1.0)
                     let vel = std.f32.clamp(chunk[off + 21u64].to_f32() / 127.0, 0.05, 1.0)
                     raw_notes.push(FlpNoteRaw {
                         pat_id: cur_pat,
@@ -548,6 +554,8 @@ pub fn import_flp_bytes(data: [u8], song_name: str) -> Project fails { FlpError 
                         dur_beats: dur,
                         pitch: key,
                         vel,
+                        slide: is_slide,
+                        pan: npan,
                     })
                     off += 24u64
                 }
@@ -603,6 +611,8 @@ pub fn import_flp_bytes(data: [u8], song_name: str) -> Project fails { FlpError 
                             start_beat: cl.start_beat + rn.start_beat,
                             duration_beats: std.f64.max(dur, 0.125),
                             velocity: rn.vel,
+                            slide: rn.slide,
+                            pan: rn.pan,
                         })
                     }
                 }
@@ -617,6 +627,8 @@ pub fn import_flp_bytes(data: [u8], song_name: str) -> Project fails { FlpError 
                         start_beat: rn.start_beat,
                         duration_beats: rn.dur_beats,
                         velocity: rn.vel,
+                        slide: rn.slide,
+                        pan: rn.pan,
                     })
                 }
             }

@@ -16,6 +16,9 @@ pub struct Note {
     pub start_beat: f64
     pub duration_beats: f64
     pub velocity: f32
+    pub slide: bool = false
+    pub pan: f32 = 0.0
+    pub fine_pitch: f32 = 0.0
 }
 
 pub struct Pattern {
@@ -1469,6 +1472,9 @@ pub fn encode_project_json(p: Project) -> str {
             w.field_f64("start_beat", n.start_beat)
             w.field_f64("duration_beats", n.duration_beats)
             w.field_f32("velocity", n.velocity)
+            if n.slide { w.field_bool("slide", true) }
+            if std.f32.abs(n.pan) > 0.005 { w.field_f32("pan", n.pan) }
+            if std.f32.abs(n.fine_pitch) > 0.005 { w.field_f32("fine_pitch", n.fine_pitch) }
             w.end_object()
         }
         w.end_array()
@@ -1699,6 +1705,9 @@ pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
                                 start_beat: std.f64.max(j_f64(nv, "start_beat", 0.0), 0.0),
                                 duration_beats: std.f64.max(j_f64(nv, "duration_beats", 0.25), 0.0625),
                                 velocity: std.f32.clamp(j_f32(nv, "velocity", 0.8), 0.05, 1.0),
+                                slide: j_bool(nv, "slide", false),
+                                pan: std.f32.clamp(j_f32(nv, "pan", 0.0), -1.0, 1.0),
+                                fine_pitch: std.f32.clamp(j_f32(nv, "fine_pitch", 0.0), -24.0, 24.0),
                             })
                         }
                     }

@@ -121,7 +121,26 @@ pub fn draw_browser(s: DawState, mut v: ui.View<Msg>) {
                 }
             }
 
-            // 2. Metal & VGM Drums / SFX (20 procedural voices)
+            // 2. Auto-Detected FL Studio Harmor Presets (.fst — User Custom * listed FIRST!)
+            let hm_lbl = if s.sec_harmor { "v  Harmor Presets (${s.harmor_presets.len()})" } else { ">  Harmor Presets (${s.harmor_presets.len()})" }
+            v.button_styled("sec_hm", hm_lbl, sec_st, .ToggleBrowserSec { sec: 5u8 })
+            if s.sec_harmor {
+                v.row("br_hm_btns", ui.Box { gap: 4.0 }) { mut v =>
+                    draw_pill(mut v, "br_hm_my", "My .fst...", false, c_emerald(), .ImportUserHarmorFst)
+                    draw_pill(mut v, "br_hm_fac", "Factory...", false, c_amber(), .ImportHarmorFst)
+                }
+                for hi in 0..s.harmor_presets.len() {
+                    let hp = s.harmor_presets[hi]
+                    if filter_match(hp.name, s.browser_filter) {
+                        v.row_ix(500u64 + hi, ui.Box { align: .Center, justify: .SpaceBetween, gap: 3.0 }) { mut v =>
+                            v.button_box("hm_use", hp.name, .Fill, .Hug, item_st, .LoadHarmorFstPath { path: hp.path.clone() })
+                            v.button_styled("hm_add", "+", add_st, .AddHarmorFstTrack { path: hp.path.clone() })
+                        }
+                    }
+                }
+            }
+
+            // 3. Metal & VGM Drums / SFX (20 procedural voices)
             let dr_lbl = if s.sec_drums { "v  Metal & VGM Drums (20)" } else { ">  Metal & VGM Drums (20)" }
             v.button_styled("sec_dr", dr_lbl, sec_st, .ToggleBrowserSec { sec: 1u8 })
             if s.sec_drums {
@@ -158,22 +177,6 @@ pub fn draw_browser(s: DawState, mut v: ui.View<Msg>) {
                     if filter_match(up.name, s.browser_filter) {
                         v.row_ix(200u64 + ui_idx, ui.Box { align: .Center, gap: 3.0 }) { mut v =>
                             v.button_box("up_apply", "* ${up.name}", .Fill, .Hug, item_st, .ApplyUserPreset { path: up.path.clone() })
-                        }
-                    }
-                }
-            }
-
-            // 4. Auto-Detected FL Studio Harmor Presets (.fst)
-            let hm_lbl = if s.sec_harmor { "v  Harmor Presets (${s.harmor_presets.len()})" } else { ">  Harmor Presets (${s.harmor_presets.len()})" }
-            v.button_styled("sec_hm", hm_lbl, sec_st, .ToggleBrowserSec { sec: 5u8 })
-            if s.sec_harmor {
-                draw_pill(mut v, "br_hm_browse", "Browse Harmor .fst...", false, c_amber(), .ImportHarmorFst)
-                for hi in 0..s.harmor_presets.len() {
-                    let hp = s.harmor_presets[hi]
-                    if filter_match(hp.name, s.browser_filter) {
-                        v.row_ix(500u64 + hi, ui.Box { align: .Center, justify: .SpaceBetween, gap: 3.0 }) { mut v =>
-                            v.button_box("hm_use", hp.name, .Fill, .Hug, item_st, .LoadHarmorFstPath { path: hp.path.clone() })
-                            v.button_styled("hm_add", "+", add_st, .AddHarmorFstTrack { path: hp.path.clone() })
                         }
                     }
                 }

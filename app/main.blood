@@ -27,6 +27,11 @@ fn draw_studio(s: DawState, mut v: ui.View<Msg>) {
     v.key(.Down, shift, .TransposeSelected { semitones: -12 })
     v.key(.Left, ui.Mods {}, .NudgeSelected { beats: -s.snap_step() })
     v.key(.Right, ui.Mods {}, .NudgeSelected { beats: s.snap_step() })
+    v.key(.Enter, ui.Mods {}, .OpenNoteProps)
+    v.key(.Escape, ui.Mods {}, .CloseNoteProps)
+    if !s.typing_piano {
+        v.key(.Char { ch: 115u32 }, ui.Mods {}, .ToggleSelectedSlide) // 's' toggles FL Slide on selected notes
+    }
 
     // 2-Octave QWERTY Typing-to-Piano when `Keys` is active!
     if s.typing_piano {
@@ -73,6 +78,7 @@ fn draw_studio(s: DawState, mut v: ui.View<Msg>) {
         }
 
         draw_synth_rack_overlay(s, mut v)
+        draw_note_props_overlay(s, mut v)
     }
 }
 
