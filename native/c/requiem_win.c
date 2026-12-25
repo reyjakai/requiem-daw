@@ -422,8 +422,8 @@ int32_t req_dialog_file(int32_t is_save, int32_t filter_kind, uint8_t *out, size
         filter = L"MIDI File (*.mid)\0*.mid\0";
         def_ext = L"mid";
     } else if (filter_kind == 6) {
-        filter = L"Portable Kit (*.prismkit;*.requiemkit)\0*.prismkit;*.requiemkit\0All Files (*.*)\0*.*\0";
-        def_ext = L"prismkit";
+        filter = L"Kits & SFZ (*.prismkit;*.requiemkit;*.sfz)\0*.prismkit;*.requiemkit;*.sfz\0Portable Kit (*.prismkit;*.requiemkit)\0*.prismkit;*.requiemkit\0SFZ Instrument (*.sfz)\0*.sfz\0All Files (*.*)\0*.*\0";
+        def_ext = L"sfz";
     } else if (filter_kind == 7) {
         filter = L"FL Studio Harmor Preset (*.fst)\0*.fst\0All Files (*.*)\0*.*\0";
         def_ext = L"fst";
@@ -469,6 +469,12 @@ int32_t req_dialog_file(int32_t is_save, int32_t filter_kind, uint8_t *out, size
     } else if (filter_kind == 13) {
         filter = L"AIFF Lossless Audio (*.aiff)\0*.aiff\0";
         def_ext = L"aiff";
+    } else if (filter_kind == 14) {
+        filter = L"Neural Amp Modeler (*.nam)\0*.nam\0All Files (*.*)\0*.*\0";
+        def_ext = L"nam";
+    } else if (filter_kind == 15) {
+        filter = L"Cabinet Impulse Response (*.wav)\0*.wav\0All Files (*.*)\0*.*\0";
+        def_ext = L"wav";
     } else if (filter_kind == 0 && !is_save) {
         wchar_t base[1024];
         if (find_fl_data_dir_w(base, 1024)) {

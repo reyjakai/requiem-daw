@@ -65,7 +65,7 @@ test "homemade fx rack (CryptAmp, VGM Crusher, Drum Smash, Delay, Reverb)" {
 }
 
 test "crimson citadel boss metal project renders with automation and lufs" {
-    provide { requiem_core.VstHost.Null } {
+    provide { requiem_core.VstHost.Null, requiem_core.NamHost.Null } {
     let proj = requiem_core.Project.boss_battle_metal()
     let core = RenderCore.new(44100.0, move proj)
     core.playing = true
@@ -87,7 +87,7 @@ test "crimson citadel boss metal project renders with automation and lufs" {
 }
 
 test "seamless loop boundary fires downbeat with zero skipped beat-0 notes" {
-    provide { requiem_core.VstHost.Null } {
+    provide { requiem_core.VstHost.Null, requiem_core.NamHost.Null } {
     // 1-bar (4 beat) loop with a single beat-0 Metal Kick; seek to beat 3.98 so the 512-sample block
     // straddles loop_end (4.0) and wraps to 0.0 — beat 0.0 MUST fire right on the wrap sample!
     let p = requiem_core.Project.new_empty()
@@ -175,7 +175,7 @@ test "single-track multi-piece metal drum kit renders polyphonically on gm pitch
 }
 
 test "tempo automation slows playhead progression accurately mid-song" {
-    provide { requiem_core.VstHost.Null } {
+    provide { requiem_core.VstHost.Null, requiem_core.NamHost.Null } {
         let p = requiem_core.Project.new_empty()
         p.bpm = 120.0
         p.loop_enabled = false
@@ -197,7 +197,7 @@ test "tempo automation slows playhead progression accurately mid-song" {
 }
 
 test "audio track streams waveform clip and live monitor through cryptamp fx" {
-    provide { requiem_core.VstHost.Null } {
+    provide { requiem_core.VstHost.Null, requiem_core.NamHost.Null } {
         let p = requiem_core.Project { name: "AudioTest", bpm: 120.0, loop_end_beat: 16.0 }
         let tid = p.alloc_id()
         let cid = p.alloc_id()
@@ -244,7 +244,7 @@ test "audio track streams waveform clip and live monitor through cryptamp fx" {
 }
 
 test "stereo metal double-tracker widens mono signal and master bus populates live scope" {
-    provide { requiem_core.VstHost.Null } {
+    provide { requiem_core.VstHost.Null, requiem_core.NamHost.Null } {
         // 1. Verify Double-Tracker produces genuine L/R stereo decorrelation from mono input
         let l = Vec.filled(2048u64, 0.0f32)
         let r = Vec.filled(2048u64, 0.0f32)
@@ -324,4 +324,36 @@ test "kit player supports round-robin velocity slices and hi-hat choke" {
     kp.render_block(mut l3.items.slice_mut(0u64, 2048u64), mut r3.items.slice_mut(0u64, 2048u64), 1.0, 1.0)
     // After 1500 frames both closed hat (512f) and choked open hat (~882f release) are silent!
     assert(rms_stereo(l3.view_of()[1600..2048], r3.view_of()[1600..2048]) < 0.001)
+}
+
+test "4x oversampled cryptamp with 256-tap mesa v30 and custom wav cabinet ir convolver" {
+    let ir_mesa = build_builtin_cab_ir(44100.0, 0u8)
+    let ir_marsh = build_builtin_cab_ir(44100.0, 1u8)
+    assert(ir_mesa.len() == 256u64 && ir_marsh.len() == 256u64)
+
+    let fx_proc = TrackFxProcessor.new(44100.0)
+    // Test custom WAV IR loading (simple 64-tap resonant impulse)
+    let cl = Vec.filled(64u64, 0.0f32)
+    let cr = Vec.filled(64u64, 0.0f32)
+    cl[0u64] = 1.0; cr[0u64] = 1.0
+    cl[8u64] = -0.35; cr[8u64] = -0.35
+    fx_proc.set_custom_cab_ir(LoadedSample { path: "test_ir.wav", sample_rate: 44100.0, left: move cl, right: move cr })
+
+    let l = Vec.filled(2048u64, 0.0f32)
+    let r = Vec.filled(2048u64, 0.0f32)
+    for i in 0..2048u64 {
+        let v = std.f32.sin(i.to_f32() * 82.4 * std.f32.TAU / 44100.0) * 0.45
+        l[i] = v
+        r[i] = v
+    }
+    let fx = requiem_core.TrackFxParams { amp_enabled: true, amp_boost: true, amp_gain: 0.72, amp_cab: true, cab_model: 0u8 }
+    fx_proc.process_block(fx, 180.0, mut l.items.slice_mut(0u64, 2048u64), mut r.items.slice_mut(0u64, 2048u64))
+    let rms_m = rms_stereo(l.view_of(), r.view_of())
+    assert(rms_m > 0.08 && rms_m < 1.5)
+
+    // Verify Custom WAV IR mode (cab_model=2) also renders cleanly!
+    let fx2 = requiem_core.TrackFxParams { amp_enabled: true, amp_boost: true, amp_gain: 0.65, amp_cab: true, cab_model: 2u8 }
+    fx_proc.process_block(fx2, 180.0, mut l.items.slice_mut(0u64, 2048u64), mut r.items.slice_mut(0u64, 2048u64))
+    let rms_c = rms_stereo(l.view_of(), r.view_of())
+    assert(rms_c > 0.05 && rms_c < 1.8)
 }

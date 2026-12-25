@@ -21,6 +21,10 @@ pub extern service NativeSys {
     fn vst_midi(handle: i32, status: u32, data1: u32, data2: u32) = "req_vst_midi"
     fn vst_show_gui(handle: i32, title: [u8]) -> i32 = "req_vst_show_gui"
     fn vst_process(handle: i32, bpm: f64, beat: f64, playing: i32, mut out_l: [f32], mut out_r: [f32]) -> i32 = "req_vst_process"
+    fn nam_load(path: [u8]) -> i32 = "req_nam_load"
+    fn nam_unload(handle: i32) = "req_nam_unload"
+    fn nam_unload_all() = "req_nam_unload_all"
+    fn nam_process(handle: i32, mut buf_l: [f32], mut buf_r: [f32]) -> i32 = "req_nam_process"
     fn transcode_audio(in_wav: [u8], out_path: [u8], fmt_kind: i32, sample_rate: u32, loop_start: u32, loop_len: u32) -> i32 = "req_transcode_audio"
     fn reveal_in_explorer(path: [u8]) -> i32 = "req_reveal_in_explorer"
     fn poll_right_click(mut out_xy: [f32]) -> i32 = "req_poll_right_click"
@@ -180,6 +184,32 @@ pub layer LiveVstHost: requiem_core.VstHost needs { NativeSys } {
     fn vst_process(handle: i32, bpm: f64, beat: f64, playing: bool, mut out_l: [f32], mut out_r: [f32]) -> bool {
         vst_process(handle, bpm, beat, playing, mut out_l, mut out_r)
     }
+}
+
+pub fn nam_load(path: str) -> i32 needs { NativeSys } {
+    let pb = std.bytes.of_str(path)
+    NativeSys.nam_load(pb.view_of())
+}
+
+pub fn nam_unload(handle: i32) needs { NativeSys } {
+    if handle > 0 { NativeSys.nam_unload(handle) }
+}
+
+pub fn nam_unload_all() needs { NativeSys } {
+    NativeSys.nam_unload_all()
+}
+
+pub fn nam_process(handle: i32, mut buf_l: [f32], mut buf_r: [f32]) -> bool needs { NativeSys } {
+    if handle <= 0 { return false }
+    NativeSys.nam_process(handle, mut buf_l, mut buf_r) != 0
+}
+
+pub layer LiveNamHost: requiem_core.NamHost needs { NativeSys } {
+    fn nam_process(handle: i32, mut buf_l: [f32], mut buf_r: [f32]) -> bool {
+        nam_process(handle, mut buf_l, mut buf_r)
+    }
+    fn nam_unload(handle: i32) { nam_unload(handle) }
+    fn nam_unload_all() { nam_unload_all() }
 }
 
 pub fn reveal_in_explorer(path: str) -> bool needs { NativeSys } {

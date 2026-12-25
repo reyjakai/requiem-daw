@@ -92,7 +92,7 @@ fn draw_studio(s: DawState, mut v: ui.View<Msg>) {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, requiem_native.NativeSys, requiem_native.LiveVstHost } {
+    provide { std.sys.Host, ui.WindowHost, requiem_native.NativeSys, requiem_native.LiveVstHost, requiem_native.LiveNamHost } {
         let args = std.os.args()
         for i in 0..args.len() {
             if args[i] == "--render-wav" && i + 1u64 < args.len() {
@@ -321,7 +321,10 @@ pub fn main() -> u8 {
                 })
                 let core = requiem_dsp.RenderCore.new(44100.0, move p)
                 if !is_builtin {
-                    if src.ends_with(".prismkit") || src.ends_with(".requiemkit") {
+                    if src.ends_with(".sfz") || src.ends_with(".SFZ") {
+                        let kopt: Option<requiem_core.RequiemKit> = try requiem_core.load_sfz_file(src)
+                        if move kopt is .Some(kit) { core.set_track_kit(tid, .Some(move kit)) } else { return 2u8 }
+                    } else if src.ends_with(".prismkit") || src.ends_with(".requiemkit") {
                         let kopt: Option<requiem_core.RequiemKit> = try requiem_core.load_kit_file(src)
                         if move kopt is .Some(kit) { core.set_track_kit(tid, .Some(move kit)) } else { return 2u8 }
                     } else {
@@ -417,9 +420,9 @@ pub fn main() -> u8 {
                     requiem_core.Instrument.Vst { params: requiem_core.VstPluginParams { plugin_name: requiem_core.file_basename(gtr_src), plugin_path: gtr_src.clone() } }
                 }
                 let r_fx = if is_death {
-                    requiem_core.TrackFxParams { amp_enabled: true, amp_gain: 0.72, amp_bass: 0.25, amp_mid: -0.25, amp_treble: 0.28, amp_gate: 0.10, amp_cab: true, eq_low_db: 2.0, eq_high_db: 1.5, double_track: 0.82 }
+                    requiem_core.TrackFxParams { amp_enabled: true, amp_boost: true, amp_gain: 0.72, amp_bass: 0.25, amp_mid: -0.25, amp_treble: 0.28, amp_gate: 0.06, amp_cab: true, cab_model: 0u8, eq_low_db: 2.0, eq_high_db: 1.5, double_track: 0.82 }
                 } else {
-                    requiem_core.TrackFxParams { amp_enabled: true, amp_gain: 0.58, amp_bass: 0.18, amp_mid: 0.18, amp_treble: 0.30, amp_gate: 0.08, amp_cab: true, eq_mid_db: 1.5, eq_high_db: 2.0, double_track: 0.76 }
+                    requiem_core.TrackFxParams { amp_enabled: true, amp_boost: true, amp_gain: 0.58, amp_bass: 0.18, amp_mid: 0.18, amp_treble: 0.30, amp_gate: 0.05, amp_cab: true, cab_model: 1u8, eq_mid_db: 1.5, eq_high_db: 2.0, double_track: 0.76 }
                 }
                 p.tracks.push(requiem_core.Track {
                     id: r_tid,
@@ -464,7 +467,7 @@ pub fn main() -> u8 {
                         instrument: move l_inst,
                         volume: 0.72,
                         pan: 0.08,
-                        fx: requiem_core.TrackFxParams { amp_enabled: true, amp_gain: 0.64, amp_mid: 0.30, amp_treble: 0.32, amp_cab: true, delay_mix: 0.22, delay_div: 1u8, delay_feedback: 0.36, reverb_mix: 0.20, reverb_size: 0.78 },
+                        fx: requiem_core.TrackFxParams { amp_enabled: true, amp_boost: true, amp_gain: 0.64, amp_mid: 0.30, amp_treble: 0.32, amp_gate: 0.04, amp_cab: true, cab_model: 1u8, delay_mix: 0.22, delay_div: 1u8, delay_feedback: 0.36, reverb_mix: 0.20, reverb_size: 0.78 },
                         clips: [requiem_core.PlaylistClip { id: l_cid, pattern_id: l_pid, start_beat: 0.0, length_beats: 32.0 }],
                     })
                 }
@@ -496,7 +499,10 @@ pub fn main() -> u8 {
                 let core = requiem_dsp.RenderCore.new(44100.0, move p)
                 defer requiem_native.vst_destroy_all()
                 if !is_builtin_g {
-                    if gtr_src.ends_with(".prismkit") || gtr_src.ends_with(".requiemkit") {
+                    if gtr_src.ends_with(".sfz") || gtr_src.ends_with(".SFZ") {
+                        let kopt: Option<requiem_core.RequiemKit> = try requiem_core.load_sfz_file(gtr_src)
+                        if move kopt is .Some(kit) { core.set_track_kit(r_tid, .Some(move kit)) } else { return 2u8 }
+                    } else if gtr_src.ends_with(".prismkit") || gtr_src.ends_with(".requiemkit") {
                         let kopt: Option<requiem_core.RequiemKit> = try requiem_core.load_kit_file(gtr_src)
                         if move kopt is .Some(kit) { core.set_track_kit(r_tid, .Some(move kit)) } else { return 2u8 }
                     } else {
@@ -576,17 +582,19 @@ pub fn main() -> u8 {
                         gtr_ids.push(tid)
                         let is_lead = nl.contains("lead")
                         proj.tracks[ti].instrument = .Vst { params: requiem_core.VstPluginParams { plugin_name: requiem_core.file_basename(gtr_vst), plugin_path: gtr_vst.clone() } }
-                        proj.tracks[ti].volume = if is_lead { 0.62 } else { 0.46 }
-                        proj.tracks[ti].pan = if nl.contains("#2") { 0.45 } else if is_lead { -0.30 } else if nl.contains("chug") { -0.55 } else { 0.55 }
+                        proj.tracks[ti].volume = if is_lead { 0.44 } else { 0.36 }
+                        proj.tracks[ti].pan = if nl.contains("#2") { 0.48 } else if is_lead { -0.34 } else if nl.contains("chug") { -0.62 } else { 0.62 }
                         proj.tracks[ti].fx = if is_death {
                             requiem_core.TrackFxParams {
                                 amp_enabled: true,
+                                amp_boost: true,
                                 amp_gain: if is_lead { 0.68 } else { 0.72 },
                                 amp_bass: 0.22,
                                 amp_mid: if is_lead { 0.22 } else { -0.24 },
                                 amp_treble: 0.26,
-                                amp_gate: 0.10,
+                                amp_gate: 0.05,
                                 amp_cab: true,
+                                cab_model: 0u8,
                                 delay_mix: if is_lead { 0.18 } else { 0.0 },
                                 delay_div: 1u8,
                                 delay_feedback: 0.30,
@@ -596,12 +604,14 @@ pub fn main() -> u8 {
                         } else {
                             requiem_core.TrackFxParams {
                                 amp_enabled: true,
+                                amp_boost: true,
                                 amp_gain: if is_lead { 0.62 } else { 0.56 },
                                 amp_bass: 0.16,
                                 amp_mid: if is_lead { 0.30 } else { 0.16 },
                                 amp_treble: 0.32,
-                                amp_gate: 0.08,
+                                amp_gate: 0.04,
                                 amp_cab: true,
+                                cab_model: 1u8,
                                 delay_mix: if is_lead { 0.24 } else { 0.0 },
                                 delay_div: 1u8,
                                 delay_feedback: 0.34,
@@ -648,6 +658,31 @@ pub fn main() -> u8 {
                 let wav = requiem_dsp.encode_wav_pcm16(rendered.0.view_of(), rendered.1.view_of(), 44100u32)
                 let _ = std.sys.Fs.write(out_path, wav) catch { _ => return 4u8 }
                 let _ = std.sys.Stdio.write_out(std.bytes.of_str("Rendered FLP Metal (${style}) -> ${out_path}\n").view_of()) catch { _ => () }
+                return 0u8
+            }
+            if args[i] == "--test-nam" && i + 1u64 < args.len() {
+                let npath = args[i + 1u64]
+                let nh = requiem_native.nam_load(npath)
+                if nh <= 0 {
+                    let _ = std.sys.Stdio.write_out(std.bytes.of_str("NAM load failed: ${npath}\n").view_of()) catch { _ => () }
+                    return 2u8
+                }
+                defer requiem_native.nam_unload(nh)
+                let l = Vec.filled(512u64, 0.0f32)
+                let r = Vec.filled(512u64, 0.0f32)
+                for fi in 0..512u64 {
+                    let v = std.f32.sin(fi.to_f32() * 110.0 * std.f32.TAU / 44100.0) * 0.45
+                    l[fi] = v
+                    r[fi] = v
+                }
+                let ok = requiem_native.nam_process(nh, mut l.items.slice_mut(0u64, 512u64), mut r.items.slice_mut(0u64, 512u64))
+                if !ok { return 3u8 }
+                let pk: f32 = 0.0
+                for fi in 0..512u64 {
+                    let a = std.f32.abs(l[fi])
+                    if a > pk { pk = a }
+                }
+                let _ = std.sys.Stdio.write_out(std.bytes.of_str("Live NAM OK! peak=${fmt_f2(pk)} (${npath})\n").view_of()) catch { _ => () }
                 return 0u8
             }
         }
@@ -792,6 +827,7 @@ pub fn main() -> u8 {
         defer {
             save_window_config(requiem_native.is_maximized())
             requiem_native.vst_destroy_all()
+            requiem_native.nam_unload_all()
             requiem_native.midi_stop()
             requiem_native.audio_in_stop()
             requiem_native.audio_stop()
