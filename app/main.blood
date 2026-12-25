@@ -347,6 +347,309 @@ pub fn main() -> u8 {
                 let _ = std.sys.Stdio.write_out(std.bytes.of_str("Rendered drum demo (${style}, ${src}) -> ${out_path}\n").view_of()) catch { _ => () }
                 return 0u8
             }
+            if args[i] == "--render-guitar-demo" && i + 4u64 < args.len() {
+                let gtr_src = args[i + 1u64]
+                let drm_src = args[i + 2u64]
+                let style = args[i + 3u64]
+                let out_path = args[i + 4u64]
+                let is_death = style == "death"
+                let bpm: f64 = if is_death { 205.0 } else { 185.0 }
+                let p = requiem_core.Project {
+                    name: if is_death { "Death Metal Guitar Showcase" } else { "Power Metal Guitar Showcase" },
+                    bpm,
+                    loop_enabled: false,
+                    loop_end_beat: 32.0,
+                    master_volume: 1.0,
+                    master_fx: requiem_core.MasterFxParams { glue_comp: 0.52, low_db: 1.6, high_db: 1.4, stereo_width: 1.18, ceiling_db: -0.2 },
+                }
+
+                // Track 1: Rhythm Metal Guitar (Odin III / .prismkit / Synth -> CryptAmp + 4x12 Cab + Stereo Double-Tracker!)
+                let r_pid = p.alloc_id()
+                let r_pat = requiem_core.Pattern.new(r_pid, "Rhythm Guitar", 32.0)
+                if is_death {
+                    // 205 BPM Death Metal: Bars 1-4 Phrygian tremolo/chug riff (E2-F2-G2-F2-E2-Bb2), Bars 5-8 crushing syncopated breakdown!
+                    let riff_p = [40u8, 40u8, 40u8, 41u8, 40u8, 40u8, 43u8, 41u8, 40u8, 40u8, 46u8, 45u8, 43u8, 41u8, 40u8, 41u8]
+                    for bar in 0..4u64 {
+                        let bb = bar.to_f64() * 4.0
+                        for s in 0..16u64 {
+                            let n1 = p.alloc_id()
+                            let pt = riff_p[s]
+                            r_pat.notes.push(requiem_core.Note { id: n1, pitch: pt, start_beat: bb + s.to_f64() * 0.25, duration_beats: 0.22, velocity: if s % 4u64 == 0u64 { 0.98 } else { 0.86 } })
+                            if s % 4u64 == 0u64 {
+                                let n5 = p.alloc_id()
+                                r_pat.notes.push(requiem_core.Note { id: n5, pitch: pt + 7u8, start_beat: bb + s.to_f64() * 0.25, duration_beats: 0.22, velocity: 0.88 })
+                            }
+                        }
+                    }
+                    let bd_offs: [f64] = [0.0, 0.5, 0.75, 1.5, 2.25, 2.5, 3.25, 3.75]
+                    for bar in 4..8u64 {
+                        let bb = bar.to_f64() * 4.0
+                        let root: u8 = if bar == 6u64 { 41u8 } else if bar == 7u64 { 46u8 } else { 40u8 }
+                        for off in bd_offs {
+                            let n1 = p.alloc_id()
+                            let n5 = p.alloc_id()
+                            r_pat.notes.push(requiem_core.Note { id: n1, pitch: root, start_beat: bb + off, duration_beats: 0.24, velocity: 0.98 })
+                            r_pat.notes.push(requiem_core.Note { id: n5, pitch: root + 7u8, start_beat: bb + off, duration_beats: 0.24, velocity: 0.92 })
+                        }
+                    }
+                } else {
+                    // 185 BPM Power Metal: Classic galloping power-chord rhythm (Em -> C -> D -> B -> Em -> G -> A -> B)!
+                    let roots = [40u8, 40u8, 48u8, 50u8, 40u8, 43u8, 45u8, 47u8]
+                    let gallops: [f64] = [0.0, 0.5, 0.75, 1.0, 1.5, 1.75, 2.0, 2.5, 2.75, 3.0, 3.5, 3.75]
+                    for bar in 0..8u64 {
+                        let bb = bar.to_f64() * 4.0
+                        let r = roots[bar]
+                        for off in gallops {
+                            let n1 = p.alloc_id()
+                            let n5 = p.alloc_id()
+                            r_pat.notes.push(requiem_core.Note { id: n1, pitch: r, start_beat: bb + off, duration_beats: 0.22, velocity: if off == 0.0 || off == 2.0 { 0.98 } else { 0.88 } })
+                            r_pat.notes.push(requiem_core.Note { id: n5, pitch: r + 7u8, start_beat: bb + off, duration_beats: 0.22, velocity: 0.86 })
+                        }
+                    }
+                }
+                p.patterns.push(move r_pat)
+                let r_cid = p.alloc_id()
+                let r_tid = p.alloc_id()
+                let is_builtin_g = gtr_src == "builtin"
+                let g_inst = if is_builtin_g {
+                    requiem_core.Instrument.Synth { params: requiem_core.SynthParams.preset_metal_chug() }
+                } else {
+                    requiem_core.Instrument.Vst { params: requiem_core.VstPluginParams { plugin_name: requiem_core.file_basename(gtr_src), plugin_path: gtr_src.clone() } }
+                }
+                let r_fx = if is_death {
+                    requiem_core.TrackFxParams { amp_enabled: true, amp_gain: 0.72, amp_bass: 0.25, amp_mid: -0.25, amp_treble: 0.28, amp_gate: 0.10, amp_cab: true, eq_low_db: 2.0, eq_high_db: 1.5, double_track: 0.82 }
+                } else {
+                    requiem_core.TrackFxParams { amp_enabled: true, amp_gain: 0.58, amp_bass: 0.18, amp_mid: 0.18, amp_treble: 0.30, amp_gate: 0.08, amp_cab: true, eq_mid_db: 1.5, eq_high_db: 2.0, double_track: 0.76 }
+                }
+                p.tracks.push(requiem_core.Track {
+                    id: r_tid,
+                    name: "Metal Rhythm Guitar",
+                    color: requiem_core.track_palette(0u64),
+                    instrument: move g_inst,
+                    volume: 0.76,
+                    fx: r_fx,
+                    clips: [requiem_core.PlaylistClip { id: r_cid, pattern_id: r_pid, start_beat: 0.0, length_beats: 32.0 }],
+                })
+
+                // Track 2: Soaring Power Metal Lead Guitar (LIVE Odin III too!)
+                let l_pid = p.alloc_id()
+                let l_pat = requiem_core.Pattern.new(l_pid, "Lead Guitar", 32.0)
+                let l_tid: u64 = 0u64
+                if !is_death {
+                    let lead: [(u8, f64, f64)] = [
+                        (64u8, 0.0, 1.0), (67u8, 1.0, 0.5), (71u8, 1.5, 1.0), (72u8, 2.5, 0.5), (71u8, 3.0, 1.0),
+                        (69u8, 4.0, 1.0), (67u8, 5.0, 1.0), (66u8, 6.0, 1.0), (64u8, 7.0, 1.0),
+                        (72u8, 8.0, 1.5), (71u8, 9.5, 0.5), (67u8, 10.0, 1.0), (69u8, 11.0, 1.0),
+                        (74u8, 12.0, 1.5), (72u8, 13.5, 0.5), (71u8, 14.0, 2.0),
+                        (76u8, 16.0, 0.5), (74u8, 16.5, 0.5), (72u8, 17.0, 0.5), (71u8, 17.5, 0.5), (76u8, 18.0, 1.0), (79u8, 19.0, 1.0),
+                        (78u8, 20.0, 1.0), (76u8, 21.0, 1.0), (74u8, 22.0, 1.0), (71u8, 23.0, 1.0),
+                        (76u8, 24.0, 1.0), (79u8, 25.0, 1.0), (81u8, 26.0, 1.0), (83u8, 27.0, 1.0), (88u8, 28.0, 3.5),
+                    ]
+                    for ln in lead {
+                        let nid = p.alloc_id()
+                        l_pat.notes.push(requiem_core.Note { id: nid, pitch: ln.0, start_beat: ln.1, duration_beats: ln.2, velocity: 0.94 })
+                    }
+                    p.patterns.push(move l_pat)
+                    let l_cid = p.alloc_id()
+                    l_tid = p.alloc_id()
+                    let l_inst = if is_builtin_g {
+                        requiem_core.Instrument.Synth { params: requiem_core.SynthParams.preset_shred_lead() }
+                    } else {
+                        requiem_core.Instrument.Vst { params: requiem_core.VstPluginParams { plugin_name: "Lead Guitar", plugin_path: gtr_src.clone() } }
+                    }
+                    p.tracks.push(requiem_core.Track {
+                        id: l_tid,
+                        name: "Power Shred Lead",
+                        color: requiem_core.track_palette(2u64),
+                        instrument: move l_inst,
+                        volume: 0.72,
+                        pan: 0.08,
+                        fx: requiem_core.TrackFxParams { amp_enabled: true, amp_gain: 0.64, amp_mid: 0.30, amp_treble: 0.32, amp_cab: true, delay_mix: 0.22, delay_div: 1u8, delay_feedback: 0.36, reverb_mix: 0.20, reverb_size: 0.78 },
+                        clips: [requiem_core.PlaylistClip { id: l_cid, pattern_id: l_pid, start_beat: 0.0, length_beats: 32.0 }],
+                    })
+                }
+
+                // Track 3: Metal Drums backing so the guitar locks into a full band!
+                let d_pid = p.alloc_id()
+                let d_pat = requiem_core.Pattern.new(d_pid, "Metal Drums", 32.0)
+                p.patterns.push(move d_pat)
+                let d_pix = p.patterns.len() - 1u64
+                requiem_core.stamp_drum_groove(mut p, d_pix, if is_death { .BlastBeat } else { .DoubleKick })
+                let d_cid = p.alloc_id()
+                let d_tid = p.alloc_id()
+                let has_drm_vst = drm_src != "none" && drm_src != "builtin"
+                let d_inst = if has_drm_vst {
+                    requiem_core.Instrument.Vst { params: requiem_core.VstPluginParams { plugin_name: requiem_core.file_basename(drm_src), plugin_path: drm_src.clone(), is_drum_kit: true } }
+                } else {
+                    requiem_core.Instrument.Sampler { params: requiem_core.SamplerParams.drum_kit() }
+                }
+                p.tracks.push(requiem_core.Track {
+                    id: d_tid,
+                    name: "Metal Drums",
+                    color: requiem_core.track_palette(3u64),
+                    instrument: move d_inst,
+                    volume: if has_drm_vst { 1.15 } else { 0.82 },
+                    fx: requiem_core.TrackFxParams { drum_fx_enabled: true, drum_punch: 0.62, drum_smash: 0.42, drum_room: 0.14 },
+                    clips: [requiem_core.PlaylistClip { id: d_cid, pattern_id: d_pid, start_beat: 0.0, length_beats: 32.0 }],
+                })
+
+                let core = requiem_dsp.RenderCore.new(44100.0, move p)
+                defer requiem_native.vst_destroy_all()
+                if !is_builtin_g {
+                    if gtr_src.ends_with(".prismkit") || gtr_src.ends_with(".requiemkit") {
+                        let kopt: Option<requiem_core.RequiemKit> = try requiem_core.load_kit_file(gtr_src)
+                        if move kopt is .Some(kit) { core.set_track_kit(r_tid, .Some(move kit)) } else { return 2u8 }
+                    } else {
+                        let empty: Vec<u8> = []
+                        let vh = requiem_native.vst_create(gtr_src, empty.view_of())
+                        if vh <= 0 { return 2u8 }
+                        let vst_st: i32 = 1
+                        let wi: u64 = 0u64
+                        while vst_st == 1 && wi < 800u64 { std.time.sleep(std.time.millis(10)); vst_st = requiem_native.vst_status(vh); wi += 1u64 }
+                        if vst_st != 2 { return 3u8 }
+                        core.set_track_vst_handle(r_tid, vh)
+                        if l_tid > 0u64 {
+                            let lh = requiem_native.vst_create(gtr_src, empty.view_of())
+                            if lh > 0 {
+                                let lst: i32 = 1
+                                let lwi: u64 = 0u64
+                                while lst == 1 && lwi < 800u64 { std.time.sleep(std.time.millis(10)); lst = requiem_native.vst_status(lh); lwi += 1u64 }
+                                if lst == 2 { core.set_track_vst_handle(l_tid, lh) }
+                            }
+                        }
+                        std.time.sleep(std.time.millis(1400))
+                    }
+                }
+                if has_drm_vst {
+                    let empty: Vec<u8> = []
+                    let dh = requiem_native.vst_create(drm_src, empty.view_of())
+                    if dh > 0 {
+                        let dst: i32 = 1
+                        let wi: u64 = 0u64
+                        while dst == 1 && wi < 800u64 { std.time.sleep(std.time.millis(10)); dst = requiem_native.vst_status(dh); wi += 1u64 }
+                        if dst == 2 {
+                            std.time.sleep(std.time.millis(1200))
+                            core.set_track_vst_handle(d_tid, dh)
+                        }
+                    }
+                }
+                let rendered = core.render_offline_stereo(25.0, false)
+                let wav = requiem_dsp.encode_wav_pcm16(rendered.0.view_of(), rendered.1.view_of(), 44100u32)
+                let _ = std.sys.Fs.write(out_path, wav) catch { _ => return 4u8 }
+                let _ = std.sys.Stdio.write_out(std.bytes.of_str("Rendered guitar demo (${style}) -> ${out_path}\n").view_of()) catch { _ => () }
+                return 0u8
+            }
+            if args[i] == "--render-flp-metal" && i + 4u64 < args.len() {
+                let flp_path = args[i + 1u64]
+                let gtr_vst = args[i + 2u64]
+                let style = args[i + 3u64]
+                let out_path = args[i + 4u64]
+                let is_death = style == "death"
+                let flp_opt: Option<requiem_core.Project> = try requiem_core.import_flp_file(flp_path)
+                let .Some(proj) = move flp_opt else { return 2u8 }
+                let info = "FLP '${proj.name}' BPM=${fmt_f1(proj.bpm.to_f32())} tracks=${proj.tracks.len()} loop_end=${fmt_f1(proj.loop_end_beat.to_f32())}\n"
+                let _ = std.sys.Stdio.write_out(std.bytes.of_str(info).view_of()) catch { _ => () }
+                proj.master_fx = requiem_core.MasterFxParams { glue_comp: 0.48, low_db: 1.5, high_db: 1.5, stereo_width: 1.16, ceiling_db: -0.2 }
+
+                // Inspect & route guitar/drum/bass tracks to live studio VSTs + Death or Power Metal CryptAmp!
+                let gtr_ids: Vec<u64> = []
+                let drm_ids: Vec<u64> = []
+                let bass_ids: Vec<u64> = []
+                for ti in 0..proj.tracks.len() {
+                    let tr_name = proj.tracks[ti].name.clone()
+                    let nl = tr_name.lower()
+                    let tid = proj.tracks[ti].id
+                    let n_cnt: u64 = 0u64
+                    if proj.first_pattern_for_track(ti) is .Some(pid) {
+                        if proj.pattern_index(pid) is .Some(pix) { n_cnt = proj.patterns[pix].notes.len() }
+                    }
+                    let _ = std.sys.Stdio.write_out(std.bytes.of_str("  Track ${ti}: '${tr_name}' (${proj.tracks[ti].instrument.short_label()}, notes=${n_cnt})\n").view_of()) catch { _ => () }
+                    if nl.contains("drum") || nl.contains("mldrum") || nl.contains("kit") {
+                        drm_ids.push(tid)
+                        proj.tracks[ti].volume = 1.25
+                        proj.tracks[ti].fx = requiem_core.TrackFxParams { drum_fx_enabled: true, drum_punch: 0.65, drum_smash: 0.45, drum_room: 0.16, eq_low_db: 2.0, eq_high_db: 2.0 }
+                    } else if nl.contains("bass") || nl.contains("abp") {
+                        bass_ids.push(tid)
+                        proj.tracks[ti].volume = 0.85
+                        proj.tracks[ti].fx = requiem_core.TrackFxParams { eq_low_db: 3.5, eq_high_db: 1.0 }
+                    } else if nl.contains("odin") || nl.contains("guitar") || nl.contains("gtr") || nl.contains("rhythm") || nl.contains("lead") {
+                        gtr_ids.push(tid)
+                        let is_lead = nl.contains("lead")
+                        proj.tracks[ti].instrument = .Vst { params: requiem_core.VstPluginParams { plugin_name: requiem_core.file_basename(gtr_vst), plugin_path: gtr_vst.clone() } }
+                        proj.tracks[ti].volume = if is_lead { 0.62 } else { 0.46 }
+                        proj.tracks[ti].pan = if nl.contains("#2") { 0.45 } else if is_lead { -0.30 } else if nl.contains("chug") { -0.55 } else { 0.55 }
+                        proj.tracks[ti].fx = if is_death {
+                            requiem_core.TrackFxParams {
+                                amp_enabled: true,
+                                amp_gain: if is_lead { 0.68 } else { 0.72 },
+                                amp_bass: 0.22,
+                                amp_mid: if is_lead { 0.22 } else { -0.24 },
+                                amp_treble: 0.26,
+                                amp_gate: 0.10,
+                                amp_cab: true,
+                                delay_mix: if is_lead { 0.18 } else { 0.0 },
+                                delay_div: 1u8,
+                                delay_feedback: 0.30,
+                                reverb_mix: if is_lead { 0.14 } else { 0.0 },
+                                double_track: if is_lead { 0.0 } else { 0.45 },
+                            }
+                        } else {
+                            requiem_core.TrackFxParams {
+                                amp_enabled: true,
+                                amp_gain: if is_lead { 0.62 } else { 0.56 },
+                                amp_bass: 0.16,
+                                amp_mid: if is_lead { 0.30 } else { 0.16 },
+                                amp_treble: 0.32,
+                                amp_gate: 0.08,
+                                amp_cab: true,
+                                delay_mix: if is_lead { 0.24 } else { 0.0 },
+                                delay_div: 1u8,
+                                delay_feedback: 0.34,
+                                reverb_mix: if is_lead { 0.18 } else { 0.04 },
+                                double_track: if is_lead { 0.0 } else { 0.40 },
+                            }
+                        }
+                    }
+                }
+                let core = requiem_dsp.RenderCore.new(44100.0, move proj)
+                defer requiem_native.vst_destroy_all()
+                let empty: Vec<u8> = []
+                for gid in gtr_ids {
+                    let vh = requiem_native.vst_create(gtr_vst, empty.view_of())
+                    if vh > 0 {
+                        let st: i32 = 1
+                        let wi: u64 = 0u64
+                        while st == 1 && wi < 800u64 { std.time.sleep(std.time.millis(10)); st = requiem_native.vst_status(vh); wi += 1u64 }
+                        if st == 2 { core.set_track_vst_handle(gid, vh) }
+                    }
+                }
+                let mld_path = "C:\\Program Files\\Common Files\\VST3\\MLDrums.vst3"
+                for did in drm_ids {
+                    let dh = requiem_native.vst_create(mld_path, empty.view_of())
+                    if dh > 0 {
+                        let st: i32 = 1
+                        let wi: u64 = 0u64
+                        while st == 1 && wi < 800u64 { std.time.sleep(std.time.millis(10)); st = requiem_native.vst_status(dh); wi += 1u64 }
+                        if st == 2 { core.set_track_vst_handle(did, dh) }
+                    }
+                }
+                let abp_path = "C:\\Program Files\\Common Files\\VST3\\ABP.vst3"
+                for bid in bass_ids {
+                    let bh = requiem_native.vst_create(abp_path, empty.view_of())
+                    if bh > 0 {
+                        let st: i32 = 1
+                        let wi: u64 = 0u64
+                        while st == 1 && wi < 800u64 { std.time.sleep(std.time.millis(10)); st = requiem_native.vst_status(bh); wi += 1u64 }
+                        if st == 2 { core.set_track_vst_handle(bid, bh) }
+                    }
+                }
+                std.time.sleep(std.time.millis(1500))
+                let rendered = core.render_offline_stereo(18.0, false)
+                let wav = requiem_dsp.encode_wav_pcm16(rendered.0.view_of(), rendered.1.view_of(), 44100u32)
+                let _ = std.sys.Fs.write(out_path, wav) catch { _ => return 4u8 }
+                let _ = std.sys.Stdio.write_out(std.bytes.of_str("Rendered FLP Metal (${style}) -> ${out_path}\n").view_of()) catch { _ => () }
+                return 0u8
+            }
         }
 
         let state = DawState.init()

@@ -25,16 +25,22 @@ priv fn OnePole.hp(mut f: OnePole, x: f32, coeff: f32) -> f32 {
 /// 6. Gothic Hall Stereo Reverb
 pub struct TrackFxProcessor {
     sample_rate: f32
-    // CryptAmp states
+    // CryptAmp states (5150 / Dual Rectifier Tube Preamp + 4-pole Vintage 30 4x12 Cab)
     gate_env: f32 = 0.0
     amp_hp_l: OnePole = OnePole {}
     amp_hp_r: OnePole = OnePole {}
     cab_lp1_l: OnePole = OnePole {}
     cab_lp2_l: OnePole = OnePole {}
+    cab_lp3_l: OnePole = OnePole {}
+    cab_lp4_l: OnePole = OnePole {}
     cab_lp1_r: OnePole = OnePole {}
     cab_lp2_r: OnePole = OnePole {}
+    cab_lp3_r: OnePole = OnePole {}
+    cab_lp4_r: OnePole = OnePole {}
     cab_res_l: OnePole = OnePole {}
     cab_res_r: OnePole = OnePole {}
+    cab_thump_l: OnePole = OnePole {}
+    cab_thump_r: OnePole = OnePole {}
     // VGM Crusher states
     crush_cnt: f32 = 0.0
     crush_hold_l: f32 = 0.0
@@ -106,10 +112,11 @@ priv fn db_to_lin(db: f32) -> f32 {
 }
 
 priv fn crypt_amp_stage(x: f32, drive: f32) -> f32 {
-    // Stage 1: asymmetric preamp tube clipping (adds rich even+odd metal harmonics)
-    let s1 = std.f32.tanh((x + 0.06) * drive) - std.f32.tanh(0.06 * drive) * 0.5
-    // Stage 2: tight power-amp saturation
-    std.f32.tanh(s1 * (1.2 + drive * 0.12)) * 0.72
+    // Tube-Screamer style tight input trim + 3-stage cascaded 12AX7 tube saturation (crunchy, zero harsh fuzz!)
+    let pre = x * 0.42
+    let s1 = std.f32.tanh((pre + 0.04) * drive) - std.f32.tanh(0.04 * drive) * 0.45
+    let s2 = std.f32.tanh((s1 - 0.03) * (1.35 + drive * 0.22)) + std.f32.tanh(0.03 * 1.35) * 0.35
+    std.f32.tanh(s2 * 1.25) * 0.82
 }
 
 pub fn TrackFxProcessor.process_block(
@@ -126,14 +133,15 @@ pub fn TrackFxProcessor.process_block(
     let sr = p.sample_rate
 
     // Precompute coefficients once per block
-    let hp_c = std.f32.clamp(2.0 * std.f32.PI * 85.0 / sr, 0.001, 0.4)
-    let cab_lp_c = std.f32.clamp(2.0 * std.f32.PI * 3100.0 / sr, 0.01, 0.70)
-    let cab_mid_c = std.f32.clamp(2.0 * std.f32.PI * 1150.0 / sr, 0.01, 0.6)
+    let hp_c = std.f32.clamp(2.0 * std.f32.PI * 105.0 / sr, 0.001, 0.4)
+    let cab_lp_c = std.f32.clamp(2.0 * std.f32.PI * 3650.0 / sr, 0.01, 0.65)
+    let cab_mid_c = std.f32.clamp(2.0 * std.f32.PI * 1250.0 / sr, 0.01, 0.6)
+    let cab_th_c = std.f32.clamp(2.0 * std.f32.PI * 180.0 / sr, 0.003, 0.35)
     let eq_lo_c = std.f32.clamp(2.0 * std.f32.PI * 220.0 / sr, 0.005, 0.4)
     let eq_hi_c = std.f32.clamp(2.0 * std.f32.PI * 2800.0 / sr, 0.02, 0.7)
 
-    let amp_drive = 1.8 + std.f32.clamp(fx.amp_gain, 0.0, 1.0) * 18.0
-    let gate_thresh = std.f32.clamp(fx.amp_gate, 0.0, 1.0) * 0.08
+    let amp_drive = 1.6 + std.f32.clamp(fx.amp_gain, 0.0, 1.0) * 10.5
+    let gate_thresh = std.f32.clamp(fx.amp_gate, 0.0, 1.0) * 0.05
 
     let has_eq = std.f32.abs(fx.eq_low_db) > 0.1 || std.f32.abs(fx.eq_mid_db) > 0.1 || std.f32.abs(fx.eq_high_db) > 0.1
     let g_lo = db_to_lin(std.f32.clamp(fx.eq_low_db, -12.0, 12.0))
@@ -181,24 +189,31 @@ pub fn TrackFxProcessor.process_block(
             l = crypt_amp_stage(l, amp_drive)
             r = crypt_amp_stage(r, amp_drive)
 
-            // 4x12 Cabinet simulation (dual-pole speaker rolloff + cab presence)
+            // 4-pole Vintage 30 4x12 Cabinet simulation (steep 24 dB/oct fizz rolloff + 180Hz cab thump + V30 bite!)
             if fx.amp_cab {
                 let c1l = p.cab_lp1_l.lp(l, cab_lp_c)
                 let c2l = p.cab_lp2_l.lp(c1l, cab_lp_c)
+                let c3l = p.cab_lp3_l.lp(c2l, cab_lp_c)
+                let c4l = p.cab_lp4_l.lp(c3l, cab_lp_c)
+
                 let c1r = p.cab_lp1_r.lp(r, cab_lp_c)
                 let c2r = p.cab_lp2_r.lp(c1r, cab_lp_c)
-                let ml = p.cab_res_l.lp(c2l, cab_mid_c)
-                let mr = p.cab_res_r.lp(c2r, cab_mid_c)
-                // Tone stack: bass / mid scoop / treble bite
-                let low_l = ml
-                let hi_l = c2l - ml
-                let low_r = mr
-                let hi_r = c2r - mr
-                l = low_l * (1.0 + fx.amp_bass * 0.55) + hi_l * (1.0 + fx.amp_treble * 0.65) + (c2l - low_l * 0.5) * (fx.amp_mid * 0.45)
-                r = low_r * (1.0 + fx.amp_bass * 0.55) + hi_r * (1.0 + fx.amp_treble * 0.65) + (c2r - low_r * 0.5) * (fx.amp_mid * 0.45)
+                let c3r = p.cab_lp3_r.lp(c2r, cab_lp_c)
+                let c4r = p.cab_lp4_r.lp(c3r, cab_lp_c)
+
+                let th_l = p.cab_thump_l.lp(c4l, cab_th_c)
+                let th_r = p.cab_thump_r.lp(c4r, cab_th_c)
+                let ml = p.cab_res_l.lp(c4l, cab_mid_c)
+                let mr = p.cab_res_r.lp(c4r, cab_mid_c)
+                let bite_l = c4l - ml
+                let bite_r = c4r - mr
+                let mid_l = ml - th_l
+                let mid_r = mr - th_r
+                l = th_l * (1.15 + fx.amp_bass * 0.60) + mid_l * (0.95 + fx.amp_mid * 0.55) + bite_l * (1.25 + fx.amp_treble * 0.65)
+                r = th_r * (1.15 + fx.amp_bass * 0.60) + mid_r * (0.95 + fx.amp_mid * 0.55) + bite_r * (1.25 + fx.amp_treble * 0.65)
             }
-            l *= 0.82
-            r *= 0.82
+            l *= 0.92
+            r *= 0.92
         }
 
         // 2. VGM Crusher (Bitcrusher & Sample-Rate Decimator)
