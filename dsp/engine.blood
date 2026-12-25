@@ -14,6 +14,7 @@ priv struct TrackSlot {
     synth: RequiemSynth
     sampler: SamplerInstrument
     kit: KitPlayer
+    audio_samples: Vec<LoadedSample>
     fx: TrackFxProcessor
     active_notes: Vec<ActiveSeqNote>
 }
@@ -24,6 +25,7 @@ priv fn TrackSlot.new(track_id: u64, sample_rate: f32) -> TrackSlot {
         synth: RequiemSynth.new(sample_rate),
         sampler: SamplerInstrument.new(sample_rate),
         kit: KitPlayer.new(sample_rate),
+        audio_samples: [],
         fx: TrackFxProcessor.new(sample_rate),
         active_notes: [],
     }
@@ -49,6 +51,10 @@ pub struct RenderCore {
     preview_params: requiem_core.SamplerParams
     scratch_l: Vec<f32>
     scratch_r: Vec<f32>
+    live_in_l: Vec<f32>
+    live_in_r: Vec<f32>
+    live_in_read: u64 = 0u64
+    live_in_len: u64 = 0u64
 }
 
 pub fn RenderCore.new(sample_rate: f32, move project: requiem_core.Project) -> RenderCore {
@@ -62,6 +68,8 @@ pub fn RenderCore.new(sample_rate: f32, move project: requiem_core.Project) -> R
         preview_params: requiem_core.SamplerParams.drum(.MetalKick, .None),
         scratch_l: Vec.filled(2048u64, 0.0f32),
         scratch_r: Vec.filled(2048u64, 0.0f32),
+        live_in_l: Vec.filled(8192u64, 0.0f32),
+        live_in_r: Vec.filled(8192u64, 0.0f32),
     }
     core.sync_slots()
     core
@@ -141,6 +149,7 @@ pub fn RenderCore.preview_note_on(mut c: RenderCore, track_id: u64, pitch: u8, v
                         c.slots[si].synth.note_on(pitch, velocity, requiem_core.SynthParams.preset_cyber_lead())
                     }
                 }
+                .AudioTrack { .. } => {}
             }
             return
         }
@@ -164,6 +173,7 @@ pub fn RenderCore.preview_note_off(mut c: RenderCore, track_id: u64, pitch: u8) 
                         c.slots[si].synth.note_off(pitch)
                     }
                 }
+                .AudioTrack { .. } => {}
             }
             return
         }
@@ -192,6 +202,58 @@ pub fn RenderCore.set_track_sample(mut c: RenderCore, track_id: u64, move sample
     }
 }
 
+pub fn RenderCore.add_track_audio_sample(mut c: RenderCore, track_id: u64, move sample: LoadedSample) -> u64 {
+    c.sync_slots()
+    if c.slot_index(track_id) is .Some(si) {
+        let idx = c.slots[si].audio_samples.len()
+        c.slots[si].audio_samples.push(move sample)
+        return idx
+    }
+    0u64
+}
+
+pub fn RenderCore.clear_track_audio_samples(mut c: RenderCore, track_id: u64) {
+    if c.slot_index(track_id) is .Some(si) {
+        c.slots[si].audio_samples.clear()
+    }
+}
+
+pub fn RenderCore.feed_live_input(mut c: RenderCore, left: [f32], right: [f32]) {
+    let n = std.num.min(std.num.min(left.len(), right.len()), c.live_in_l.len())
+    for i in 0..n {
+        c.live_in_l[i] = left[i]
+        c.live_in_r[i] = right[i]
+    }
+    c.live_in_read = 0u64
+    c.live_in_len = n
+}
+
+/// Downsample peak amplitudes of a loaded AudioTrack clip for crisp Playlist waveform drawing.
+pub fn RenderCore.audio_clip_peaks(c: RenderCore, track_id: u64, sample_idx: u64, buckets: u64) -> Vec<f32> {
+    let out = Vec.filled(std.num.max(buckets, 1u64), 0.0f32)
+    let .Some(si) = c.slot_index(track_id) else { return out }
+    if sample_idx >= c.slots[si].audio_samples.len() { return out }
+    let smp = c.slots[si].audio_samples[sample_idx]
+    let total = smp.left.len()
+    if total == 0u64 { return out }
+    let nb = out.len()
+    for bi in 0..nb {
+        let s0 = (bi * total) / nb
+        let s1 = std.num.max(((bi + 1u64) * total) / nb, s0 + 1u64)
+        let lim = std.num.min(s1, total)
+        let stride = std.num.max((lim - s0) / 16u64, 1u64)
+        let pk: f32 = 0.0
+        let k = s0
+        while k < lim {
+            let a = std.f32.max(std.f32.abs(smp.left[k]), std.f32.abs(smp.right[k]))
+            if a > pk { pk = a }
+            k += stride
+        }
+        out[bi] = std.f32.clamp(pk, 0.0, 1.0)
+    }
+    out
+}
+
 pub fn RenderCore.release_all_seq_notes(mut c: RenderCore) needs { requiem_core.VstHost } {
     for ti in 0..c.project.tracks.len() {
         let tid = c.project.tracks[ti].id
@@ -210,6 +272,7 @@ pub fn RenderCore.release_all_seq_notes(mut c: RenderCore) needs { requiem_core.
                             c.slots[si].synth.note_off(an.pitch)
                         }
                     }
+                    .AudioTrack { .. } => {}
                 }
             }
             c.slots[si].active_notes.clear()
@@ -357,6 +420,7 @@ priv fn RenderCore.render_subblock(
                                 c.slots[si].synth.note_off(an.pitch)
                             }
                         }
+                        .AudioTrack { .. } => {}
                     }
                 } else {
                     keep.push(an)
@@ -387,7 +451,7 @@ priv fn RenderCore.render_subblock(
                                                 c.slots[si].synth.slide_to(note.pitch, note.fine_pitch, note.velocity, dur_sec)
                                             }
                                         }
-                                        .Sampler { .. } => {}
+                                        .Sampler { .. } | .AudioTrack { .. } => {}
                                     }
                                 } else {
                                     match c.project.tracks[ti].instrument {
@@ -403,6 +467,7 @@ priv fn RenderCore.render_subblock(
                                                 c.slots[si].synth.note_on_ex(note.pitch, note.velocity, note.fine_pitch, note.pan, requiem_core.SynthParams.preset_cyber_lead())
                                             }
                                         }
+                                        .AudioTrack { .. } => {}
                                     }
                                     c.slots[si].active_notes.push(ActiveSeqNote { pitch: note.pitch, end_beat: abs_e })
                                 }
@@ -518,6 +583,55 @@ priv fn RenderCore.render_subblock(
                         1.0,
                         1.0,
                     )
+                }
+            }
+            .AudioTrack { input_monitor } => {
+                // 1. Stream all overlapping Playlist AudioClips with linear interpolation + smooth fade-in/out!
+                if do_seq {
+                    let sr_f = c.sample_rate.to_f64()
+                    let bpm_now = std.f64.max(bpm, 20.0)
+                    let sec_per_beat = 60.0 / bpm_now
+                    for ac in c.project.tracks[ti].audio_clips {
+                        if ac.start_beat + ac.length_beats <= b0 || ac.start_beat >= b1 { continue }
+                        if ac.sample_idx >= c.slots[si].audio_samples.len() { continue }
+                        let smp = c.slots[si].audio_samples[ac.sample_idx]
+                        let slen = smp.left.len()
+                        if slen < 2u64 { continue }
+                        let clip_dur_sec = ac.length_beats * sec_per_beat
+                        let sr_scale = smp.sample_rate.to_f64()
+                        let base_t = (b0 - ac.start_beat) * sec_per_beat
+                        for fi in 0..frames {
+                            let rel_sec = base_t + (fi.to_f64() / sr_f)
+                            if rel_sec < 0.0 || rel_sec >= clip_dur_sec { continue }
+                            let src_sec = rel_sec + ac.offset_sec
+                            if src_sec < 0.0 { continue }
+                            let pos_f = src_sec * sr_scale
+                            let i0 = pos_f.to_u64()
+                            if i0 + 1u64 >= slen { continue }
+                            let frac = (pos_f - i0.to_f64()).to_f32()
+                            let l = smp.left[i0] + (smp.left[i0 + 1u64] - smp.left[i0]) * frac
+                            let r = smp.right[i0] + (smp.right[i0 + 1u64] - smp.right[i0]) * frac
+                            // Smooth fade-in and fade-out envelope
+                            let env: f32 = 1.0
+                            let fin = std.f32.max(ac.fade_in_sec, 0.002).to_f64()
+                            let fout = std.f32.max(ac.fade_out_sec, 0.002).to_f64()
+                            if rel_sec < fin { env *= (rel_sec / fin).to_f32() }
+                            if clip_dur_sec - rel_sec < fout { env *= ((clip_dur_sec - rel_sec) / fout).to_f32() }
+                            let g = env * ac.gain
+                            c.scratch_l[fi] += l * g
+                            c.scratch_r[fi] += r * g
+                        }
+                    }
+                }
+                // 2. Mix live hardware audio input (guitar / vocal mic) right into this track's CryptAmp & FX rack!
+                if input_monitor && c.live_in_read < c.live_in_len {
+                    let avail = c.live_in_len - c.live_in_read
+                    let take = std.num.min(avail, frames)
+                    for fi in 0..take {
+                        c.scratch_l[fi] += c.live_in_l[c.live_in_read + fi]
+                        c.scratch_r[fi] += c.live_in_r[c.live_in_read + fi]
+                    }
+                    c.live_in_read += take
                 }
             }
         }

@@ -195,3 +195,50 @@ test "tempo automation slows playhead progression accurately mid-song" {
         assert(core.playhead_beat > 1.90 && core.playhead_beat < 2.15)
     }
 }
+
+test "audio track streams waveform clip and live monitor through cryptamp fx" {
+    provide { requiem_core.VstHost.Null } {
+        let p = requiem_core.Project { name: "AudioTest", bpm: 120.0, loop_end_beat: 16.0 }
+        let tid = p.alloc_id()
+        let cid = p.alloc_id()
+        p.tracks.push(requiem_core.Track {
+            id: tid,
+            name: "Guitar DI",
+            color: requiem_core.track_palette(0u64),
+            instrument: .AudioTrack { input_monitor: true },
+            volume: 0.90,
+            fx: requiem_core.TrackFxParams { amp_enabled: true, amp_gain: 0.75, amp_cab: true },
+            audio_clips: [requiem_core.AudioClip { id: cid, sample_idx: 0u64, start_beat: 0.0, length_beats: 4.0 }],
+        })
+        let core = RenderCore.new(44100.0, move p)
+        let n_s: u64 = 22050u64
+        let sl = Vec.filled(n_s, 0.0f32)
+        let sr = Vec.filled(n_s, 0.0f32)
+        for i in 0..n_s {
+            let v = std.f32.sin(i.to_f32() * 110.0 * std.f32.TAU / 44100.0) * 0.45
+            sl[i] = v
+            sr[i] = v
+        }
+        let sidx = core.add_track_audio_sample(tid, LoadedSample { path: "guitar.wav", sample_rate: 44100.0, left: move sl, right: move sr })
+        assert(sidx == 0u64)
+        let peaks = core.audio_clip_peaks(tid, 0u64, 16u64)
+        assert(peaks.len() == 16u64 && peaks[4u64] > 0.35)
+
+        // 1. Test clip streaming through CryptAmp
+        core.playing = true
+        let ol = Vec.filled(4096u64, 0.0f32)
+        let or_b = Vec.filled(4096u64, 0.0f32)
+        core.render_block(mut ol.items.slice_mut(0u64, 4096u64), mut or_b.items.slice_mut(0u64, 4096u64))
+        assert(rms_stereo(ol.view_of(), or_b.view_of()) > 0.08)
+
+        // 2. Test live input monitoring while paused (feed guitar DI -> CryptAmp)
+        core.playing = false
+        let live_l = Vec.filled(512u64, 0.25f32)
+        let live_r = Vec.filled(512u64, 0.25f32)
+        core.feed_live_input(live_l.view_of(), live_r.view_of())
+        let ml = Vec.filled(512u64, 0.0f32)
+        let mr = Vec.filled(512u64, 0.0f32)
+        core.render_block(mut ml.items.slice_mut(0u64, 512u64), mut mr.items.slice_mut(0u64, 512u64))
+        assert(rms_stereo(ml.view_of(), mr.view_of()) > 0.05)
+    }
+}

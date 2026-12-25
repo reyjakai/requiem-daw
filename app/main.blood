@@ -248,10 +248,45 @@ pub fn main() -> u8 {
                 }
             }
         }
+        if std.sys.Env.var("REQUIEM_OPEN_M4") is .Some(v) {
+            if v == "1" {
+                let bp = requiem_core.Project.boss_battle_metal()
+                let tid = bp.alloc_id()
+                let cid = bp.alloc_id()
+                bp.tracks.push(requiem_core.Track {
+                    id: tid,
+                    name: "Live Guitar DI",
+                    color: requiem_core.track_palette(3u64),
+                    instrument: .AudioTrack { input_monitor: true },
+                    volume: 0.90,
+                    fx: requiem_core.TrackFxParams { amp_enabled: true, amp_gain: 0.78, amp_bass: 0.25, amp_mid: -0.25, amp_treble: 0.30, amp_cab: true },
+                    audio_clips: [requiem_core.AudioClip { id: cid, sample_idx: 0u64, start_beat: 0.0, length_beats: 16.0 }],
+                    audio_clip_paths: ["Guitar_Riff_Take1.wav"],
+                })
+                state.core.set_project(move bp)
+                // Synthesize a realistic heavy palm-muted guitar waveform preview for the AudioClip
+                let n_s: u64 = 44100u64 * 4u64
+                let wl = Vec.filled(n_s, 0.0f32)
+                let wr = Vec.filled(n_s, 0.0f32)
+                for i in 0..n_s {
+                    let t = i.to_f32() / 44100.0
+                    let env = std.f32.abs(std.f32.sin(t * 9.0)) * 0.75 + 0.15
+                    let sig = std.f32.tanh((std.f32.sin(t * 82.4 * std.f32.TAU) + std.f32.sin(t * 123.5 * std.f32.TAU) * 0.7) * 2.2) * env
+                    wl[i] = sig
+                    wr[i] = sig * 0.96
+                }
+                let _ = state.core.add_track_audio_sample(tid, requiem_dsp.LoadedSample { path: "Guitar_Riff_Take1.wav", sample_rate: 44100.0, left: move wl, right: move wr })
+                state.queue_track_loads()
+                state.track_states[state.core.project.tracks.len() - 1u64] = .Ready
+                state.selected_track = state.core.project.tracks.len() - 1u64
+                state.reset_view_for_project()
+            }
+        }
         defer {
             save_window_config(requiem_native.is_maximized())
             requiem_native.vst_destroy_all()
             requiem_native.midi_stop()
+            requiem_native.audio_in_stop()
             requiem_native.audio_stop()
         }
 

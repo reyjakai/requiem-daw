@@ -13,6 +13,12 @@ uint32_t req_audio_push(const float *left, size_t left_len, const float *right, 
 }
 void req_audio_flush(void) {}
 uint32_t req_audio_underruns(void) { return 0; }
+int32_t req_audio_in_start(uint32_t sample_rate) { (void)sample_rate; return 0; }
+void req_audio_in_stop(void) {}
+uint32_t req_audio_in_pop(float *out_l, size_t l_len, float *out_r, size_t r_len) {
+    (void)out_l; (void)l_len; (void)out_r; (void)r_len;
+    return 0;
+}
 int32_t req_dialog_file(int32_t is_save, int32_t filter_kind, uint8_t *out, size_t out_cap) {
     (void)is_save; (void)filter_kind; (void)out; (void)out_cap;
     return 0;

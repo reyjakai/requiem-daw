@@ -184,6 +184,153 @@ uint32_t req_audio_underruns(void) {
 }
 
 // ============================================================================
+// 1b. Lock-free SPSC Stereo Audio INPUT Capture (waveIn for Guitar / Vocals)
+// ============================================================================
+
+#define REQ_IN_RING_CAP   32768u
+#define REQ_IN_RING_MASK  (REQ_IN_RING_CAP - 1u)
+#define REQ_IN_BUF_FRAMES 512u
+#define REQ_IN_NUM_HDRS   4u
+
+static float          g_in_l[REQ_IN_RING_CAP];
+static float          g_in_r[REQ_IN_RING_CAP];
+static volatile LONG  g_in_w = 0;
+static volatile LONG  g_in_r_idx = 0;
+static volatile LONG  g_in_run = 0;
+static HANDLE         g_in_thread = NULL;
+static HWAVEIN        g_wave_in = NULL;
+static uint32_t       g_in_sr = 44100u;
+static uint32_t       g_in_ch = 2u;
+
+static void push_in_pcm(const int16_t *src, uint32_t bytes) {
+    uint32_t frame_bytes = g_in_ch * 2u;
+    if (frame_bytes == 0 || !src) return;
+    uint32_t frames = bytes / frame_bytes;
+    if (frames == 0) return;
+
+    LONG r = InterlockedCompareExchange(&g_in_r_idx, 0, 0);
+    LONG w = InterlockedCompareExchange(&g_in_w, 0, 0);
+    uint32_t used = (uint32_t)(w - r);
+    if (used >= REQ_IN_RING_CAP) return;
+    uint32_t free_sp = REQ_IN_RING_CAP - used - 1u;
+    if (frames > free_sp) frames = free_sp;
+
+    for (uint32_t i = 0; i < frames; i++) {
+        uint32_t idx = ((uint32_t)w + i) & REQ_IN_RING_MASK;
+        float fl = (float)src[i * g_in_ch] / 32768.0f;
+        float fr = (g_in_ch > 1u) ? ((float)src[i * g_in_ch + 1u] / 32768.0f) : fl;
+        g_in_l[idx] = fl;
+        g_in_r[idx] = fr;
+    }
+    InterlockedExchange(&g_in_w, w + (LONG)frames);
+}
+
+static DWORD WINAPI req_audio_in_thread_proc(LPVOID param) {
+    (void)param;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    HANDLE evt = CreateEventW(NULL, FALSE, FALSE, NULL);
+    WAVEFORMATEX wfx;
+    memset(&wfx, 0, sizeof(wfx));
+    wfx.wFormatTag      = WAVE_FORMAT_PCM;
+    wfx.nChannels       = 2;
+    wfx.nSamplesPerSec  = g_in_sr;
+    wfx.wBitsPerSample  = 16;
+    wfx.nBlockAlign     = 4;
+    wfx.nAvgBytesPerSec = g_in_sr * 4u;
+    g_in_ch = 2u;
+
+    if (waveInOpen(&g_wave_in, WAVE_MAPPER, &wfx, (DWORD_PTR)evt, 0, CALLBACK_EVENT) != MMSYSERR_NOERROR) {
+        wfx.nChannels       = 1;
+        wfx.nBlockAlign     = 2;
+        wfx.nAvgBytesPerSec = g_in_sr * 2u;
+        g_in_ch = 1u;
+        if (waveInOpen(&g_wave_in, WAVE_MAPPER, &wfx, (DWORD_PTR)evt, 0, CALLBACK_EVENT) != MMSYSERR_NOERROR) {
+            if (evt) CloseHandle(evt);
+            InterlockedExchange(&g_in_run, 0);
+            return 1;
+        }
+    }
+
+    int16_t *pcm[REQ_IN_NUM_HDRS];
+    WAVEHDR  hdrs[REQ_IN_NUM_HDRS];
+    memset(hdrs, 0, sizeof(hdrs));
+    uint32_t bsz = REQ_IN_BUF_FRAMES * g_in_ch * 2u;
+    for (uint32_t i = 0; i < REQ_IN_NUM_HDRS; i++) {
+        pcm[i] = (int16_t *)calloc(REQ_IN_BUF_FRAMES * g_in_ch, sizeof(int16_t));
+        hdrs[i].lpData = (LPSTR)pcm[i];
+        hdrs[i].dwBufferLength = bsz;
+        waveInPrepareHeader(g_wave_in, &hdrs[i], sizeof(WAVEHDR));
+        waveInAddBuffer(g_wave_in, &hdrs[i], sizeof(WAVEHDR));
+    }
+    waveInStart(g_wave_in);
+
+    while (InterlockedCompareExchange(&g_in_run, 0, 0) != 0) {
+        WaitForSingleObject(evt, 15);
+        for (uint32_t i = 0; i < REQ_IN_NUM_HDRS; i++) {
+            if (hdrs[i].dwFlags & WHDR_DONE) {
+                push_in_pcm(pcm[i], hdrs[i].dwBytesRecorded);
+                hdrs[i].dwFlags &= ~WHDR_DONE;
+                hdrs[i].dwBytesRecorded = 0;
+                waveInAddBuffer(g_wave_in, &hdrs[i], sizeof(WAVEHDR));
+            }
+        }
+    }
+
+    waveInStop(g_wave_in);
+    waveInReset(g_wave_in);
+    for (uint32_t i = 0; i < REQ_IN_NUM_HDRS; i++) {
+        waveInUnprepareHeader(g_wave_in, &hdrs[i], sizeof(WAVEHDR));
+        free(pcm[i]);
+    }
+    waveInClose(g_wave_in);
+    g_wave_in = NULL;
+    if (evt) CloseHandle(evt);
+    return 0;
+}
+
+int32_t req_audio_in_start(uint32_t sample_rate) {
+    if (InterlockedCompareExchange(&g_in_run, 0, 0) != 0) return 1;
+    if (waveInGetNumDevs() == 0) return 0;
+    g_in_sr = sample_rate > 8000u ? sample_rate : 44100u;
+    InterlockedExchange(&g_in_w, 0);
+    InterlockedExchange(&g_in_r_idx, 0);
+    InterlockedExchange(&g_in_run, 1);
+    g_in_thread = CreateThread(NULL, 0, req_audio_in_thread_proc, NULL, 0, NULL);
+    if (!g_in_thread) {
+        InterlockedExchange(&g_in_run, 0);
+        return 0;
+    }
+    return 1;
+}
+
+void req_audio_in_stop(void) {
+    if (InterlockedCompareExchange(&g_in_run, 0, 0) == 0) return;
+    InterlockedExchange(&g_in_run, 0);
+    if (g_in_thread) {
+        WaitForSingleObject(g_in_thread, 1500);
+        CloseHandle(g_in_thread);
+        g_in_thread = NULL;
+    }
+}
+
+uint32_t req_audio_in_pop(float *out_l, size_t l_len, float *out_r, size_t r_len) {
+    uint32_t cap = (uint32_t)(l_len < r_len ? l_len : r_len);
+    if (cap == 0 || !out_l || !out_r) return 0;
+    LONG r = InterlockedCompareExchange(&g_in_r_idx, 0, 0);
+    LONG w = InterlockedCompareExchange(&g_in_w, 0, 0);
+    uint32_t avail = (uint32_t)(w - r);
+    if (avail == 0 || avail > REQ_IN_RING_CAP) return 0;
+    uint32_t n = avail < cap ? avail : cap;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t idx = ((uint32_t)r + i) & REQ_IN_RING_MASK;
+        out_l[i] = g_in_l[idx];
+        out_r[i] = g_in_r[idx];
+    }
+    InterlockedExchange(&g_in_r_idx, r + (LONG)n);
+    return n;
+}
+
+// ============================================================================
 // 2. Native Win32 Open / Save File Dialogs (UTF-8) + FL Studio Path Detection
 // ============================================================================
 

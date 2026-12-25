@@ -75,6 +75,7 @@ pub fn draw_header(s: DawState, mut v: ui.View<Msg>) {
                 draw_transport_stop_btn(mut v, .StopRewind)
                 draw_transport_loop_btn(mut v, s.core.project.loop_enabled, .ToggleLoop)
                 draw_pill(mut v, "tr_rec", "REC", s.recording, c_crimson_hi(), .ToggleRecord)
+                draw_pill(mut v, "tr_mon", "Mon", s.input_monitor, c_emerald(), .ToggleInputMonitor)
                 draw_pill(mut v, "tr_keys", "Keys", s.typing_piano, c_amber(), .ToggleTypingPiano)
             }
 
@@ -142,12 +143,12 @@ pub fn draw_open_menu(s: DawState, mut v: ui.View<Msg>) {
             }
             .Add => {
                 draw_pill(mut v, "a_kit", "+ Metal Drum Kit", true, c_crimson_hi(), .AddDrumKitTrack)
+                draw_pill(mut v, "a_aud", "+ Audio Track", false, c_emerald(), .AddAudioTrack)
                 draw_pill(mut v, "a_chug", "+ Metal Chug", false, c_crimson(), .AddSynthTrack { preset_idx: 2u64 })
                 draw_pill(mut v, "a_org", "+ Boss Organ", false, c_crimson(), .AddSynthTrack { preset_idx: 3u64 })
                 draw_pill(mut v, "a_shred", "+ Shred Lead", false, c_crimson(), .AddSynthTrack { preset_idx: 4u64 })
                 draw_pill(mut v, "a_8bit", "+ 8-Bit Pulse", false, c_crimson(), .AddSynthTrack { preset_idx: 5u64 })
                 draw_pill(mut v, "a_mk", "+ Metal Kick", false, c_crimson(), .AddDrumTrack { drum: .MetalKick })
-                draw_pill(mut v, "a_ms", "+ Metal Snare", false, c_crimson(), .AddDrumTrack { drum: .MetalSnare })
                 draw_pill(mut v, "a_vst", "+ VST / Kit", false, c_crimson(), .AddVstTrack)
             }
             .View => {
@@ -346,7 +347,7 @@ pub fn draw_tracks_column(s: DawState, mut v: ui.View<Msg>) {
                                         v.button_styled("gui_fb", "VST3", fb_gui, .SelectTrack { idx: ti })
                                     }
                                 }
-                                .Sampler { .. } => {}
+                                .Sampler { .. } | .AudioTrack { .. } => {}
                             }
                             let fx_on = tr.fx.any_active()
                             let fx_st = v.style(ui.Style {
@@ -658,6 +659,24 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                         }
                         draw_pill(mut v, "vst_browse", "Browse VST2 / VST3...", false, c_crimson(), .BrowseTrackVst)
                         draw_pill(mut v, "vst_kit", "Load Portable .prismkit...", false, c_emerald(), .LoadTrackKitDialog)
+                    }
+                    .AudioTrack { input_monitor } => {
+                        v.text("aud_tag", "LIVE AUDIO & GUITAR TRACK", sec_st)
+                        draw_pill(mut v, "aud_mon", if input_monitor { "Live Input Monitor (Thru FX): ON" } else { "Live Input Monitor (Thru FX): OFF" }, input_monitor, c_emerald(), .ToggleTrackMonitor)
+                        draw_pill(mut v, "aud_load", "Load Audio Clip (.wav)...", true, c_crimson(), .LoadAudioClipDialog)
+                        draw_pill(mut v, "aud_fx", "Open CryptAmp & FX Rack", false, c_amber(), .SetInspectorTab { tab: .FxRack })
+                        if !tr.audio_clips.is_empty() {
+                            draw_pill(mut v, "aud_clr", "Clear Audio Clips", false, c_crimson(), .ClearAudioClips)
+                        }
+                        v.text("aud_c_h", "PLAYLIST AUDIO CLIPS (${tr.audio_clips.len()})", sec_st)
+                        for ci in 0..tr.audio_clips.len() {
+                            let ac = tr.audio_clips[ci]
+                            let nm = if ac.sample_idx < tr.audio_clip_paths.len() {
+                                requiem_core.file_basename(tr.audio_clip_paths[ac.sample_idx])
+                            } else { "Take ${ci + 1u64}.wav" }
+                            v.text("ac_${ci}", "Bar ${(ac.start_beat / 4.0).to_u64() + 1u64}: ${nm} (${fmt_f1(ac.length_beats.to_f32())}b)", dim_st)
+                        }
+                        v.text("aud_tip", "Arm REC + press Play to record live guitar or vocals directly through CryptAmp into a WAV clip!", dim_st)
                     }
                 }
             }

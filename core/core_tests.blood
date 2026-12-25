@@ -159,3 +159,26 @@ test "multi-pattern make_clip_unique and tempo/time-signature automation round-t
     assert(std.f64.abs(dec.bpm_at(8.0) - 60.0) < 0.01)
     assert(dec.tracks[0u64].clips.len() == 2u64)
 }
+
+test "audio track and audio clip json round-trip" {
+    let p = Project.new_empty()
+    let tid = p.alloc_id()
+    let cid = p.alloc_id()
+    p.tracks.push(Track {
+        id: tid,
+        name: "Guitar DI",
+        color: track_palette(3u64),
+        instrument: .AudioTrack { input_monitor: true },
+        audio_clips: [AudioClip { id: cid, sample_idx: 0u64, start_beat: 4.0, length_beats: 8.0, gain: 0.9 }],
+        audio_clip_paths: ["take_1.wav"],
+    })
+    let dec = decode_project_json(encode_project_json(p)) catch { _ => Project.new_empty() }
+    assert(dec.tracks.len() == 2u64)
+    assert(dec.tracks[1u64].audio_clips.len() == 1u64)
+    assert(dec.tracks[1u64].audio_clip_paths.len() == 1u64)
+    if dec.tracks[1u64].instrument is .AudioTrack { input_monitor } {
+        assert(input_monitor)
+    } else {
+        assert(false)
+    }
+}

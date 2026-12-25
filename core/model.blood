@@ -63,6 +63,18 @@ pub struct PlaylistClip {
 }
 
 @derive(Copy)
+pub struct AudioClip {
+    pub id: u64
+    pub sample_idx: u64 = 0u64
+    pub start_beat: f64
+    pub length_beats: f64
+    pub offset_sec: f64 = 0.0
+    pub gain: f32 = 1.0
+    pub fade_in_sec: f32 = 0.01
+    pub fade_out_sec: f32 = 0.01
+}
+
+@derive(Copy)
 pub struct TempoMarker {
     pub beat: f64
     pub bpm: f64
@@ -1174,6 +1186,7 @@ pub enum Instrument {
     Synth { params: SynthParams }
     Sampler { params: SamplerParams }
     Vst { params: VstPluginParams }
+    AudioTrack { input_monitor: bool = false }
 }
 
 pub fn Instrument.short_label(inst: Instrument) -> str {
@@ -1197,6 +1210,7 @@ pub fn Instrument.short_label(inst: Instrument) -> str {
                 "VST Plugin"
             }
         }
+        .AudioTrack { input_monitor } => if input_monitor { "Audio Track (Live Mon)" } else { "Audio Track (WAV)" }
     }
 }
 
@@ -1212,6 +1226,8 @@ pub struct Track {
     pub fx: TrackFxParams = TrackFxParams {}
     pub auto_lane: AutomationLane = AutomationLane {}
     pub clips: Vec<PlaylistClip> = []
+    pub audio_clips: Vec<AudioClip> = []
+    pub audio_clip_paths: Vec<str> = []
 }
 
 pub struct Project {
@@ -1949,6 +1965,12 @@ pub fn encode_project_json(p: Project) -> str {
                 w.field_bool("is_drum_kit", params.is_drum_kit)
                 w.end_object()
             }
+            .AudioTrack { input_monitor } => {
+                w.key("AudioTrack")
+                w.begin_object()
+                w.field_bool("input_monitor", input_monitor)
+                w.end_object()
+            }
         }
         w.end_object()
 
@@ -1995,6 +2017,29 @@ pub fn encode_project_json(p: Project) -> str {
             w.end_object()
         }
         w.end_array()
+        if !tr.audio_clips.is_empty() {
+            w.key("audio_clips")
+            w.begin_array()
+            for ac in tr.audio_clips {
+                w.begin_object()
+                w.field_u64("id", ac.id)
+                w.field_u64("sample_idx", ac.sample_idx)
+                w.field_f64("start_beat", ac.start_beat)
+                w.field_f64("length_beats", ac.length_beats)
+                w.field_f64("offset_sec", ac.offset_sec)
+                w.field_f32("gain", ac.gain)
+                w.field_f32("fade_in_sec", ac.fade_in_sec)
+                w.field_f32("fade_out_sec", ac.fade_out_sec)
+                w.end_object()
+            }
+            w.end_array()
+        }
+        if !tr.audio_clip_paths.is_empty() {
+            w.key("audio_clip_paths")
+            w.begin_array()
+            for ap in tr.audio_clip_paths { w.str(ap) }
+            w.end_array()
+        }
         w.end_object()
     }
     w.end_array()
@@ -2187,6 +2232,8 @@ pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
                                 state_bytes: .None,
                             },
                         }
+                    } else if iv.get_view("AudioTrack") is .Some(av) {
+                        inst = .AudioTrack { input_monitor: j_bool(av, "input_monitor", false) }
                     }
                 }
 
@@ -2233,6 +2280,32 @@ pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
                     }
                 }
 
+                let aclips: Vec<AudioClip> = []
+                if tv.get_view("audio_clips") is .Some(acarr) {
+                    for ci in 0..acarr.len() {
+                        if acarr.at_view(ci) is .Some(cv) {
+                            aclips.push(AudioClip {
+                                id: j_u64(cv, "id", p.alloc_id()),
+                                sample_idx: j_u64(cv, "sample_idx", 0u64),
+                                start_beat: j_f64(cv, "start_beat", 0.0),
+                                length_beats: std.f64.max(j_f64(cv, "length_beats", 4.0), 0.25),
+                                offset_sec: j_f64(cv, "offset_sec", 0.0),
+                                gain: j_f32(cv, "gain", 1.0),
+                                fade_in_sec: j_f32(cv, "fade_in_sec", 0.01),
+                                fade_out_sec: j_f32(cv, "fade_out_sec", 0.01),
+                            })
+                        }
+                    }
+                }
+                let apaths: Vec<str> = []
+                if tv.get_view("audio_clip_paths") is .Some(aparr) {
+                    for ci in 0..aparr.len() {
+                        if aparr.at_view(ci) is .Some(pv) {
+                            if pv.as_str() is .Some(ps) { apaths.push(move ps) }
+                        }
+                    }
+                }
+
                 p.tracks.push(Track {
                     id: j_u64(tv, "id", p.alloc_id()),
                     name: j_str(tv, "name", "Track ${i + 1u64}"),
@@ -2244,6 +2317,8 @@ pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
                     solo: j_bool(tv, "solo", false),
                     fx,
                     clips: move clips,
+                    audio_clips: move aclips,
+                    audio_clip_paths: move apaths,
                 })
             }
         }

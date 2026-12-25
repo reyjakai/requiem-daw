@@ -7,6 +7,9 @@ pub extern service NativeSys {
     fn audio_push(left: [f32], right: [f32]) -> u32 = "req_audio_push"
     fn audio_flush() = "req_audio_flush"
     fn audio_underruns() -> u32 = "req_audio_underruns"
+    fn audio_in_start(sample_rate: u32) -> i32 = "req_audio_in_start"
+    fn audio_in_stop() = "req_audio_in_stop"
+    fn audio_in_pop(mut out_l: [f32], mut out_r: [f32]) -> u32 = "req_audio_in_pop"
     fn dialog_file(is_save: i32, filter_kind: i32, mut out: [u8]) -> i32 = "req_dialog_file"
     fn dialog_folder(mut out: [u8]) -> i32 = "req_dialog_folder"
     fn vst_open_editor(path: [u8], title: [u8]) -> i32 = "req_vst_open_editor"
@@ -53,6 +56,18 @@ pub fn audio_flush() needs { NativeSys } {
 
 pub fn audio_underruns() -> u32 needs { NativeSys } {
     NativeSys.audio_underruns()
+}
+
+pub fn audio_in_start(sample_rate: u32) -> bool needs { NativeSys } {
+    NativeSys.audio_in_start(sample_rate) != 0
+}
+
+pub fn audio_in_stop() needs { NativeSys } {
+    NativeSys.audio_in_stop()
+}
+
+pub fn audio_in_pop(mut out_l: [f32], mut out_r: [f32]) -> u32 needs { NativeSys } {
+    NativeSys.audio_in_pop(mut out_l, mut out_r)
 }
 
 /// Filter kinds: 0=Project/FLP/MIDI, 1=WAV Audio, 2=VST Plugin, 3=Save Project, 4=Save WAV, 5=Save MIDI
