@@ -215,6 +215,9 @@ int32_t req_dialog_file(int32_t is_save, int32_t filter_kind, uint8_t *out, size
     } else if (filter_kind == 6) {
         filter = L"Portable Kit (*.prismkit;*.requiemkit)\0*.prismkit;*.requiemkit\0All Files (*.*)\0*.*\0";
         def_ext = L"prismkit";
+    } else if (filter_kind == 7) {
+        filter = L"FL Studio Harmor Preset (*.fst)\0*.fst\0All Files (*.*)\0*.*\0";
+        def_ext = L"fst";
     }
 
     OPENFILENAMEW ofn;

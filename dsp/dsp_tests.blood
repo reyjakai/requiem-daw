@@ -83,3 +83,43 @@ test "crimson citadel boss metal project renders with automation and lufs" {
     let decoded = decode_wav_bytes(wav.view_of(), "mem.wav") catch { _ => LoadedSample { path: "", sample_rate: 44100.0, left: [], right: [] } }
     assert(decoded.left.len() == 22050u64)
 }
+
+test "seamless loop boundary fires downbeat with zero skipped beat-0 notes" {
+    // 1-bar (4 beat) loop with a single beat-0 Metal Kick; seek to beat 3.98 so the 512-sample block
+    // straddles loop_end (4.0) and wraps to 0.0 — beat 0.0 MUST fire right on the wrap sample!
+    let p = requiem_core.Project.new_empty()
+    p.bpm = 120.0
+    p.loop_enabled = true
+    p.loop_start_beat = 0.0
+    p.loop_end_beat = 4.0
+    let pid = p.alloc_id()
+    let pat = requiem_core.Pattern.new(pid, "Kick Pat", 4.0)
+    let nid = p.alloc_id()
+    pat.notes.push(requiem_core.Note { id: nid, pitch: 60u8, start_beat: 0.0, duration_beats: 0.25, velocity: 1.0 })
+    p.patterns.push(move pat)
+    let cid = p.alloc_id()
+    let tid = p.alloc_id()
+    p.tracks.push(requiem_core.Track {
+        id: tid,
+        name: "Kick",
+        color: requiem_core.track_palette(0u64),
+        instrument: .Sampler { params: requiem_core.SamplerParams.drum(.MetalKick, .None) },
+        volume: 1.0,
+        clips: [requiem_core.PlaylistClip { id: cid, pattern_id: pid, start_beat: 0.0, length_beats: 4.0 }],
+    })
+    let core = RenderCore.new(44100.0, move p)
+    core.seek_beat(3.98)
+    core.playing = true
+    let l = Vec.filled(2048u64, 0.0f32)
+    let r = Vec.filled(2048u64, 0.0f32)
+    let pos: u64 = 0u64
+    while pos < 2048u64 {
+        core.render_block(mut l.items.slice_mut(pos, pos + 512u64), mut r.items.slice_mut(pos, pos + 512u64))
+        pos += 512u64
+    }
+    // Before sample 441 (beat 3.98 -> 4.00 = 0.01s = 441 samples) should be silent; after wrap MUST punch!
+    let pre_rms = rms_stereo(l.view_of()[0..400], r.view_of()[0..400])
+    let post_rms = rms_stereo(l.view_of()[450..2048], r.view_of()[450..2048])
+    assert(pre_rms < 0.001)
+    assert(post_rms > 0.10)
+}

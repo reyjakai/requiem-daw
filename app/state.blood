@@ -191,6 +191,7 @@ pub enum Msg {
     SetSynthParam { param: SynthParamId, norm: f32 }
     StepUnisonVoices { delta: i32 }
     LoadWavResynth
+    ImportHarmorFst
     SetSamplerDrum { drum: requiem_core.BuiltinDrum }
     ApplyDrumToSelected { drum: requiem_core.BuiltinDrum }
     ToggleSamplerOneShot
@@ -1168,6 +1169,22 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                             s.core.project.tracks[s.selected_track].instrument = .Synth { params: move next }
                             s.status_msg = "Resynthesized 64 partials from ${requiem_core.file_basename(path)}"
                         }
+                    }
+                }
+            }
+        }
+        .ImportHarmorFst => {
+            if s.selected_track < s.core.project.tracks.len() {
+                if requiem_native.open_file_dialog(7) is .Some(path) {
+                    let hopt: Option<requiem_core.HarmorDecoded> = try requiem_core.import_harmor_fst_file(path)
+                    if move hopt is .Some(hdec) {
+                        s.push_undo()
+                        let pnm = hdec.synth.preset_name.clone()
+                        s.core.project.tracks[s.selected_track].instrument = .Synth { params: move hdec.synth }
+                        s.core.project.tracks[s.selected_track].fx = hdec.fx
+                        s.status_msg = "Imported native Harmor patch: ${pnm}"
+                    } else {
+                        s.status_msg = "Could not decode Harmor preset: ${requiem_core.file_basename(path)}"
                     }
                 }
             }
