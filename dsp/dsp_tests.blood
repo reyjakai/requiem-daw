@@ -412,3 +412,81 @@ test "fft spectrum analyzer, 4-band eq curve, cryptbass grit, mono-bass, sidecha
         assert(fft_sum > 0.5)
     }
 }
+
+test "red-team regression: zero sr, inverted loop, mismatched buffers, high fm, nan wav, slot teardown" {
+    // 1. RenderCore with 0.0 sample rate + inverted loop + mismatched buffer lengths + self-sidechain
+    provide { requiem_core.VstHost.Null, requiem_core.NamHost.Null } {
+        let p = requiem_core.Project.default_starter_beat()
+        p.loop_enabled = true
+        p.loop_start_beat = 16.0
+        p.loop_end_beat = 4.0
+        let t0_id = p.tracks[0u64].id
+        p.tracks[0u64].fx.sidechain_source_id = t0_id // self-sidechain must be ignored!
+        p.tracks[0u64].fx.sidechain_depth = 1.0
+        let core = RenderCore.new(0.0, move p)
+        core.playing = true
+        let l = Vec.filled(512u64, 99.0f32)
+        let r = Vec.filled(256u64, 99.0f32)
+        core.render_block(mut l.items.slice_mut(0u64, 512u64), mut r.items.slice_mut(0u64, 256u64))
+        for i in 0..256u64 {
+            assert(!std.f32.is_nan(l[i]) && !std.f32.is_nan(r[i]))
+            assert(!std.f32.is_infinite(l[i]) && !std.f32.is_infinite(r[i]))
+        }
+        // Zero-length block must be a clean no-op
+        core.render_block(mut l.items.slice_mut(0u64, 0u64), mut r.items.slice_mut(0u64, 0u64))
+        // remove_track_slot & clear_slots_for_project must not panic
+        let before = core.slots.len()
+        core.remove_track_slot(t0_id)
+        assert(core.slots.len() + 1u64 == before)
+        core.clear_slots_for_project()
+        assert(core.slots.len() == core.project.tracks.len())
+    }
+
+    // 2. FM synth at extreme MIDI pitch 127 + fm_ratio 16.0 never traps or produces NaN
+    let synth = RequiemSynth.new(44100.0)
+    let pr = requiem_core.SynthParams.preset_genesis_slap_bass()
+    pr.fm_amount = 1.0
+    pr.fm_ratio = 16.0
+    synth.note_on(127u8, 1.0, pr)
+    let fl = Vec.filled(512u64, 0.0f32)
+    let fr = Vec.filled(512u64, 0.0f32)
+    synth.render_block(pr, mut fl.items.slice_mut(0u64, 512u64), mut fr.items.slice_mut(0u64, 512u64), 1.0, 1.0)
+    for i in 0..512u64 {
+        assert(!std.f32.is_nan(fl[i]) && !std.f32.is_infinite(fl[i]))
+    }
+
+    // 3. 32-bit float WAV with NaN / +Inf payload is sanitized to finite 0.0 on decode
+    let sl = Vec.filled(16u64, 0.25f32)
+    let sr = Vec.filled(16u64, -0.25f32)
+    let wav = encode_wav_f32(sl.view_of(), sr.view_of(), 44100u32, false, 0u32, 0u32)
+    // Overwrite first stereo sample in data chunk (offset 44) with IEEE754 quiet NaN (0x7FC00000) & +Inf (0x7F800000)
+    wav[44u64] = 0x00u8; wav[45u64] = 0x00u8; wav[46u64] = 0xC0u8; wav[47u64] = 0x7Fu8
+    wav[48u64] = 0x00u8; wav[49u64] = 0x00u8; wav[50u64] = 0x80u8; wav[51u64] = 0x7Fu8
+    let dec = decode_wav_bytes(wav.view_of(), "nan.wav") catch { _ => LoadedSample { path: "", sample_rate: 44100.0, left: [], right: [] } }
+    assert(dec.left.len() == 16u64)
+    assert(dec.left[0u64] == 0.0 && dec.right[0u64] == 0.0)
+    assert(!std.f32.is_nan(dec.left[1u64]) && dec.left[1u64] > 0.2)
+
+    // 4. KitPlayer with degenerate loop_start >= loop_end terminates cleanly (no stuck silent loop)
+    let kl = Vec.filled(64u64, 0.5f32)
+    let kr = Vec.filled(64u64, 0.5f32)
+    let dkit = requiem_core.RequiemKit {
+        name: "DegenerateLoop",
+        source_plugin: "Test",
+        is_drum_kit: false,
+        release_secs: 0.01,
+        ref_velocity: 0.85,
+        regions: [
+            requiem_core.KitRegion { root_note: 60u8, lo_note: 60u8, hi_note: 60u8, lo_vel: 0.0, hi_vel: 1.0, one_shot: false, sample_rate: 44100u32, frame_offset: 0u64, frame_count: 64u64, loop_start: .Some(64u64), loop_end: .Some(64u64), free_ring: false },
+        ],
+        left: move kl,
+        right: move kr,
+    }
+    let kp = KitPlayer.new(44100.0)
+    kp.set_kit(.Some(move dkit))
+    kp.note_on(60u8, 1.0)
+    let ol = Vec.filled(256u64, 0.0f32)
+    let or_b = Vec.filled(256u64, 0.0f32)
+    kp.render_block(mut ol.items.slice_mut(0u64, 256u64), mut or_b.items.slice_mut(0u64, 256u64), 1.0, 1.0)
+    assert(!std.f32.is_nan(ol[0u64]) && !std.f32.is_nan(ol[255u64]))
+}

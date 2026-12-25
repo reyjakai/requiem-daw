@@ -86,7 +86,10 @@ pub fn decode_wav_bytes(data: [u8], path: str) -> LoadedSample fails { WavError 
 }
 
 priv fn decode_sample_val(data: [u8], off: u64, fmt_tag: u16, bits: u16) -> f32 {
-    if fmt_tag == 3u16 && bits == 32u16 { return std.f32.from_bits(rd_u32(data, off)) }
+    if fmt_tag == 3u16 && bits == 32u16 {
+        let v = std.f32.from_bits(rd_u32(data, off))
+        return if v == v && v > -16.0 && v < 16.0 { v } else { 0.0 }
+    }
     if bits == 8u16 { return (data[off].to_f32() - 128.0) / 128.0 }
     if bits == 16u16 { return rd_u16(data, off).to_i16().to_f32() / 32768.0 }
     if bits == 24u16 {
@@ -637,8 +640,8 @@ pub fn KitPlayer.render_block(
     gain_r: f32,
 ) {
     let .Some(k) = p.kit else { return }
-    let frames = out_l.len()
-    let rel_step = 1.0 / (std.f32.max(k.release_secs, 0.02) * p.sample_rate)
+    let frames = std.num.min(out_l.len(), out_r.len())
+    let rel_step = 1.0 / (std.f32.max(k.release_secs, 0.02) * std.f32.max(p.sample_rate, 8000.0))
     let total_len = std.num.min(k.left.len(), k.right.len())
 
     for i in 0..frames {
@@ -655,19 +658,20 @@ pub fn KitPlayer.render_block(
             }
             let rg = k.regions[p.voices[vi].region_ix]
             let local_f = p.voices[vi].pos.to_u64()
-            if local_f + 1u64 >= rg.frame_count {
-                if !p.voices[vi].releasing && rg.loop_start is .Some(ls) && rg.loop_end is .Some(le) && le > ls {
+            let eff_end = if !p.voices[vi].releasing && rg.loop_end is .Some(le) && le > 0u64 && le < rg.frame_count { le } else { rg.frame_count }
+            if local_f + 1u64 >= eff_end {
+                if !p.voices[vi].releasing && rg.loop_start is .Some(ls) && ls + 1u64 < eff_end {
                     p.voices[vi].pos = ls.to_f64()
                     continue
                 }
                 p.voices[vi].active = false
                 continue
             }
-            let abs0 = rg.frame_offset + local_f
-            if abs0 + 1u64 >= total_len {
+            if rg.frame_offset >= total_len || local_f + 1u64 >= total_len - rg.frame_offset {
                 p.voices[vi].active = false
                 continue
             }
+            let abs0 = rg.frame_offset + local_f
             let frac = (p.voices[vi].pos - local_f.to_f64()).to_f32()
             let l = k.left[abs0] + (k.left[abs0 + 1u64] - k.left[abs0]) * frac
             let r = k.right[abs0] + (k.right[abs0 + 1u64] - k.right[abs0]) * frac

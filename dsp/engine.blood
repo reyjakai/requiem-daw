@@ -75,6 +75,7 @@ pub struct RenderCore {
     aux_dly_l: Vec<f32>
     aux_dly_r: Vec<f32>
     aux_return: AuxReturnProcessor
+    aux_tail_blocks: u64 = 0u64
     // Reference Track A/B Deck
     ref_sample: Option<LoadedSample> = Option.None
     ref_pos: f64 = 0.0
@@ -90,7 +91,8 @@ pub struct RenderCore {
     live_in_len: u64 = 0u64
 }
 
-pub fn RenderCore.new(sample_rate: f32, move project: requiem_core.Project) -> RenderCore {
+pub fn RenderCore.new(sr_in: f32, move project: requiem_core.Project) -> RenderCore {
+    let sample_rate = std.f32.max(sr_in, 8000.0)
     let core = RenderCore {
         sample_rate,
         project: move project,
@@ -143,6 +145,34 @@ priv fn RenderCore.slot_index(c: RenderCore, track_id: u64) -> Option<u64> {
 
 pub fn RenderCore.set_project(mut c: RenderCore, move project: requiem_core.Project) {
     c.project = move project
+    c.sync_slots()
+}
+
+/// Remove a deleted track's slot cleanly (destroys its VST + unloads its NAM + frees buffers/peaks!).
+pub fn RenderCore.remove_track_slot(mut c: RenderCore, track_id: u64) needs { requiem_core.VstHost, requiem_core.NamHost } {
+    let keep: Vec<TrackSlot> = []
+    let old = std.mem.take(mut c.slots)
+    for sl in move old {
+        if sl.track_id == track_id {
+            if sl.vst_handle > 0 { requiem_core.VstHost.vst_destroy(sl.vst_handle) }
+            if sl.nam_handle > 0 { requiem_core.NamHost.nam_unload(sl.nam_handle) }
+        } else {
+            keep.push(move sl)
+        }
+    }
+    c.slots = move keep
+}
+
+/// Destroy all native VST/NAM resources and wipe stale slots before loading a brand-new project!
+pub fn RenderCore.clear_slots_for_project(mut c: RenderCore) needs { requiem_core.VstHost, requiem_core.NamHost } {
+    requiem_core.VstHost.vst_destroy_all()
+    requiem_core.NamHost.nam_unload_all()
+    c.slots.clear()
+    c.aux_return.reset()
+    c.aux_tail_blocks = 0u64
+    c.m_comp_env = 0.0; c.m_lo_l = 0.0; c.m_lo_r = 0.0; c.m_hi_l = 0.0; c.m_hi_r = 0.0
+    c.bus_drum_glue.env = 0.0; c.bus_gtr_glue.env = 0.0; c.bus_vgm_glue.env = 0.0
+    c.lufs_energy_sq = 0.0
     c.sync_slots()
 }
 
@@ -377,6 +407,7 @@ pub fn RenderCore.release_all_seq_notes(mut c: RenderCore) needs { requiem_core.
 pub fn RenderCore.panic(mut c: RenderCore) needs { requiem_core.VstHost } {
     for sl in mut c.slots {
         sl.active_notes.clear()
+        sl.last_sc_peak = 0.0
         if sl.vst_handle > 0 { requiem_core.VstHost.vst_all_notes_off(sl.vst_handle) }
         sl.synth.panic()
         sl.sampler.panic()
@@ -384,6 +415,11 @@ pub fn RenderCore.panic(mut c: RenderCore) needs { requiem_core.VstHost } {
         sl.fx.reset()
     }
     c.preview_sampler.panic()
+    c.aux_return.reset()
+    c.aux_tail_blocks = 0u64
+    c.m_comp_env = 0.0; c.m_lo_l = 0.0; c.m_lo_r = 0.0; c.m_hi_l = 0.0; c.m_hi_r = 0.0
+    c.bus_drum_glue.env = 0.0; c.bus_gtr_glue.env = 0.0; c.bus_vgm_glue.env = 0.0
+    c.lufs_energy_sq = 0.0
 }
 
 pub fn RenderCore.seek_beat(mut c: RenderCore, beat: f64) needs { requiem_core.VstHost } {
@@ -394,8 +430,12 @@ pub fn RenderCore.seek_beat(mut c: RenderCore, beat: f64) needs { requiem_core.V
 /// Render `frames` stereo samples into `out_l` and `out_r` with sample-accurate seamless loop wrapping,
 /// live VST2/VST3 audio & MIDI hosting, automation, per-track FX, LUFS, and soft limiter.
 pub fn RenderCore.render_block(mut c: RenderCore, mut out_l: [f32], mut out_r: [f32]) needs { requiem_core.VstHost, requiem_core.NamHost } {
-    let frames = out_l.len()
+    let frames = std.num.min(out_l.len(), out_r.len())
     if frames == 0u64 { return }
+    for fi in 0..frames {
+        out_l[fi] = 0.0
+        out_r[fi] = 0.0
+    }
     if c.scratch_l.len() < frames {
         c.scratch_l = Vec.filled(frames, 0.0f32)
         c.scratch_r = Vec.filled(frames, 0.0f32)
@@ -403,7 +443,7 @@ pub fn RenderCore.render_block(mut c: RenderCore, mut out_l: [f32], mut out_r: [
     c.sync_slots()
 
     if !c.playing {
-        c.render_subblock(mut out_l, mut out_r, c.playhead_beat, c.playhead_beat, false)
+        c.render_subblock(mut out_l[0u64..frames], mut out_r[0u64..frames], c.playhead_beat, c.playhead_beat, false)
         return
     }
 
@@ -414,12 +454,13 @@ pub fn RenderCore.render_block(mut c: RenderCore, mut out_l: [f32], mut out_r: [
             c.project.pattern_index(pid)
         } else { Option.None }
         if pat_opt is .Some(pix) {
-            std.f64.max(c.project.patterns[pix].length_beats, 4.0)
+            std.f64.clamp(c.project.patterns[pix].length_beats, 0.25, 4096.0)
         } else { 16.0 }
     } else {
-        std.f64.max(c.project.loop_end_beat, 4.0)
+        std.f64.clamp(c.project.loop_end_beat, 1.0, 8192.0)
     }
-    let loop_start: f64 = if c.pattern_mode { 0.0 } else { c.project.loop_start_beat }
+    let loop_start: f64 = if c.pattern_mode { 0.0 } else { std.f64.clamp(c.project.loop_start_beat, 0.0, loop_end - 0.125) }
+    let sr_safe = std.f64.max(c.sample_rate.to_f64(), 8000.0)
 
     let pos: u64 = 0u64
     let guard: u64 = 0u64
@@ -432,8 +473,8 @@ pub fn RenderCore.render_block(mut c: RenderCore, mut out_l: [f32], mut out_r: [
             c.playhead_beat = loop_start
         }
 
-        let cur_bpm = c.project.bpm_at(c.playhead_beat)
-        let beats_per_sample = (std.f64.max(cur_bpm, 20.0) / 60.0) / c.sample_rate.to_f64()
+        let cur_bpm = std.f64.clamp(c.project.bpm_at(c.playhead_beat), 20.0, 400.0)
+        let beats_per_sample = (cur_bpm / 60.0) / sr_safe
 
         let rem = frames - pos
         let n = rem
@@ -703,20 +744,21 @@ priv fn RenderCore.render_subblock(
                 }
             }
             .AudioTrack { input_monitor } => {
-                // 1. Stream all overlapping Playlist AudioClips with linear interpolation + smooth fade-in/out!
+                // 1. Stream all overlapping Playlist AudioClips with tempo-accurate wall-clock offset + fade-in/out!
                 if do_seq {
-                    let sr_f = c.sample_rate.to_f64()
-                    let bpm_now = std.f64.max(bpm, 20.0)
-                    let sec_per_beat = 60.0 / bpm_now
+                    let sr_f = std.f64.max(c.sample_rate.to_f64(), 8000.0)
+                    let sec_b0 = c.project.beat_to_seconds(b0)
                     for ac in c.project.tracks[ti].audio_clips {
                         if ac.start_beat + ac.length_beats <= b0 || ac.start_beat >= b1 { continue }
                         if ac.sample_idx >= c.slots[si].audio_samples.len() { continue }
                         let smp = c.slots[si].audio_samples[ac.sample_idx]
-                        let slen = smp.left.len()
+                        let slen = std.num.min(smp.left.len(), smp.right.len())
                         if slen < 2u64 { continue }
-                        let clip_dur_sec = ac.length_beats * sec_per_beat
-                        let sr_scale = smp.sample_rate.to_f64()
-                        let base_t = (b0 - ac.start_beat) * sec_per_beat
+                        let sec_ac_start = c.project.beat_to_seconds(ac.start_beat)
+                        let sec_ac_end = c.project.beat_to_seconds(ac.start_beat + ac.length_beats)
+                        let clip_dur_sec = std.f64.max(sec_ac_end - sec_ac_start, 0.01)
+                        let sr_scale = std.f64.clamp(smp.sample_rate.to_f64(), 8000.0, 384000.0)
+                        let base_t = sec_b0 - sec_ac_start
                         for fi in 0..frames {
                             let rel_sec = base_t + (fi.to_f64() / sr_f)
                             if rel_sec < 0.0 || rel_sec >= clip_dur_sec { continue }
@@ -748,7 +790,6 @@ priv fn RenderCore.render_subblock(
                         c.scratch_l[fi] += c.live_in_l[c.live_in_read + fi]
                         c.scratch_r[fi] += c.live_in_r[c.live_in_read + fi]
                     }
-                    c.live_in_read += take
                 }
             }
         }
@@ -772,9 +813,9 @@ priv fn RenderCore.render_subblock(
             )
         }
 
-        // Sidechain Kick Ducking / Pump Compressor (driven by source track's live envelope!)
+        // Sidechain Kick Ducking / Pump Compressor (reject self-sidechain and deleted source tracks!)
         let sc_src_id = eff_fx.sidechain_source_id
-        if !tr_mute && sc_src_id > 0u64 && eff_fx.sidechain_depth > 0.01 {
+        if !tr_mute && sc_src_id > 0u64 && sc_src_id != tid && eff_fx.sidechain_depth > 0.01 {
             let src_pk: f32 = 0.0
             if c.slot_index(sc_src_id) is .Some(src_si) {
                 src_pk = c.slots[src_si].last_sc_peak
@@ -833,6 +874,11 @@ priv fn RenderCore.render_subblock(
         }
     }
     }
+    // Advance live input cursor ONCE after all monitored AudioTracks have read it!
+    if c.live_in_read < c.live_in_len {
+        let take = std.num.min(c.live_in_len - c.live_in_read, frames)
+        c.live_in_read += take
+    }
 
     // Sum Sub-Mix Buses (Drum Bus, Guitar Bus, VGM/Synth Bus) with dedicated Bus Glue!
     let mfx = c.project.master_fx
@@ -848,8 +894,12 @@ priv fn RenderCore.render_subblock(
         c.bus_vgm_glue.process_block(mfx.synth_bus_glue, mfx.synth_bus_vol, mut c.bus_vgm_l.items.slice_mut(0u64, frames), mut c.bus_vgm_r.items.slice_mut(0u64, frames))
         for fi in 0..frames { out_l[fi] += c.bus_vgm_l[fi]; out_r[fi] += c.bus_vgm_r[fi] }
     }
-    // Sum Shared Scoring-Stage Hall Reverb & Tempo-Synced Ping-Pong Delay Aux Returns!
+    // Sum Shared Scoring-Stage Hall Reverb & Tempo-Synced Ping-Pong Delay Aux Returns (with natural tail decay!)
     if any_aux {
+        c.aux_tail_blocks = 240u64
+    }
+    if any_aux || c.aux_tail_blocks > 0u64 {
+        if !any_aux && c.aux_tail_blocks > 0u64 { c.aux_tail_blocks -= 1u64 }
         c.aux_return.process_and_sum(
             mfx.aux_reverb_size,
             mfx.aux_delay_div,
@@ -892,18 +942,20 @@ priv fn RenderCore.render_subblock(
 
         if use_ref {
             if c.ref_sample is .Some(rsmp) {
-                let rlen = rsmp.left.len()
+                let rlen = std.num.min(rsmp.left.len(), rsmp.right.len())
                 if rlen > 2u64 {
-                    let ratio = rsmp.sample_rate.to_f64() / std.f64.max(c.sample_rate.to_f64(), 8000.0)
+                    let ratio = std.f64.clamp(rsmp.sample_rate.to_f64(), 8000.0, 384000.0) / std.f64.max(c.sample_rate.to_f64(), 8000.0)
                     let idx = c.ref_pos.to_u64() % rlen
                     let nxt = (idx + 1u64) % rlen
                     let frac = (c.ref_pos - std.f64.floor(c.ref_pos)).to_f32()
-                    l = (rsmp.left[idx] + (rsmp.left[nxt] - rsmp.left[idx]) * frac) * ref_gain
-                    r = (rsmp.right[idx] + (rsmp.right[nxt] - rsmp.right[idx]) * frac) * ref_gain
+                    l = std.f32.tanh((rsmp.left[idx] + (rsmp.left[nxt] - rsmp.left[idx]) * frac) * ref_gain) * 0.99
+                    r = std.f32.tanh((rsmp.right[idx] + (rsmp.right[nxt] - rsmp.right[idx]) * frac) * ref_gain) * 0.99
                     if c.playing {
                         c.ref_pos += ratio
                         if c.ref_pos >= rlen.to_f64() { c.ref_pos -= rlen.to_f64() }
                     }
+                } else {
+                    l = 0.0; r = 0.0
                 }
             }
         } else {
@@ -1205,8 +1257,9 @@ pub fn RenderCore.render_offline_stereo(
         std.f64.min(exact_sec + 1.0, max_seconds)
     }
     let total_frames = std.num.max((dur_sec * sr).to_u64(), 512u64)
-    let loop_start_f = std.num.min((c.project.beat_to_seconds(loop_start_b) * sr).to_u64(), total_frames).to_u32()
-    let loop_len_f = if total_frames.to_u32() > loop_start_f { total_frames.to_u32() - loop_start_f } else { total_frames.to_u32() }
+    let raw_ls = (c.project.beat_to_seconds(loop_start_b) * sr).to_u64()
+    let loop_start_f = if raw_ls + 16u64 < total_frames { raw_ls.to_u32() } else { 0u32 }
+    let loop_len_f = total_frames.to_u32() - loop_start_f
 
     c.panic()
     c.aux_return.reset()
@@ -1307,7 +1360,7 @@ pub fn export_project_stems(
             solo_proj.tracks[j].mute = j != ti
             solo_proj.tracks[j].solo = false
         }
-        let clean = solo_proj.tracks[ti].name.replace(" ", "_").replace("/", "_")
+        let clean = requiem_core.sanitize_filename_stem(solo_proj.tracks[ti].name)
         let fname = "${ti + 1u64}_${clean}.wav"
         render_project_to_wav(solo_proj, sample_rate, max_seconds, std.path.join(out_dir, fname))?
         exported += 1u64

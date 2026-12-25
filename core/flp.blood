@@ -140,7 +140,7 @@ pub fn parse_fruity_wrapper_tlv(blob: [u8]) -> Option<FlpWrapperInfo> {
         let tag = u32_le(blob, pos)
         let len = u64_le(blob, pos + 4u64)
         pos += 12u64
-        if pos + len > blob.len() {
+        if len > blob.len() - pos {
             break
         }
         saw_any = true
@@ -172,7 +172,7 @@ pub fn parse_fruity_wrapper_tlv(blob: [u8]) -> Option<FlpWrapperInfo> {
                 let itag = u32_le(p53, ipos)
                 let ilen = u64_le(p53, ipos + 4u64)
                 ipos += 12u64
-                if ipos + ilen > p53.len() {
+                if ilen > p53.len() - ipos {
                     break
                 }
                 if itag == 3u32 && ilen > 0u64 {
@@ -257,8 +257,9 @@ pub fn decode_harmor_state(blob: [u8], patch_name: str, avg_pitch: f64) -> Optio
     }
 
     // Pluck (Harmor negative values = shorter pluck decay)
-    if pluck_raw < -40 {
-        let p_amt = std.f32.clamp((-pluck_raw).to_f32() / 1000.0, 0.0, 1.0)
+    let pluck_clamped = std.num.clamp(pluck_raw, -1000, 0)
+    if pluck_clamped < -40 {
+        let p_amt = std.f32.clamp((-pluck_clamped).to_f32() / 1000.0, 0.0, 1.0)
         sp.pluck = p_amt * 0.85
         sp.decay = std.f32.clamp(0.45 - p_amt * 0.28, 0.08, 0.50)
         sp.sustain = std.f32.clamp(0.75 - p_amt * 0.60, 0.05, 0.80)
@@ -569,12 +570,12 @@ pub fn import_flp_bytes(data: [u8], song_name: str) -> Project fails { FlpError 
                     let flags = u32_le(chunk, off + 20u64)
                     let muted = (flags & 0x2000u32) != 0u32
                     if !muted && pos_ticks >= 0 && len_ticks > 0 && item_idx >= pat_base {
-                        let pid = (item_idx - pat_base) + 1u16
-                        if pid >= 1u16 && pid <= 999u16 {
+                        let pid32 = (item_idx.to_u32() - pat_base.to_u32()) + 1u32
+                        if pid32 >= 1u32 && pid32 <= 999u32 && raw_clips.len() < 4096u64 {
                             raw_clips.push(FlpClipRaw {
                                 start_beat: pos_ticks.to_f64() / ppq,
-                                len_beats: len_ticks.to_f64() / ppq,
-                                pat_id: pid,
+                                len_beats: std.f64.clamp(len_ticks.to_f64() / ppq, 0.0625, 4096.0),
+                                pat_id: pid32.to_u16(),
                             })
                         }
                     }
@@ -601,7 +602,9 @@ pub fn import_flp_bytes(data: [u8], song_name: str) -> Project fails { FlpError 
         let merged_notes: Vec<Note> = []
         if !raw_clips.is_empty() {
             for cl in raw_clips {
+                if merged_notes.len() >= 32768u64 { break }
                 for rn in raw_notes {
+                    if merged_notes.len() >= 32768u64 { break }
                     if rn.pat_id == cl.pat_id && rn.ch_idx == ch.ch_idx && rn.start_beat < cl.len_beats {
                         let nid = project.alloc_id()
                         let dur = std.f64.min(rn.dur_beats, cl.len_beats - rn.start_beat)
@@ -645,7 +648,7 @@ pub fn import_flp_bytes(data: [u8], song_name: str) -> Project fails { FlpError 
         } else if !ch.native_plugin.is_empty() {
             ch.native_plugin.clone()
         } else {
-            "Channel ${ch.ch_idx + 1u16}"
+            "Channel ${ch.ch_idx.to_u32() + 1u32}"
         }
 
         let max_end: f64 = 4.0
@@ -715,7 +718,7 @@ pub fn import_flp_bytes(data: [u8], song_name: str) -> Project fails { FlpError 
 
         let norm_vol = std.num.clamp(ch.rack_vol_raw, 0, 12800).to_f32() / 10000.0
         let vol = std.f32.clamp(std.f32.pow(norm_vol, 1.5) * 0.85, 0.0, 1.25)
-        let pan = std.f32.clamp((ch.rack_pan_raw - 6400).to_f32() / 6400.0, -1.0, 1.0)
+        let pan = std.f32.clamp((std.num.clamp(ch.rack_pan_raw, 0, 12800) - 6400).to_f32() / 6400.0, -1.0, 1.0)
 
         let pat_id = project.alloc_id()
         let clip_id = project.alloc_id()

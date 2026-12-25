@@ -818,8 +818,13 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                         v.text("vst_pt", pdisp, dim_st)
                         if vst_st == .Ready {
                             let ok_st = v.style(ui.Style { color: .Some(c_emerald()), font: f_micro_mono() })
-                            v.text("vst_ok", "STATUS: NATIVE VST2 READY", ok_st)
-                            draw_pill(mut v, "vst_gui", "Open Native Plugin GUI (STA)", true, c_emerald(), .OpenNativeVstGui)
+                            let is_kit = params.kit_path.is_some()
+                            if is_kit {
+                                v.text("vst_ok", "STATUS: SFZ / PORTABLE KIT READY", ok_st)
+                            } else {
+                                v.text("vst_ok", "STATUS: LIVE VST PLUGIN READY", ok_st)
+                                draw_pill(mut v, "vst_gui", "Open Native Plugin GUI (STA)", true, c_emerald(), .OpenNativeVstGui)
+                            }
                         } else if vst_st == .Loading {
                             let ld_st = v.style(ui.Style { color: .Some(c_amber()), font: f_micro_mono() })
                             v.text("vst_ld", "STATUS: PROBING PLUGIN BINARY...", ld_st)
@@ -1228,8 +1233,22 @@ pub fn draw_synth_rack_overlay(s: DawState, mut v: ui.View<Msg>) {
                 v.on_input { move ev =>
                     match ev.kind {
                         .Down { button: .Left, .. } => {
-                            let idx = std.num.clamp(std.f32.floor(ev.x / kw).to_u64(), 0u64, 21u64)
-                            let p = white_pitches[idx]
+                            let hit_p: Option<u8> = .None
+                            if ev.y <= 39.0 {
+                                for bk in bk_offsets {
+                                    let bx = bk.0 * kw
+                                    if ev.x >= bx && ev.x <= bx + kw * 0.68 {
+                                        hit_p = .Some(bk.1)
+                                        break
+                                    }
+                                }
+                            }
+                            let p = if hit_p is .Some(bp) {
+                                bp
+                            } else {
+                                let idx = std.num.clamp(std.f32.floor(ev.x / kw).to_u64(), 0u64, 21u64)
+                                white_pitches[idx]
+                            }
                             .Send(.AuditionPitch { pitch: p })
                         }
                         .Up { .. } => .Send(.AuditionStop)
@@ -1482,7 +1501,7 @@ pub fn draw_packs_modal_overlay(s: DawState, mut v: ui.View<Msg>) {
                                 v.text("cat", "[${pk.category.label()} | ${pk.license} | ${pk.size_label}]", mono_st)
                             }
                             v.text("ds", pk.description, dim_st)
-                            if direct {
+                            if direct && pk.sha256.len() >= 16u64 {
                                 let short_sha = pk.sha256[0u64..16u64].clone()
                                 v.text("sh", "SHA-256 pinned: ${short_sha}...  (${pk.author})", sec_st)
                             } else {

@@ -6,6 +6,9 @@
 //   3. Zero shell execution (WinHTTP on Windows, dlopen libcurl on Linux/macOS).
 //   4. Zip-Slip path-traversal rejection + strict audio/patch extension allowlist + zip-bomb cap.
 
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -19,12 +22,17 @@
 #include <shellapi.h>
 #include <direct.h>
 #define MKDIR_P(p) _mkdir(p)
+#define FSEEK64(fp, off, wh) _fseeki64((fp), (int64_t)(off), (wh))
+#define FTELL64(fp) ((int64_t)_ftelli64((fp)))
 #else
 #include <pthread.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <dlfcn.h>
 #define MKDIR_P(p) mkdir((p), 0755)
+#define FSEEK64(fp, off, wh) fseeko((fp), (off_t)(off), (wh))
+#define FTELL64(fp) ((int64_t)ftello((fp)))
 #endif
 
 // ============================================================================
@@ -202,9 +210,15 @@ static int inflate_raw(const uint8_t *in, size_t in_len, uint8_t *out, size_t ou
         bfinal = (int)br_bits(&br, 1);
         int btype = (int)br_bits(&br, 2);
         if (btype == 0) {
+            if (br.bitcnt >= 8) {
+                size_t extra_bytes = (size_t)(br.bitcnt / 8);
+                if (br.pos >= extra_bytes) br.pos -= extra_bytes;
+            }
             br.bitbuf = 0; br.bitcnt = 0;
             if (br.pos + 4 > br.len) return 0;
-            uint16_t l = (uint16_t)(br.src[br.pos] | (br.src[br.pos+1] << 8));
+            uint16_t l  = (uint16_t)(br.src[br.pos] | (br.src[br.pos+1] << 8));
+            uint16_t nl = (uint16_t)(br.src[br.pos+2] | (br.src[br.pos+3] << 8));
+            if ((uint16_t)(l ^ nl) != 0xFFFFu) return 0;
             br.pos += 4;
             if (br.pos + l > br.len || op + l > out_cap) return 0;
             memcpy(out + op, br.src + br.pos, l);
@@ -310,7 +324,8 @@ static int is_safe_pack_entry(const char *rel_name) {
     if (rel_name[0] == '/' || rel_name[0] == '\\') return 0;
     for (size_t i = 0; i < len; i++) {
         unsigned char c = (unsigned char)rel_name[i];
-        if (c < 32 || c == ':') return 0;
+        // Reject control chars, drive colons, backslashes, and parent-dir traversal!
+        if (c < 32 || c == ':' || c == '\\') return 0;
         if (c == '.' && i + 1 < len && rel_name[i+1] == '.') return 0;
     }
     if (rel_name[len - 1] == '/') return 0; // directory entry
@@ -318,13 +333,13 @@ static int is_safe_pack_entry(const char *rel_name) {
     const char *dot = strrchr(rel_name, '.');
     const char *slash = strrchr(rel_name, '/');
     const char *base = slash ? (slash + 1) : rel_name;
-    // Allow plain LICENSE / README files without extension
+    // Allow exact plain LICENSE / README filenames without extension
     if (!dot || (slash && dot < slash)) {
         char up[64];
         size_t bl = strlen(base);
         if (bl >= sizeof(up)) return 0;
         for (size_t i = 0; i <= bl; i++) up[i] = (char)toupper((unsigned char)base[i]);
-        return (strstr(up, "LICENSE") != NULL || strstr(up, "README") != NULL);
+        return (strcmp(up, "LICENSE") == 0 || strcmp(up, "COPYING") == 0 || strcmp(up, "README") == 0);
     }
     char ext[16];
     size_t el = strlen(dot);
@@ -347,34 +362,39 @@ static int is_safe_pack_entry(const char *rel_name) {
 static int extract_zip_safely(const char *zip_path, const char *dest_dir, int *out_files) {
     FILE *fp = fopen(zip_path, "rb");
     if (!fp) return 0;
-    fseek(fp, 0, SEEK_END);
-    long fsz = ftell(fp);
-    fseek(fp, 0, SEEK_SET);
-    if (fsz < 22 || fsz > 600L * 1024L * 1024L) { fclose(fp); return 0; }
+    if (FSEEK64(fp, 0, SEEK_END) != 0) { fclose(fp); return 0; }
+    int64_t fsz_s = FTELL64(fp);
+    if (FSEEK64(fp, 0, SEEK_SET) != 0) { fclose(fp); return 0; }
+    if (fsz_s < 22 || fsz_s > (int64_t)(600ULL * 1024ULL * 1024ULL)) { fclose(fp); return 0; }
+    uint64_t ufsz = (uint64_t)fsz_s;
 
     // Locate EOCD record within last 65557 bytes
-    long tail_len = fsz < 65557 ? fsz : 65557;
+    uint64_t tail_len = ufsz < 65557ULL ? ufsz : 65557ULL;
     uint8_t *tail = (uint8_t *)malloc((size_t)tail_len);
     if (!tail) { fclose(fp); return 0; }
-    fseek(fp, fsz - tail_len, SEEK_SET);
-    if (fread(tail, 1, (size_t)tail_len, fp) != (size_t)tail_len) { free(tail); fclose(fp); return 0; }
-    long eocd = -1;
-    for (long i = tail_len - 22; i >= 0; i--) {
+    if (FSEEK64(fp, (int64_t)(ufsz - tail_len), SEEK_SET) != 0 ||
+        fread(tail, 1, (size_t)tail_len, fp) != (size_t)tail_len) {
+        free(tail); fclose(fp); return 0;
+    }
+    int64_t eocd = -1;
+    for (int64_t i = (int64_t)tail_len - 22; i >= 0; i--) {
         if (rd32(tail + i) == 0x06054b50u) { eocd = i; break; }
     }
     if (eocd < 0) { free(tail); fclose(fp); return 0; }
     uint16_t num_entries = rd16(tail + eocd + 10);
-    uint32_t cd_size     = rd32(tail + eocd + 12);
-    uint32_t cd_off      = rd32(tail + eocd + 16);
+    uint64_t cd_size     = (uint64_t)rd32(tail + eocd + 12);
+    uint64_t cd_off      = (uint64_t)rd32(tail + eocd + 16);
     free(tail);
 
-    if (num_entries == 0 || num_entries > 4000 || (long)(cd_off + cd_size) > fsz) {
+    if (num_entries == 0 || num_entries > 4000 || cd_off > ufsz || cd_size > ufsz - cd_off || cd_size > 64ULL * 1024ULL * 1024ULL) {
         fclose(fp); return 0;
     }
-    uint8_t *cd = (uint8_t *)malloc(cd_size);
+    uint8_t *cd = (uint8_t *)malloc((size_t)cd_size);
     if (!cd) { fclose(fp); return 0; }
-    fseek(fp, (long)cd_off, SEEK_SET);
-    if (fread(cd, 1, cd_size, fp) != cd_size) { free(cd); fclose(fp); return 0; }
+    if (FSEEK64(fp, (int64_t)cd_off, SEEK_SET) != 0 ||
+        fread(cd, 1, (size_t)cd_size, fp) != (size_t)cd_size) {
+        free(cd); fclose(fp); return 0;
+    }
 
     uint64_t total_uncomp = 0;
     const uint64_t MAX_TOTAL = 600ULL * 1024ULL * 1024ULL;
@@ -384,12 +404,12 @@ static int extract_zip_safely(const char *zip_path, const char *dest_dir, int *o
     for (uint16_t ei = 0; ei < num_entries && pos + 46 <= cd_size; ei++) {
         if (rd32(cd + pos) != 0x02014b50u) break;
         uint16_t method  = rd16(cd + pos + 10);
-        uint32_t comp_sz = rd32(cd + pos + 20);
-        uint32_t uncp_sz = rd32(cd + pos + 24);
+        uint64_t comp_sz = (uint64_t)rd32(cd + pos + 20);
+        uint64_t uncp_sz = (uint64_t)rd32(cd + pos + 24);
         uint16_t fn_len  = rd16(cd + pos + 28);
         uint16_t ex_len  = rd16(cd + pos + 30);
         uint16_t cm_len  = rd16(cd + pos + 32);
-        uint32_t lfh_off = rd32(cd + pos + 42);
+        uint64_t lfh_off = (uint64_t)rd32(cd + pos + 42);
         if (pos + 46 + fn_len > cd_size) break;
 
         char rel[260];
@@ -401,40 +421,51 @@ static int extract_zip_safely(const char *zip_path, const char *dest_dir, int *o
             const char *first_sl = strchr(rel, '/');
             if (first_sl && first_sl[1] != '\0') clean = first_sl + 1;
 
-            if (is_safe_pack_entry(clean) && (method == 0 || method == 8) && uncp_sz <= 128u * 1024u * 1024u) {
+            int sizes_ok = (uncp_sz <= 128ULL * 1024ULL * 1024ULL) &&
+                           (comp_sz <= ufsz) &&
+                           (method != 0 || comp_sz == uncp_sz);
+            if (is_safe_pack_entry(clean) && (method == 0 || method == 8) && sizes_ok && lfh_off + 30ULL <= ufsz) {
                 if (total_uncomp + uncp_sz > MAX_TOTAL) { free(cd); fclose(fp); return 0; }
                 uint8_t lfh[30];
-                fseek(fp, (long)lfh_off, SEEK_SET);
-                if (fread(lfh, 1, 30, fp) == 30 && rd32(lfh) == 0x04034b50u) {
-                    uint16_t l_fn = rd16(lfh + 26);
-                    uint16_t l_ex = rd16(lfh + 28);
-                    fseek(fp, (long)(lfh_off + 30 + l_fn + l_ex), SEEK_SET);
-                    uint8_t *cbuf = (uint8_t *)malloc(comp_sz > 0 ? comp_sz : 1);
-                    if (cbuf && (comp_sz == 0 || fread(cbuf, 1, comp_sz, fp) == comp_sz)) {
-                        uint8_t *ubuf = NULL;
-                        size_t ulen = 0;
-                        int ok = 0;
-                        if (method == 0) {
-                            ubuf = cbuf; ulen = comp_sz; ok = 1;
-                        } else {
-                            ubuf = (uint8_t *)malloc(uncp_sz > 0 ? uncp_sz : 1);
-                            if (ubuf && inflate_raw(cbuf, comp_sz, ubuf, uncp_sz, &ulen)) ok = 1;
-                        }
-                        if (ok) {
-                            char full_out[1024];
-                            snprintf(full_out, sizeof(full_out), "%s/%s", dest_dir, clean);
-                            mkdirs_for_path(full_out);
-                            FILE *of = fopen(full_out, "wb");
-                            if (of) {
-                                if (ulen > 0) fwrite(ubuf, 1, ulen, of);
-                                fclose(of);
-                                total_uncomp += ulen;
-                                extracted++;
+                if (FSEEK64(fp, (int64_t)lfh_off, SEEK_SET) == 0 &&
+                    fread(lfh, 1, 30, fp) == 30 && rd32(lfh) == 0x04034b50u) {
+                    uint64_t l_fn = (uint64_t)rd16(lfh + 26);
+                    uint64_t l_ex = (uint64_t)rd16(lfh + 28);
+                    uint64_t data_off = lfh_off + 30ULL + l_fn + l_ex;
+                    if (data_off <= ufsz && comp_sz <= ufsz - data_off &&
+                        FSEEK64(fp, (int64_t)data_off, SEEK_SET) == 0) {
+                        uint8_t *cbuf = (uint8_t *)malloc(comp_sz > 0 ? (size_t)comp_sz : 1);
+                        if (cbuf && (comp_sz == 0 || fread(cbuf, 1, (size_t)comp_sz, fp) == (size_t)comp_sz)) {
+                            uint8_t *ubuf = NULL;
+                            size_t ulen = 0;
+                            int ok = 0;
+                            if (method == 0) {
+                                ubuf = cbuf; ulen = (size_t)comp_sz; ok = 1;
+                            } else {
+                                ubuf = (uint8_t *)malloc(uncp_sz > 0 ? (size_t)uncp_sz : 1);
+                                if (ubuf && inflate_raw(cbuf, (size_t)comp_sz, ubuf, (size_t)uncp_sz, &ulen) && ulen == (size_t)uncp_sz) {
+                                    ok = 1;
+                                }
                             }
+                            if (ok) {
+                                char full_out[1024];
+                                int pn = snprintf(full_out, sizeof(full_out), "%s/%s", dest_dir, clean);
+                                if (pn > 0 && (size_t)pn < sizeof(full_out)) {
+                                    mkdirs_for_path(full_out);
+                                    FILE *of = fopen(full_out, "wb");
+                                    if (of) {
+                                        if (ulen == 0 || fwrite(ubuf, 1, ulen, of) == ulen) {
+                                            total_uncomp += ulen;
+                                            extracted++;
+                                        }
+                                        fclose(of);
+                                    }
+                                }
+                            }
+                            if (method != 0) free(ubuf);
                         }
-                        if (method != 0) free(ubuf);
+                        free(cbuf);
                     }
-                    free(cbuf);
                 }
             }
         }
@@ -498,7 +529,10 @@ static int download_https_to_file(const char *url, const char *part_path, ReqSha
     if (!hConn) { WinHttpCloseHandle(hSess); return 0; }
     HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", path, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
     if (!hReq) { WinHttpCloseHandle(hConn); WinHttpCloseHandle(hSess); return 0; }
+    DWORD redir_pol = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    WinHttpSetOption(hReq, WINHTTP_OPTION_REDIRECT_POLICY, &redir_pol, sizeof(redir_pol));
 
+    const uint64_t MAX_DL_BYTES = 512ULL * 1024ULL * 1024ULL;
     int ok = 0;
     if (WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
         WinHttpReceiveResponse(hReq, NULL)) {
@@ -510,6 +544,7 @@ static int download_https_to_file(const char *url, const char *part_path, ReqSha
             if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX, cl_buf, &cl_sz, WINHTTP_NO_HEADER_INDEX)) {
                 total_len = (uint64_t)_wcstoui64(cl_buf, NULL, 10);
             }
+            if (total_len <= MAX_DL_BYTES) {
             FILE *fp = fopen(part_path, "wb");
             if (fp) {
                 uint8_t buf[65536];
@@ -523,7 +558,7 @@ static int download_https_to_file(const char *url, const char *part_path, ReqSha
                         DWORD want = avail > sizeof(buf) ? (DWORD)sizeof(buf) : avail;
                         DWORD rd = 0;
                         if (!WinHttpReadData(hReq, buf, want, &rd) || rd == 0) { ok = 0; break; }
-                        fwrite(buf, 1, rd, fp);
+                        if (got + rd > MAX_DL_BYTES || fwrite(buf, 1, rd, fp) != rd) { ok = 0; break; }
                         sha256_update(sha, buf, rd);
                         got += rd;
                         avail -= rd;
@@ -538,6 +573,7 @@ static int download_https_to_file(const char *url, const char *part_path, ReqSha
                 }
                 fclose(fp);
                 if (got == 0) ok = 0;
+            }
             }
         }
     }
@@ -595,11 +631,14 @@ static DWORD WINAPI pack_worker_proc(LPVOID unused) {
     return 0;
 }
 #else
-typedef struct { FILE *fp; ReqSha256 *sha; uint64_t got; } CurlCtx;
+typedef struct { FILE *fp; ReqSha256 *sha; uint64_t got; int failed; } CurlCtx;
 static size_t curl_write_cb(void *ptr, size_t sz, size_t nm, void *ud) {
     CurlCtx *c = (CurlCtx *)ud;
     size_t n = sz * nm;
-    fwrite(ptr, 1, n, c->fp);
+    if (c->failed || c->got + n > 512ULL * 1024ULL * 1024ULL || fwrite(ptr, 1, n, c->fp) != n) {
+        c->failed = 1;
+        return 0;
+    }
     sha256_update(c->sha, (const uint8_t *)ptr, n);
     c->got += n;
     g_job.progress_pct = (int)((c->got / (1024ULL * 1024ULL)) % 95);
@@ -636,12 +675,13 @@ static void *pack_worker_unix(void *unused) {
     FILE *fp = fopen(part_path, "wb");
     if (!fp) { dlclose(lib); g_job.status = -1; return NULL; }
     ReqSha256 sha; sha256_init(&sha);
-    CurlCtx cctx = { fp, &sha, 0 };
+    CurlCtx cctx = { fp, &sha, 0, 0 };
     void *curl = p_init();
+    if (!curl) { fclose(fp); remove(part_path); dlclose(lib); g_job.status = -1; return NULL; }
     g_job.status = 1;
-    // CURLOPT_URL=10002, FOLLOWLOCATION=52, WRITEFUNCTION=20011, WRITEDATA=10001, SSL_VERIFYPEER=64, USERAGENT=10018
+    // CURLOPT_URL=10002, FOLLOWLOCATION=52 (disabled!), WRITEFUNCTION=20011, WRITEDATA=10001, SSL_VERIFYPEER=64, USERAGENT=10018
     p_opt(curl, 10002, g_job.url);
-    p_opt(curl, 52, 1L);
+    p_opt(curl, 52, 0L);
     p_opt(curl, 64, 1L);
     p_opt(curl, 10018, "RequiemDAW/1.0");
     p_opt(curl, 20011, curl_write_cb);
@@ -651,7 +691,7 @@ static void *pack_worker_unix(void *unused) {
     fclose(fp);
     dlclose(lib);
 
-    if (res != 0 || cctx.got == 0) {
+    if (res != 0 || cctx.failed || cctx.got == 0) {
         remove(part_path);
         snprintf(g_job.msg, sizeof(g_job.msg), "HTTPS download failed");
         g_job.status = -1;
@@ -750,10 +790,20 @@ int32_t req_open_url(const uint8_t *url, size_t url_len) {
     HINSTANCE r = ShellExecuteW(NULL, L"open", wu, NULL, NULL, SW_SHOWNORMAL);
     return ((intptr_t)r > 32) ? 1 : 0;
 #elif defined(__APPLE__)
-    if (fork() == 0) { execlp("open", "open", u, (char *)NULL); _exit(1); }
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (fork() == 0) { execlp("open", "open", u, (char *)NULL); _exit(1); }
+        _exit(0);
+    }
+    if (pid > 0) waitpid(pid, NULL, 0);
     return 1;
 #else
-    if (fork() == 0) { execlp("xdg-open", "xdg-open", u, (char *)NULL); _exit(1); }
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (fork() == 0) { execlp("xdg-open", "xdg-open", u, (char *)NULL); _exit(1); }
+        _exit(0);
+    }
+    if (pid > 0) waitpid(pid, NULL, 0);
     return 1;
 #endif
 }
