@@ -1920,8 +1920,8 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 .Draw => {
                     if hit is .Some(hi) {
                         let n = s.core.project.patterns[pix].notes[hi]
-                        // Double-click any note (within ~400ms) opens FL-style Note Properties!
-                        if s.last_note_click_id == n.id && s.load_anim_tick >= s.last_note_click_tick && (s.load_anim_tick - s.last_note_click_tick) <= 40u64 {
+                        // Double-click any note (within ~400ms at 40Hz tick) opens FL-style Note Properties!
+                        if s.last_note_click_id == n.id && s.load_anim_tick >= s.last_note_click_tick && (s.load_anim_tick - s.last_note_click_tick) <= 18u64 {
                             s.props_note_id = .Some(n.id)
                             s.last_note_click_id = 0u64
                             s.drag_mode = .None
