@@ -290,6 +290,21 @@ int32_t req_dialog_file(int32_t is_save, int32_t filter_kind, uint8_t *out, size
             wcscat_s(init_dir, 1024, L"\\FL Studio\\Presets\\Plugin presets\\Generators\\Harmor");
             if (!dir_exists_w(init_dir)) init_dir[0] = L'\0';
         }
+    } else if (filter_kind == 8) {
+        filter = L"User Harmor Preset (*.fst)\0*.fst\0All Files (*.*)\0*.*\0";
+        def_ext = L"fst";
+        // Open directly inside the user's custom saved Harmor presets folder (Documents\Image-Line\FL Studio\Presets\...)!
+        wchar_t base[1024];
+        if (find_fl_data_dir_w(base, 1024)) {
+            wcscpy_s(init_dir, 1024, base);
+            wcscat_s(init_dir, 1024, L"\\FL Studio\\Presets\\Plugin presets\\Generators\\Harmor");
+            if (!dir_exists_w(init_dir)) init_dir[0] = L'\0';
+        }
+        if (init_dir[0] == L'\0' && find_fl_install_dir_w(base, 1024)) {
+            wcscpy_s(init_dir, 1024, base);
+            wcscat_s(init_dir, 1024, L"\\Data\\Patches\\Plugin presets\\Generators\\Harmor");
+            if (!dir_exists_w(init_dir)) init_dir[0] = L'\0';
+        }
     } else if (filter_kind == 0 && !is_save) {
         wchar_t base[1024];
         if (find_fl_data_dir_w(base, 1024)) {

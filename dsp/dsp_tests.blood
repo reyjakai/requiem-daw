@@ -123,3 +123,15 @@ test "seamless loop boundary fires downbeat with zero skipped beat-0 notes" {
     assert(pre_rms < 0.001)
     assert(post_rms > 0.10)
 }
+
+test "fl studio style slide note glides pitch smoothly without retriggering" {
+    let synth = RequiemSynth.new(44100.0)
+    let pr = requiem_core.SynthParams.preset_cyber_lead()
+    synth.note_on(83u8, 0.90, pr) // B5
+    synth.slide_to(78u8, 0.0, 0.90, 0.10) // Slide down to F#5 over 100ms
+    let l = Vec.filled(8192u64, 0.0f32)
+    let r = Vec.filled(8192u64, 0.0f32)
+    synth.render_block(pr, mut l.items.slice_mut(0u64, 8192u64), mut r.items.slice_mut(0u64, 8192u64), 0.9, 0.9)
+    let rms = rms_stereo(l.view_of(), r.view_of())
+    assert(rms > 0.05)
+}

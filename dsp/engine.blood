@@ -325,18 +325,31 @@ priv fn RenderCore.render_subblock(
                             if abs_s >= b0 && abs_s < b1 {
                                 let dur = std.f64.min(note.duration_beats, cl.length_beats - rel)
                                 let abs_e = abs_s + std.f64.max(dur, 0.03)
-                                match c.project.tracks[ti].instrument {
-                                    .Synth { params } => c.slots[si].synth.note_on(note.pitch, note.velocity, params)
-                                    .Sampler { params } => c.slots[si].sampler.note_on(note.pitch, note.velocity, params)
-                                    .Vst { .. } => {
-                                        if c.slots[si].kit.has_kit() {
-                                            c.slots[si].kit.note_on(note.pitch, note.velocity)
-                                        } else {
-                                            c.slots[si].synth.note_on(note.pitch, note.velocity, requiem_core.SynthParams.preset_cyber_lead())
+                                if note.slide {
+                                    let dur_sec = (std.f64.max(dur, 0.02) * 60.0 / std.f64.max(c.project.bpm, 20.0)).to_f32()
+                                    match c.project.tracks[ti].instrument {
+                                        .Synth { .. } => c.slots[si].synth.slide_to(note.pitch, note.fine_pitch, note.velocity, dur_sec)
+                                        .Vst { .. } => {
+                                            if !c.slots[si].kit.has_kit() {
+                                                c.slots[si].synth.slide_to(note.pitch, note.fine_pitch, note.velocity, dur_sec)
+                                            }
+                                        }
+                                        .Sampler { .. } => {}
+                                    }
+                                } else {
+                                    match c.project.tracks[ti].instrument {
+                                        .Synth { params } => c.slots[si].synth.note_on_ex(note.pitch, note.velocity, note.fine_pitch, note.pan, params)
+                                        .Sampler { params } => c.slots[si].sampler.note_on(note.pitch, note.velocity, params)
+                                        .Vst { .. } => {
+                                            if c.slots[si].kit.has_kit() {
+                                                c.slots[si].kit.note_on(note.pitch, note.velocity)
+                                            } else {
+                                                c.slots[si].synth.note_on_ex(note.pitch, note.velocity, note.fine_pitch, note.pan, requiem_core.SynthParams.preset_cyber_lead())
+                                            }
                                         }
                                     }
+                                    c.slots[si].active_notes.push(ActiveSeqNote { pitch: note.pitch, end_beat: abs_e })
                                 }
-                                c.slots[si].active_notes.push(ActiveSeqNote { pitch: note.pitch, end_beat: abs_e })
                             }
                         }
                         offset += pat_len

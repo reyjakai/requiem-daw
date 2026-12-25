@@ -547,7 +547,10 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                         draw_param_row(mut v, "p_eo", "Even / Odd", fmt_f2(params.even_odd), (params.even_odd + 1.0) * 0.5, c_amber(), .EvenOdd)
                         draw_param_row(mut v, "p_sl", "Slope", fmt_f2(params.harmonic_slope), (params.harmonic_slope - 0.4) / 2.2, c_amber(), .HarmonicSlope)
                         draw_pill(mut v, "wav_resynth", "Load WAV Resynth...", false, c_crimson(), .LoadWavResynth)
-                        draw_pill(mut v, "imp_harmor", "Import Harmor .fst...", false, c_amber(), .ImportHarmorFst)
+                        v.row("hm_imp_row", ui.Box { gap: 4.0 }) { mut v =>
+                            draw_pill(mut v, "imp_my_hm", "My Harmor .fst", false, c_emerald(), .ImportUserHarmorFst)
+                            draw_pill(mut v, "imp_harmor", "Factory Harmor", false, c_amber(), .ImportHarmorFst)
+                        }
 
                         v.text("s_shapers", "SPECTRAL SHAPERS", sec_st)
                         draw_param_row(mut v, "p_pr", "Prism", fmt_f2(params.prism), (params.prism + 1.0) * 0.5, c_crimson_hi(), .Prism)
@@ -993,6 +996,105 @@ pub fn draw_synth_rack_overlay(s: DawState, mut v: ui.View<Msg>) {
                         _ => .Pass
                     }
                 }
+            }
+        }
+    }
+}
+
+/// FL-Studio-style Floating Note Properties Popup (Double-click any note or press Enter / click Props).
+pub fn draw_note_props_overlay(s: DawState, mut v: ui.View<Msg>) {
+    let .Some(nid) = s.props_note_id else { return }
+    let .Some(pix) = s.active_pattern_index() else { return }
+    let found_note: Option<requiem_core.Note> = .None
+    for n in s.core.project.patterns[pix].notes {
+        if n.id == nid { found_note = .Some(n); break }
+    }
+    let .Some(note) = found_note else { return }
+
+    let bg_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(6u8, 7u8, 10u8, 0.52)) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(c_panel()),
+        border: .Some(if note.slide { c_amber() } else { c_crimson() }),
+        border_w: 1.5,
+        radius: 8.0,
+        pad: ui.Insets { left: 14.0, top: 12.0, right: 14.0, bottom: 12.0 },
+    })
+    let ttl_st = v.style(ui.Style { color: .Some(c_text_pri()), font: f_heading() })
+    let sec_st = v.style(ui.Style { color: .Some(c_crimson_hi()), font: f_micro() })
+    let lbl_st = v.style(ui.Style { color: .Some(c_text_sec()), font: f_micro() })
+    let val_st = v.style(ui.Style { color: .Some(c_text_pri()), font: f_micro_mono() })
+
+    let nname = requiem_core.note_name(note.pitch)
+    let hdr_txt = if note.slide { "Note properties  -  slide to ${nname}" } else { "Note properties  -  ${nname}" }
+
+    v.col("note_props_bg", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: bg_st }) { mut v =>
+        v.col("note_props_card", ui.Box { w: .Fixed { pt: 336.0 }, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+            v.row("np_hdr", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("np_ttl", hdr_txt, ttl_st)
+                draw_pill(mut v, "np_close", "x", false, c_crimson(), .CloseNoteProps)
+            }
+
+            v.text("np_s1", "LEVELS & PITCH", sec_st)
+            // Velocity
+            v.row("np_vel", ui.Box { align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
+                v.text("l", "Velocity", lbl_st)
+                v.row("r", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    draw_h_slider(mut v, "sl", 148.0, note.velocity, c_emerald()) { vn => Msg.SetPropsVelocity { norm: vn } }
+                    v.text("v", "${(note.velocity * 100.0).to_u64()}%", val_st)
+                }
+            }
+            // Pan
+            v.row("np_pan", ui.Box { align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
+                v.text("l", "Pan", lbl_st)
+                v.row("r", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    draw_h_slider(mut v, "sl", 148.0, (note.pan + 1.0) * 0.5, c_amber()) { vn => Msg.SetPropsPan { norm: vn } }
+                    v.text("v", fmt_f2(note.pan), val_st)
+                }
+            }
+            // Fine Pitch
+            v.row("np_fp", ui.Box { align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
+                v.text("l", "Fine Pitch (st)", lbl_st)
+                v.row("r", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    draw_h_slider(mut v, "sl", 148.0, (note.fine_pitch + 12.0) / 24.0, c_crimson_hi()) { vn => Msg.SetPropsFinePitch { norm: vn } }
+                    v.text("v", fmt_f1(note.fine_pitch), val_st)
+                }
+            }
+
+            // FL Slide Mode Toggle (matches FL Studio's slide triangle switch!)
+            v.row("np_sl_row", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("l", "FL Slide / Pitch Drop", lbl_st)
+                draw_pill(
+                    mut v,
+                    "np_sl_btn",
+                    if note.slide { "Slide: ON (Glides held notes)" } else { "Slide: OFF (Normal note)" },
+                    note.slide,
+                    c_amber(),
+                    .SetPropsSlide { enabled: !note.slide },
+                )
+            }
+
+            v.text("np_s2", "TIME", sec_st)
+            let step = s.snap_step()
+            v.row("np_st_r", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("l", "Start Beat", lbl_st)
+                v.row("r", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    draw_pill(mut v, "st_m", "-", false, c_crimson(), .StepPropsStart { delta: -step })
+                    v.text("v", fmt_f2(note.start_beat.to_f32()), val_st)
+                    draw_pill(mut v, "st_p", "+", false, c_crimson(), .StepPropsStart { delta: step })
+                }
+            }
+            v.row("np_du_r", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("l", "Duration (beats)", lbl_st)
+                v.row("r", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    draw_pill(mut v, "du_m", "-", false, c_crimson(), .StepPropsDur { delta: -step })
+                    v.text("v", fmt_f2(note.duration_beats.to_f32()), val_st)
+                    draw_pill(mut v, "du_p", "+", false, c_crimson(), .StepPropsDur { delta: step })
+                }
+            }
+
+            v.row("np_foot", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                draw_pill(mut v, "np_rst", "Reset", false, c_crimson(), .ResetPropsNote)
+                draw_pill(mut v, "np_acc", "Accept", true, c_emerald(), .CloseNoteProps)
             }
         }
     }

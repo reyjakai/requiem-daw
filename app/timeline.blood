@@ -373,6 +373,8 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                 draw_pill(mut v, "tool_sel", "Select", s.piano_tool == .Select, c_crimson(), .SetPianoTool { tool: .Select })
                 draw_pill(mut v, "tool_del", "Del", s.piano_tool == .Erase, c_crimson(), .SetPianoTool { tool: .Erase })
                 draw_pill(mut v, "tool_slc", "Slice", s.piano_tool == .Slice, c_crimson(), .SetPianoTool { tool: .Slice })
+                draw_pill(mut v, "tool_slide", "Slide", s.draw_slide_mode, c_amber(), .ToggleDrawSlideMode)
+                draw_pill(mut v, "tool_props", "Props", s.props_note_id.is_some(), c_emerald(), .OpenNoteProps)
                 draw_pill(mut v, "pr_snap", "1/${s.snap_div}", false, c_crimson(), .CycleSnap)
                 draw_pill(mut v, "pr_ghost", "Ghost", s.show_ghost, c_crimson(), .ToggleGhost)
                 draw_pill(mut v, "pr_vel", "Vel", s.show_vel, c_crimson(), .ToggleVel)
@@ -564,16 +566,39 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                             continue
                         }
                         let is_sel = s.selected_notes.contains(n.id)
+                        let n_fill = if is_sel {
+                            c_crimson_hi()
+                        } else if n.slide {
+                            ui.Color.srgb(242u8, 178u8, 72u8, 0.94)
+                        } else {
+                            note_fill
+                        }
+                        let n_border = if is_sel {
+                            note_sel_border
+                        } else if n.slide {
+                            c_text_pri()
+                        } else {
+                            note_border
+                        }
                         let _ = v.paint_rect(ui.PaintRect {
                             at: ui.Rect { x: nx, y: ny + 1.0, w: nw, h: row_h - 2.0 },
-                            fill: if is_sel { c_crimson_hi() } else { note_fill },
+                            fill: n_fill,
                             radius: 2.5,
-                            border_w: if is_sel { 1.5 } else { 1.0 },
-                            border_color: if is_sel { note_sel_border } else { note_border },
+                            border_w: if is_sel || n.slide { 1.5 } else { 1.0 },
+                            border_color: n_border,
                         })
+                        if n.slide {
+                            // FL-Studio-style Slide Note corner ramp badge on right edge!
+                            let bx = nx + nw - 9.0
+                            let by = ny + 3.0
+                            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: bx + 5.0, y: by, w: 2.5, h: row_h - 6.0 }, fill: ui.Color.srgb(14u8, 16u8, 22u8, 0.95) })
+                            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: bx + 2.5, y: by + 3.0, w: 2.5, h: row_h - 9.0 }, fill: ui.Color.srgb(14u8, 16u8, 22u8, 0.95) })
+                            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: bx, y: by + 6.0, w: 2.5, h: row_h - 12.0 }, fill: ui.Color.srgb(14u8, 16u8, 22u8, 0.95) })
+                        }
                         if nw >= 22.0 {
-                            let _ = v.paint_text(requiem_core.note_name(n.pitch), ui.PaintText {
-                                at: ui.Rect { x: nx + 3.0, y: ny + 1.5, w: nw - 4.0, h: row_h - 2.0 },
+                            let lbl = if n.slide { "${requiem_core.note_name(n.pitch)} /" } else { requiem_core.note_name(n.pitch) }
+                            let _ = v.paint_text(lbl, ui.PaintText {
+                                at: ui.Rect { x: nx + 3.0, y: ny + 1.5, w: nw - 10.0, h: row_h - 2.0 },
                                 color: ui.Color.srgb(14u8, 16u8, 22u8, 1.0),
                                 font: f_micro_mono(),
                             })

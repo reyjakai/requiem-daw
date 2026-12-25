@@ -192,6 +192,7 @@ pub enum Msg {
     StepUnisonVoices { delta: i32 }
     LoadWavResynth
     ImportHarmorFst
+    ImportUserHarmorFst
     LoadHarmorFstPath { path: str }
     AddHarmorFstTrack { path: str }
     SetSamplerDrum { drum: requiem_core.BuiltinDrum }
@@ -222,6 +223,17 @@ pub enum Msg {
 
     // Piano Roll interactions
     SetPianoTool { tool: PianoTool }
+    ToggleDrawSlideMode
+    ToggleSelectedSlide
+    OpenNoteProps
+    CloseNoteProps
+    SetPropsSlide { enabled: bool }
+    SetPropsVelocity { norm: f32 }
+    SetPropsPan { norm: f32 }
+    SetPropsFinePitch { norm: f32 }
+    StepPropsStart { delta: f64 }
+    StepPropsDur { delta: f64 }
+    ResetPropsNote
     CycleSnap
     ToggleGhost
     ToggleVel
@@ -305,6 +317,10 @@ pub struct DawState {
     pub drag_start_pitch: u8 = 60u8
     pub drag_last_beat: f64 = 0.0
     pub drag_last_pitch: u8 = 60u8
+    pub draw_slide_mode: bool = false
+    pub props_note_id: Option<u64> = Option.None
+    pub last_note_click_id: u64 = 0u64
+    pub last_note_click_tick: u64 = 0u64
     pub marquee_active: bool = false
     pub marquee_b0: f64 = 0.0
     pub marquee_p0: u8 = 60u8
@@ -397,7 +413,11 @@ pub fn scan_all_fl_assets(mut flps: Vec<BrowserFileItem>, mut harmors: Vec<Brows
     }
     if data_base is .Some(db) {
         scan_flp_projects(std.path.join(db, "FL Studio/Projects"), 2u64, mut flps)
-        scan_fst_recursive(std.path.join(db, "FL Studio/Presets/Plugin presets/Generators/Harmor"), 2u64, 32u64, mut harmors)
+        let user_hm: Vec<BrowserFileItem> = []
+        scan_fst_recursive(std.path.join(db, "FL Studio/Presets/Plugin presets/Generators/Harmor"), 2u64, 32u64, mut user_hm)
+        for uh in user_hm {
+            harmors.push(BrowserFileItem { name: "* ${uh.name}", path: uh.path.clone() })
+        }
     }
     // 2. Installed FL Studio Factory Harmor Presets (auto-detected wherever FL Studio is installed!)
     if requiem_native.env_fl_install_dir() is .Some(inst) {
@@ -698,10 +718,15 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                     s.mixer_scroll_idx = std.num.clamp(s.mixer_scroll_idx.to_i64() + step, 0, max_idx.to_i64()).to_u64()
                 } else if mx >= left_w && mx <= right_x && my >= 44.0 && my < mixer_top {
                     if s.show_playlist && my < 44.0 + pl_h {
-                        // Over Playlist
+                        // Over Playlist: Ctrl+Wheel zooms anchored to mouse cursor!
                         if is_ctrl {
+                            let local_x = std.f32.max(mx - left_w, 0.0)
+                            let anchor_beat = (local_x + s.playlist_scroll_x) / std.f32.max(s.playlist_zoom, 1.0)
                             let fac: f32 = if dv > 0.0 { 1.15 } else { 0.87 }
-                            s.playlist_zoom = std.f32.clamp(s.playlist_zoom * fac, 4.0, 96.0)
+                            let nz = std.f32.clamp(s.playlist_zoom * fac, 4.0, 96.0)
+                            s.playlist_zoom = nz
+                            s.playlist_scroll_x = std.f32.max(anchor_beat * nz - local_x, 0.0)
+                            s.follow_playhead = false
                         } else if is_shift || std.f32.abs(dh) > 0.01 {
                             s.follow_playhead = false
                             let delta = if std.f32.abs(dh) > 0.01 { dh * 48.0 } else { -dv * 48.0 }
@@ -711,42 +736,24 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                             s.playlist_scroll_y = std.f32.clamp(s.playlist_scroll_y - dv * 28.0, 0.0, max_py)
                         }
                     } else if my >= pr_top {
-                        // Over Piano Roll
+                        // Over Piano Roll:
+                        // - Ctrl+Wheel zooms horizontally anchored directly to mouse cursor!
+                        // - Shift+Wheel / H-Wheel scrolls horizontally (untethering Follow)
+                        // - Standard Wheel ALWAYS scrolls smoothly up/down regardless of note hover
                         let grid_x0 = left_w + 52.0
-                        let grid_y0 = pr_top + 30.0 + 20.0
-                        let hit_note: Option<u64> = .None
-                        if !is_ctrl && !is_shift && mx >= grid_x0 && my >= grid_y0 {
-                            if s.active_pattern_index() is .Some(pix) {
-                                let beat = std.f64.max(((mx - grid_x0 + s.pr_scroll_x) / std.f32.max(s.pr_zoom_x, 1.0)).to_f64(), 0.0)
-                                let row = std.f32.floor((my - grid_y0 + s.pr_scroll_y) / s.pr_row_h).to_i64()
-                                let pitch = std.num.clamp(108 - row, 12, 108).to_u8()
-                                for ni in 0..s.core.project.patterns[pix].notes.len() {
-                                    let n = s.core.project.patterns[pix].notes[ni]
-                                    if n.pitch == pitch && beat >= n.start_beat && beat <= n.start_beat + n.duration_beats {
-                                        hit_note = .Some(ni)
-                                        break
-                                    }
-                                }
-                            }
-                        }
-
                         if is_ctrl {
+                            let local_x = std.f32.max(mx - grid_x0, 0.0)
+                            let anchor_beat = (local_x + s.pr_scroll_x) / std.f32.max(s.pr_zoom_x, 1.0)
                             let fac: f32 = if dv > 0.0 { 1.15 } else { 0.87 }
-                            s.pr_zoom_x = std.f32.clamp(s.pr_zoom_x * fac, 18.0, 220.0)
-                        } else if hit_note is .Some(ni) {
-                            // Hovering directly over a note: tweak note velocity instead of scrolling!
-                            if s.active_pattern_index() is .Some(pix) {
-                                let nv = std.f32.clamp(s.core.project.patterns[pix].notes[ni].velocity + dv * 0.06, 0.10, 1.0)
-                                s.core.project.patterns[pix].notes[ni].velocity = nv
-                                let pct = (nv * 100.0).to_u64()
-                                s.status_msg = "Note velocity: ${pct}%"
-                            }
+                            let nz = std.f32.clamp(s.pr_zoom_x * fac, 18.0, 220.0)
+                            s.pr_zoom_x = nz
+                            s.pr_scroll_x = std.f32.max(anchor_beat * nz - local_x, 0.0)
+                            s.follow_playhead = false
                         } else if is_shift || std.f32.abs(dh) > 0.01 {
                             s.follow_playhead = false
                             let delta = if std.f32.abs(dh) > 0.01 { dh * 56.0 } else { -dv * 56.0 }
                             s.pr_scroll_x = std.f32.max(s.pr_scroll_x + delta, 0.0)
                         } else {
-                            // Normal wheel in Piano Roll: smoothly scroll UP/DOWN through pitch octaves!
                             s.pr_scroll_y = std.f32.clamp(s.pr_scroll_y - dv * 45.0, 0.0, 1250.0)
                         }
                     }
@@ -1299,6 +1306,13 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 }
             }
         }
+        .ImportUserHarmorFst => {
+            if s.selected_track < s.core.project.tracks.len() {
+                if requiem_native.open_file_dialog(8) is .Some(path) {
+                    s.load_harmor_fst_onto_selected(path)
+                }
+            }
+        }
         .LoadHarmorFstPath { path } => s.load_harmor_fst_onto_selected(path)
         .AddHarmorFstTrack { path } => {
             let hopt: Option<requiem_core.HarmorDecoded> = try requiem_core.import_harmor_fst_file(path)
@@ -1484,6 +1498,125 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
         }
 
         .SetPianoTool { tool } => { s.piano_tool = tool; s.marquee_active = false; s.drag_mode = .None }
+        .ToggleDrawSlideMode => {
+            s.draw_slide_mode = !s.draw_slide_mode
+            s.status_msg = if s.draw_slide_mode { "Slide Note Draw Mode: ON (click places FL pitch-slide notes)" } else { "Slide Note Draw Mode: OFF" }
+        }
+        .ToggleSelectedSlide => {
+            if !s.selected_notes.is_empty() {
+                if s.active_pattern_index() is .Some(pix) {
+                    s.push_undo()
+                    let toggled = false
+                    for ni in 0..s.core.project.patterns[pix].notes.len() {
+                        if s.selected_notes.contains(s.core.project.patterns[pix].notes[ni].id) {
+                            let cur = s.core.project.patterns[pix].notes[ni].slide
+                            s.core.project.patterns[pix].notes[ni].slide = !cur
+                            toggled = !cur
+                        }
+                    }
+                    s.status_msg = if toggled { "Converted note(s) to FL Slide Note" } else { "Converted note(s) to normal note" }
+                }
+            }
+        }
+        .OpenNoteProps => {
+            if !s.selected_notes.is_empty() {
+                s.props_note_id = .Some(s.selected_notes[0u64])
+            } else {
+                s.status_msg = "Click or double-click a note to open Note Properties"
+            }
+        }
+        .CloseNoteProps => s.props_note_id = .None
+        .SetPropsSlide { enabled } => {
+            if s.props_note_id is .Some(nid) {
+                if s.active_pattern_index() is .Some(pix) {
+                    for ni in 0..s.core.project.patterns[pix].notes.len() {
+                        if s.core.project.patterns[pix].notes[ni].id == nid {
+                            s.push_undo()
+                            s.core.project.patterns[pix].notes[ni].slide = enabled
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        .SetPropsVelocity { norm } => {
+            if s.props_note_id is .Some(nid) {
+                if s.active_pattern_index() is .Some(pix) {
+                    for ni in 0..s.core.project.patterns[pix].notes.len() {
+                        if s.core.project.patterns[pix].notes[ni].id == nid {
+                            s.core.project.patterns[pix].notes[ni].velocity = std.f32.clamp(norm, 0.05, 1.0)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        .SetPropsPan { norm } => {
+            if s.props_note_id is .Some(nid) {
+                if s.active_pattern_index() is .Some(pix) {
+                    for ni in 0..s.core.project.patterns[pix].notes.len() {
+                        if s.core.project.patterns[pix].notes[ni].id == nid {
+                            s.core.project.patterns[pix].notes[ni].pan = std.f32.clamp(norm * 2.0 - 1.0, -1.0, 1.0)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        .SetPropsFinePitch { norm } => {
+            if s.props_note_id is .Some(nid) {
+                if s.active_pattern_index() is .Some(pix) {
+                    for ni in 0..s.core.project.patterns[pix].notes.len() {
+                        if s.core.project.patterns[pix].notes[ni].id == nid {
+                            s.core.project.patterns[pix].notes[ni].fine_pitch = std.f32.clamp(norm * 24.0 - 12.0, -12.0, 12.0)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        .StepPropsStart { delta } => {
+            if s.props_note_id is .Some(nid) {
+                if s.active_pattern_index() is .Some(pix) {
+                    for ni in 0..s.core.project.patterns[pix].notes.len() {
+                        if s.core.project.patterns[pix].notes[ni].id == nid {
+                            s.push_undo()
+                            s.core.project.patterns[pix].notes[ni].start_beat = std.f64.max(s.core.project.patterns[pix].notes[ni].start_beat + delta, 0.0)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        .StepPropsDur { delta } => {
+            if s.props_note_id is .Some(nid) {
+                if s.active_pattern_index() is .Some(pix) {
+                    for ni in 0..s.core.project.patterns[pix].notes.len() {
+                        if s.core.project.patterns[pix].notes[ni].id == nid {
+                            s.push_undo()
+                            s.core.project.patterns[pix].notes[ni].duration_beats = std.f64.max(s.core.project.patterns[pix].notes[ni].duration_beats + delta, 0.0625)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        .ResetPropsNote => {
+            if s.props_note_id is .Some(nid) {
+                if s.active_pattern_index() is .Some(pix) {
+                    for ni in 0..s.core.project.patterns[pix].notes.len() {
+                        if s.core.project.patterns[pix].notes[ni].id == nid {
+                            s.push_undo()
+                            s.core.project.patterns[pix].notes[ni].velocity = 0.85
+                            s.core.project.patterns[pix].notes[ni].pan = 0.0
+                            s.core.project.patterns[pix].notes[ni].fine_pitch = 0.0
+                            s.core.project.patterns[pix].notes[ni].slide = false
+                            break
+                        }
+                    }
+                }
+            }
+        }
         .CycleSnap => { s.snap_div = match s.snap_div { 4u64 => 8u64, 8u64 => 16u64, 16u64 => 32u64, _ => 4u64 } }
         .ToggleGhost => s.show_ghost = !s.show_ghost
         .ToggleVel => s.show_vel = !s.show_vel
@@ -1545,9 +1678,18 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
 
             match s.piano_tool {
                 .Draw => {
-                    s.push_undo()
                     if hit is .Some(hi) {
                         let n = s.core.project.patterns[pix].notes[hi]
+                        // Double-click any note (within ~400ms) opens FL-style Note Properties!
+                        if s.last_note_click_id == n.id && s.load_anim_tick >= s.last_note_click_tick && (s.load_anim_tick - s.last_note_click_tick) <= 40u64 {
+                            s.props_note_id = .Some(n.id)
+                            s.last_note_click_id = 0u64
+                            s.drag_mode = .None
+                            return
+                        }
+                        s.last_note_click_id = n.id
+                        s.last_note_click_tick = s.load_anim_tick
+                        s.push_undo()
                         let edge_beats = (10.0 / std.f32.max(s.pr_zoom_x, 12.0)).to_f64()
                         if !s.selected_notes.contains(n.id) {
                             if !shift { s.selected_notes.clear() }
@@ -1560,17 +1702,28 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                         s.drag_last_pitch = pitch
                         s.drag_mode = if beat >= (n.start_beat + n.duration_beats) - edge_beats { .Resize } else { .Move }
                     } else {
+                        s.push_undo()
                         let sb = s.snap_beat(beat)
                         let dur = std.f64.max(s.snap_step(), 0.25)
                         let nid = s.core.project.alloc_id()
-                        s.core.project.patterns[pix].notes.push(requiem_core.Note { id: nid, pitch, start_beat: sb, duration_beats: dur, velocity: 0.88 })
+                        s.core.project.patterns[pix].notes.push(requiem_core.Note {
+                            id: nid,
+                            pitch,
+                            start_beat: sb,
+                            duration_beats: dur,
+                            velocity: 0.88,
+                            slide: s.draw_slide_mode,
+                        })
                         s.selected_notes.clear()
                         s.selected_notes.push(nid)
+                        s.last_note_click_id = nid
+                        s.last_note_click_tick = s.load_anim_tick
                         s.drag_note_id = nid
                         s.drag_mode = .Resize
                         s.drag_start_beat = sb
                         s.drag_last_beat = sb
                         s.drag_last_pitch = pitch
+                        s.status_msg = if s.draw_slide_mode { "Placed Slide Note -> ${requiem_core.note_name(pitch)}" } else { "Placed ${requiem_core.note_name(pitch)}" }
                     }
                     if s.selected_track < s.core.project.tracks.len() {
                         s.core.preview_note_on(s.core.project.tracks[s.selected_track].id, pitch, 0.85)
