@@ -902,6 +902,7 @@ pub fn is_black_key(pitch: u8) -> bool {
 
 @derive(Copy, Eq)
 pub enum ScaleKind {
+    Off
     NaturalMinor
     HarmonicMinor
     Phrygian
@@ -912,10 +913,11 @@ pub enum ScaleKind {
 
 pub fn ScaleKind.label(s: ScaleKind) -> str {
     match s {
-        .NaturalMinor => "Natural Minor"
-        .HarmonicMinor => "Harmonic Minor"
-        .Phrygian => "Phrygian (Metal)"
-        .PhrygianDom => "Phrygian Dom"
+        .Off => "Off"
+        .NaturalMinor => "Minor"
+        .HarmonicMinor => "Harm Min"
+        .Phrygian => "Phrygian"
+        .PhrygianDom => "Phryg Dom"
         .Major => "Major"
         .Dorian => "Dorian"
     }
@@ -923,18 +925,20 @@ pub fn ScaleKind.label(s: ScaleKind) -> str {
 
 pub fn ScaleKind.next(s: ScaleKind) -> ScaleKind {
     match s {
+        .Off => .NaturalMinor
         .NaturalMinor => .HarmonicMinor
         .HarmonicMinor => .Phrygian
         .Phrygian => .PhrygianDom
         .PhrygianDom => .Major
         .Major => .Dorian
-        .Dorian => .NaturalMinor
+        .Dorian => .Off
     }
 }
 
 pub fn is_in_scale(pitch: u8, root: u8, scale: ScaleKind) -> bool {
     let rel = ((pitch.to_u64() + 12u64 - (root % 12u8).to_u64()) % 12u64).to_u8()
     match scale {
+        .Off => false
         .NaturalMinor => rel == 0u8 || rel == 2u8 || rel == 3u8 || rel == 5u8 || rel == 7u8 || rel == 8u8 || rel == 10u8
         .HarmonicMinor => rel == 0u8 || rel == 2u8 || rel == 3u8 || rel == 5u8 || rel == 7u8 || rel == 8u8 || rel == 11u8
         .Phrygian => rel == 0u8 || rel == 1u8 || rel == 3u8 || rel == 5u8 || rel == 7u8 || rel == 8u8 || rel == 10u8

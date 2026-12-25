@@ -367,8 +367,8 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
             pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 4.0 },
         })
         v.row("pr_tb", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, justify: .SpaceBetween, style: tb_st }) { mut v =>
-            v.row("pr_tb_l", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                v.text("pr_ttl", "PIANO ROLL  -  ${active_name}", hdr_st)
+            v.row("pr_tb_l", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                v.text("pr_ttl", active_name, hdr_st)
                 draw_pill(mut v, "tool_draw", "Draw", s.piano_tool == .Draw, c_crimson(), .SetPianoTool { tool: .Draw })
                 draw_pill(mut v, "tool_sel", "Select", s.piano_tool == .Select, c_crimson(), .SetPianoTool { tool: .Select })
                 draw_pill(mut v, "tool_del", "Del", s.piano_tool == .Erase, c_crimson(), .SetPianoTool { tool: .Erase })
@@ -378,8 +378,11 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                 draw_pill(mut v, "pr_snap", "1/${s.snap_div}", false, c_crimson(), .CycleSnap)
                 draw_pill(mut v, "pr_ghost", "Ghost", s.show_ghost, c_crimson(), .ToggleGhost)
                 draw_pill(mut v, "pr_vel", "Vel", s.show_vel, c_crimson(), .ToggleVel)
-                draw_pill(mut v, "pr_sroot", root_name(s.scale_root), false, c_crimson(), .CycleScaleRoot)
-                draw_pill(mut v, "pr_skind", s.scale_kind.label(), false, c_crimson(), .CycleScaleKind)
+                v.text("pr_scl_lbl", "Scale:", dim_st)
+                draw_pill(mut v, "pr_sroot", root_name(s.scale_root), s.scale_kind != .Off, c_crimson(), .CycleScaleRoot)
+                draw_pill(mut v, "pr_skind", s.scale_kind.label(), s.scale_kind != .Off, c_crimson(), .CycleScaleKind)
+                draw_pill(mut v, "pr_cp", "Copy", false, c_crimson(), .CopyNotes)
+                draw_pill(mut v, "pr_ps", "Paste", !s.note_clipboard.is_empty(), c_emerald(), .PasteNotes)
                 draw_pill(mut v, "pr_dup", "Dup", false, c_crimson(), .DuplicatePattern)
                 draw_pill(mut v, "pr_clr", "Clear", false, c_crimson(), .ClearPattern)
             }
@@ -655,7 +658,20 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                     })
                 }
 
-                // Grid input & drag handlers
+                // Grid drag & input handlers (on_drag FIRST so ruler scrub, marquee select, note move & resize all fire cleanly!)
+                let is_dragging = s.drag_mode != .None
+                v.on_drag { ev =>
+                    let beat = std.f64.max(((ev.x + scroll_x) / std.f32.max(zoom_x, 1.0)).to_f64(), 0.0)
+                    if ev.kind == .End || ev.kind == .Cancel {
+                        .Some(.PrPointerUp)
+                    } else if ev.y <= ruler_h && !is_dragging {
+                        .Some(.SeekBeat { beat })
+                    } else {
+                        let row = std.f32.floor((std.f32.max(ev.y - ruler_h, 0.0) + scroll_y) / row_h).to_i64()
+                        let pitch = std.num.clamp(top_pitch - row, low_pitch, top_pitch).to_u8()
+                        .Some(.PrPointerDrag { beat, pitch })
+                    }
+                }
                 v.on_input { move ev =>
                     match ev.kind {
                         .Down { button, .. } => {
@@ -665,23 +681,21 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                             } else {
                                 let row = std.f32.floor((ev.y - ruler_h + scroll_y) / row_h).to_i64()
                                 let pitch = std.num.clamp(top_pitch - row, low_pitch, top_pitch).to_u8()
-                                .Send(.PrPointerDown { beat, pitch, right_click: button == .Right, shift: ev.mods.shift })
+                                .Send(.PrPointerDown { beat, pitch, right_click: button == .Right, shift: ev.mods.shift, ctrl: ev.mods.ctrl })
+                            }
+                        }
+                        .Move => {
+                            if is_dragging {
+                                let beat = std.f64.max(((ev.x + scroll_x) / std.f32.max(zoom_x, 1.0)).to_f64(), 0.0)
+                                let row = std.f32.floor((std.f32.max(ev.y - ruler_h, 0.0) + scroll_y) / row_h).to_i64()
+                                let pitch = std.num.clamp(top_pitch - row, low_pitch, top_pitch).to_u8()
+                                .Send(.PrPointerDrag { beat, pitch })
+                            } else {
+                                .Pass
                             }
                         }
                         .Up { .. } => .Send(.PrPointerUp)
                         _ => .Pass
-                    }
-                }
-                v.on_drag { ev =>
-                    if ev.kind == .End || ev.kind == .Cancel {
-                        .Some(.PrPointerUp)
-                    } else if ev.y > ruler_h {
-                        let beat = std.f64.max(((ev.x + scroll_x) / std.f32.max(zoom_x, 1.0)).to_f64(), 0.0)
-                        let row = std.f32.floor((ev.y - ruler_h + scroll_y) / row_h).to_i64()
-                        let pitch = std.num.clamp(top_pitch - row, low_pitch, top_pitch).to_u8()
-                        .Some(.PrPointerDrag { beat, pitch })
-                    } else {
-                        .None
                     }
                 }
             }

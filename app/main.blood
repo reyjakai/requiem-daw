@@ -20,6 +20,8 @@ fn draw_studio(s: DawState, mut v: ui.View<Msg>) {
     v.key(.Char { ch: 122u32 }, ctrl, .Undo)                       // Ctrl+Z
     v.key(.Char { ch: 121u32 }, ctrl, .Redo)                       // Ctrl+Y
     v.key(.Char { ch: 97u32 }, ctrl, .SelectAllNotes)              // Ctrl+A
+    v.key(.Char { ch: 99u32 }, ctrl, .CopyNotes)                   // Ctrl+C
+    v.key(.Char { ch: 118u32 }, ctrl, .PasteNotes)                 // Ctrl+V
     v.key(.Char { ch: 100u32 }, ctrl, .DuplicateSelectedNotes)     // Ctrl+D
     v.key(.Up, ui.Mods {}, .TransposeSelected { semitones: 1 })
     v.key(.Down, ui.Mods {}, .TransposeSelected { semitones: -1 })

@@ -17,6 +17,10 @@ int32_t req_dialog_file(int32_t is_save, int32_t filter_kind, uint8_t *out, size
     (void)is_save; (void)filter_kind; (void)out; (void)out_cap;
     return 0;
 }
+int32_t req_dialog_folder(uint8_t *out, size_t out_cap) {
+    (void)out; (void)out_cap;
+    return 0;
+}
 int32_t req_vst_open_editor(const uint8_t *path_utf8, size_t path_len, const uint8_t *title_utf8, size_t title_len) {
     (void)path_utf8; (void)path_len; (void)title_utf8; (void)title_len;
     return 0;

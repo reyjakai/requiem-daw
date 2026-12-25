@@ -8,6 +8,7 @@
 #include <mmsystem.h>
 #include <commdlg.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <objbase.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -334,6 +335,21 @@ int32_t req_dialog_file(int32_t is_save, int32_t filter_kind, uint8_t *out, size
     }
     if (!ok) return 0;
     return copy_wide_to_utf8(buf, out, out_cap);
+}
+
+int32_t req_dialog_folder(uint8_t *out, size_t out_cap) {
+    BROWSEINFOW bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.hwndOwner = GetActiveWindow();
+    bi.lpszTitle = L"Select a Sample, Preset, or Project Folder to Add to RequiemDAW Browser";
+    bi.ulFlags   = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
+    if (!pidl) return 0;
+    wchar_t path[1024];
+    int ok = SHGetPathFromIDListW(pidl, path) ? 1 : 0;
+    CoTaskMemFree(pidl);
+    if (!ok) return 0;
+    return copy_wide_to_utf8(path, out, out_cap);
 }
 
 // ============================================================================
