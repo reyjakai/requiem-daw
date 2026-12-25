@@ -490,3 +490,39 @@ test "red-team regression: zero sr, inverted loop, mismatched buffers, high fm, 
     kp.render_block(mut ol.items.slice_mut(0u64, 256u64), mut or_b.items.slice_mut(0u64, 256u64), 1.0, 1.0)
     assert(!std.f32.is_nan(ol[0u64]) && !std.f32.is_nan(ol[255u64]))
 }
+
+test "track freeze renders stereo buffer for fast playback and chromatic tuner detects e2/a4 accurately" {
+    // 1. Chromatic Guitar Tuner detects low E2 (82.41 Hz) and A4 (440.0 Hz) accurately
+    let buf_e2 = Vec.filled(2048u64, 0.0f32)
+    let buf_a4 = Vec.filled(2048u64, 0.0f32)
+    for i in 0..2048u64 {
+        buf_e2[i] = std.f32.sin(i.to_f32() * 82.41 * std.f32.TAU / 44100.0) * 0.5
+        buf_a4[i] = std.f32.sin(i.to_f32() * 440.0 * std.f32.TAU / 44100.0) * 0.5
+    }
+    let hz_e2 = detect_pitch_hz(buf_e2.view_of(), 44100.0)
+    let hz_a4 = detect_pitch_hz(buf_a4.view_of(), 44100.0)
+    assert(std.f32.abs(hz_e2 - 82.41) < 1.5)
+    assert(std.f32.abs(hz_a4 - 440.0) < 3.0)
+
+    // 2. Track Freeze bounces heavy track and streams frozen audio cleanly, then Unfreeze restores live synth
+    provide { requiem_core.VstHost.Null, requiem_core.NamHost.Null } {
+        let p = requiem_core.Project.boss_battle_metal()
+        let core = RenderCore.new(44100.0, move p)
+        assert(core.freeze_track(0u64))
+        assert(core.project.tracks[0u64].frozen)
+        // Solo frozen track 0 and verify playback streams strong audio!
+        core.project.tracks[0u64].solo = true
+        core.playhead_beat = 0.0
+        core.playing = true
+        let fl = Vec.filled(4096u64, 0.0f32)
+        let fr = Vec.filled(4096u64, 0.0f32)
+        let pos: u64 = 0u64
+        while pos < 4096u64 {
+            core.render_block(mut fl.items.slice_mut(pos, pos + 512u64), mut fr.items.slice_mut(pos, pos + 512u64))
+            pos += 512u64
+        }
+        assert(rms_stereo(fl.view_of(), fr.view_of()) > 0.04)
+        core.unfreeze_track(0u64)
+        assert(!core.project.tracks[0u64].frozen)
+    }
+}

@@ -269,3 +269,28 @@ test "red-team regression: hostile sfz, flp, prismkit, and json inputs never cra
     assert(ej.patterns[0u64].length_beats <= 4096.0)
     assert(ej.tracks[0u64].clips[0u64].length_beats <= 4096.0)
 }
+
+test "section markers, playlist clip split, and vst fx insert round-trip cleanly" {
+    let p = Project.boss_battle_metal()
+    p.add_section_marker(0.0, "Intro", track_palette(0u64))
+    p.add_section_marker(16.0, "Breakdown", track_palette(4u64))
+    assert(p.section_markers.len() == 2u64)
+
+    let orig_cid = p.tracks[0u64].clips[0u64].id
+    let split_res = p.split_clip_at(0u64, orig_cid, 16.0)
+    assert(split_res.is_some())
+    assert(p.tracks[0u64].clips.len() == 2u64)
+    assert(std.f64.abs(p.tracks[0u64].clips[0u64].length_beats - 16.0) < 0.01)
+    assert(std.f64.abs(p.tracks[0u64].clips[1u64].start_beat - 16.0) < 0.01)
+
+    p.tracks[0u64].vst_fx_path = .Some("C:\\Plugins\\TestFX.vst3")
+    p.tracks[0u64].vst_fx_name = "TestFX.vst3"
+    p.tracks[0u64].fx.vst_fx_enabled = true
+
+    let dec = decode_project_json(encode_project_json(p)) catch { _ => Project.new_empty() }
+    assert(dec.section_markers.len() == 2u64)
+    assert(dec.section_markers[1u64].label == "Breakdown")
+    assert(dec.tracks[0u64].fx.vst_fx_enabled)
+    assert(dec.tracks[0u64].vst_fx_name == "TestFX.vst3")
+    assert(dec.tracks[0u64].vst_fx_path is .Some(_))
+}

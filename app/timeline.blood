@@ -45,8 +45,12 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
                 draw_pill(mut v, "pl_pat", "Pat: ${active_pat_name}", false, c_crimson(), .CycleTrackPattern)
                 draw_pill(mut v, "pl_npat", "+Pat", false, c_emerald(), .NewTrackPattern)
                 draw_pill(mut v, "pl_uniq", "Unique", s.selected_clip_id.is_some(), c_amber(), .MakeClipUnique)
+                draw_pill(mut v, "pl_splt", "Split", false, c_crimson(), .SplitSelectedClip)
+                draw_pill(mut v, "pl_dupc", "Dup", false, c_emerald(), .DuplicateSelectedClip)
             }
             v.row("pl_hdr_r", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                draw_pill(mut v, "pl_sec", "+Sec", !s.core.project.section_markers.is_empty(), c_emerald(), .AddSectionMarker)
+                draw_pill(mut v, "pl_ltest", "LoopTest", false, c_crimson_hi(), .AuditionVgmLoop)
                 draw_pill(mut v, "pl_sig", "${s.core.project.time_sig_num}/${s.core.project.time_sig_den}", s.core.project.time_sig_num != 4u8 || s.core.project.time_sig_den != 4u8, c_amber(), .CycleTimeSig)
                 draw_pill(mut v, "pl_tmk", "+Tempo", !s.core.project.tempo_markers.is_empty(), c_amber(), .AddTempoMarker)
                 if !s.core.project.tempo_markers.is_empty() {
@@ -177,9 +181,17 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
                     // Clip label (shows pattern name so multi-pattern Verse/Chorus/Breakdown clips are immediately clear!)
                     if vis_w > 42.0 {
                         let _ = v.paint_text(clip_label, ui.PaintText {
-                            at: ui.Rect { x: vis_x + 6.0, y: ly + 5.0, w: vis_w - 10.0, h: 13.0 },
+                            at: ui.Rect { x: vis_x + 6.0, y: ly + 5.0, w: vis_w - 14.0, h: 13.0 },
                             color: c_text_pri(),
                             font: f_micro(),
+                        })
+                    }
+                    // Right-edge trim handle indicator on selected clip
+                    if is_sel_clip && vis_w >= 14.0 {
+                        let _ = v.paint_rect(ui.PaintRect {
+                            at: ui.Rect { x: vis_x + vis_w - 4.0, y: ly + 4.0, w: 3.0, h: lane_h - 8.0 },
+                            fill: c_text_pri(),
+                            radius: 1.0,
                         })
                     }
                 }
@@ -254,6 +266,26 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
                 }
             }
 
+            // Song Section Marker Flags (Intro / Verse / Chorus / Breakdown / Boss Phase 2)!
+            for sm in s.core.project.section_markers {
+                let sx = sm.beat.to_f32() * zoom - scroll
+                if sx < -60.0 || sx > view_w + 10.0 { continue }
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x: sx, y: 0.0, w: 1.5, h: body_h },
+                    fill: rgb_color(sm.color, 0.72),
+                })
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x: sx, y: 2.0, w: 72.0, h: 16.0 },
+                    fill: rgb_color(sm.color, 0.92),
+                    radius: 3.0,
+                })
+                let _ = v.paint_text(sm.label, ui.PaintText {
+                    at: ui.Rect { x: sx + 4.0, y: 4.0, w: 66.0, h: 13.0 },
+                    color: c_well(),
+                    font: f_micro_mono(),
+                })
+            }
+
             // Tempo & Time-Signature Automation Marker Flags on Bar Ruler!
             for tm in s.core.project.tempo_markers {
                 let mx = tm.beat.to_f32() * zoom - scroll
@@ -310,7 +342,17 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
                             .Send(.SeekBeat { beat })
                         } else {
                             let ti = std.f32.floor((ev.y - ruler_h + scroll_y) / lane_h).to_u64()
-                            .Send(.PlaylistClick { track_idx: ti, beat, right_click: button == .Right })
+                            let trim_r = false
+                            if ti < s.core.project.tracks.len() {
+                                for cl in s.core.project.tracks[ti].clips {
+                                    let cx1 = (cl.start_beat + cl.length_beats).to_f32() * zoom - scroll
+                                    let cx0 = cl.start_beat.to_f32() * zoom - scroll
+                                    if ev.x >= cx0 && ev.x <= cx1 && (cx1 - ev.x) <= 9.0 && (cx1 - cx0) >= 16.0 {
+                                        trim_r = true; break
+                                    }
+                                }
+                            }
+                            .Send(.PlaylistClick { track_idx: ti, beat, right_click: button == .Right, trim_right: trim_r })
                         }
                     }
                     .Up { .. } => .Send(.PlaylistDragEnd)
@@ -513,7 +555,13 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                         draw_pill(mut v, "dg_tf", "TomFill", false, c_emerald(), .StampDrumGroove { kind: .TomFill })
                     }
                 } else {
-                    v.text("pr_tl_hint", "Alt+Wheel: Row Zoom | Dbl-Click Ghost: Switch Track", dim_st)
+                    v.row("pr_ks_r", ui.Box { w: .Hug, align: .Center, gap: 3.0 }) { mut v =>
+                        v.text("pr_ks_h", "GUITAR KS:", dim_st)
+                        draw_pill(mut v, "ks_sus", "Sust(C0)", false, c_emerald(), .StampKeyswitch { pitch: 24u8, label: "Sustain" })
+                        draw_pill(mut v, "ks_pm", "PM(C#0)", false, c_crimson_hi(), .StampKeyswitch { pitch: 25u8, label: "Palm Mute" })
+                        draw_pill(mut v, "ks_hrm", "Harm(D0)", false, c_amber(), .StampKeyswitch { pitch: 26u8, label: "Pinch Harm" })
+                        draw_pill(mut v, "ks_ded", "Dead(E0)", false, c_crimson(), .StampKeyswitch { pitch: 28u8, label: "Dead Note" })
+                    }
                 }
             }
         }

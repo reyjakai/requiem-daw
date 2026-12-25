@@ -11,7 +11,9 @@ priv struct ActiveSeqNote {
 priv struct TrackSlot {
     track_id: u64
     vst_handle: i32 = 0
+    vst_fx_handle: i32 = 0
     nam_handle: i32 = 0
+    frozen_sample: Option<LoadedSample> = Option.None
     synth: RequiemSynth
     sampler: SamplerInstrument
     kit: KitPlayer
@@ -52,6 +54,13 @@ pub struct RenderCore {
     pub track_peaks_l: Vec<f32>
     pub track_peaks_r: Vec<f32>
     pub ref_name: str = ""
+    // Live Chromatic Guitar / Instrument Tuner (updated from hardware audio input)
+    pub tuner_hz: f32 = 0.0
+    pub tuner_midi: u8 = 0u8
+    pub tuner_cents: f32 = 0.0
+    pub tuner_active: bool = false
+    tuner_ring: Vec<f32>
+    tuner_write: u64 = 0u64
     fft_ring: Vec<f32>
     fft_write: u64 = 0u64
     fft_tick: u64 = 0u64
@@ -100,6 +109,7 @@ pub fn RenderCore.new(sr_in: f32, move project: requiem_core.Project) -> RenderC
         master_fft_bands: Vec.filled(32u64, 0.0f32),
         track_peaks_l: Vec.filled(MAX_METER_TRACKS, 0.0f32),
         track_peaks_r: Vec.filled(MAX_METER_TRACKS, 0.0f32),
+        tuner_ring: Vec.filled(2048u64, 0.0f32),
         fft_ring: Vec.filled(256u64, 0.0f32),
         bus_drum_l: Vec.filled(2048u64, 0.0f32),
         bus_drum_r: Vec.filled(2048u64, 0.0f32),
@@ -155,6 +165,7 @@ pub fn RenderCore.remove_track_slot(mut c: RenderCore, track_id: u64) needs { re
     for sl in move old {
         if sl.track_id == track_id {
             if sl.vst_handle > 0 { requiem_core.VstHost.vst_destroy(sl.vst_handle) }
+            if sl.vst_fx_handle > 0 { requiem_core.VstHost.vst_destroy(sl.vst_fx_handle) }
             if sl.nam_handle > 0 { requiem_core.NamHost.nam_unload(sl.nam_handle) }
         } else {
             keep.push(move sl)
@@ -218,11 +229,126 @@ pub fn RenderCore.track_vst_handle(c: RenderCore, track_id: u64) -> i32 {
     0
 }
 
+pub fn RenderCore.set_track_vst_fx_handle(mut c: RenderCore, track_id: u64, handle: i32) needs { requiem_core.VstHost } {
+    c.sync_slots()
+    if c.slot_index(track_id) is .Some(si) {
+        let old = c.slots[si].vst_fx_handle
+        if old > 0 && old != handle {
+            requiem_core.VstHost.vst_destroy(old)
+        }
+        c.slots[si].vst_fx_handle = handle
+    }
+}
+
+pub fn RenderCore.track_vst_fx_handle(c: RenderCore, track_id: u64) -> i32 {
+    if c.slot_index(track_id) is .Some(si) {
+        return c.slots[si].vst_fx_handle
+    }
+    0
+}
+
 pub fn RenderCore.destroy_all_vsts(mut c: RenderCore) needs { requiem_core.VstHost } {
     for sl in mut c.slots {
         sl.vst_handle = 0
+        sl.vst_fx_handle = 0
     }
     requiem_core.VstHost.vst_destroy_all()
+}
+
+/// Bounce a single heavy track (VST + NAM + FX) into an in-memory stereo audio buffer for near-zero CPU playback!
+pub fn RenderCore.freeze_track(mut c: RenderCore, track_idx: u64) -> bool needs { requiem_core.VstHost, requiem_core.NamHost } {
+    if track_idx >= c.project.tracks.len() { return false }
+    c.sync_slots()
+    let tid = c.project.tracks[track_idx].id
+    let .Some(si) = c.slot_index(tid) else { return false }
+
+    let was_playing = c.playing
+    let saved_beat = c.playhead_beat
+    let saved_loop = c.project.loop_enabled
+    let saved_pat_mode = c.pattern_mode
+    let saved_master_vol = c.project.master_volume
+    let saved_mutes: Vec<bool> = []
+    let saved_solos: Vec<bool> = []
+    let saved_buses: Vec<u8> = []
+    let saved_rev_sends: Vec<f32> = []
+    let saved_dly_sends: Vec<f32> = []
+    let saved_vol = c.project.tracks[track_idx].volume
+    let saved_pan = c.project.tracks[track_idx].pan
+    for ti in 0..c.project.tracks.len() {
+        saved_mutes.push(c.project.tracks[ti].mute)
+        saved_solos.push(c.project.tracks[ti].solo)
+        saved_buses.push(c.project.tracks[ti].bus)
+        saved_rev_sends.push(c.project.tracks[ti].send_reverb)
+        saved_dly_sends.push(c.project.tracks[ti].send_delay)
+        c.project.tracks[ti].mute = ti != track_idx
+        c.project.tracks[ti].solo = false
+        c.project.tracks[ti].bus = 0u8
+        c.project.tracks[ti].send_reverb = 0.0
+        c.project.tracks[ti].send_delay = 0.0
+    }
+    c.project.tracks[track_idx].frozen = false
+    c.slots[si].frozen_sample = .None
+    c.project.tracks[track_idx].volume = 1.0
+    c.project.tracks[track_idx].pan = 0.0
+    c.project.master_volume = 1.0
+    c.project.loop_enabled = false
+    c.pattern_mode = false
+    c.offline_exporting = true
+
+    let end_beat = std.f64.max(c.project.loop_end_beat, 4.0)
+    for cl in c.project.tracks[track_idx].clips {
+        if cl.start_beat + cl.length_beats > end_beat { end_beat = cl.start_beat + cl.length_beats }
+    }
+    let dur_sec = std.f64.min(c.project.beat_to_seconds(end_beat) + 1.5, 180.0)
+    let total_frames = std.num.max((dur_sec * c.sample_rate.to_f64()).to_u64(), 512u64)
+
+    c.panic()
+    c.playhead_beat = 0.0
+    c.playing = true
+
+    let fl = Vec.filled(total_frames, 0.0f32)
+    let fr = Vec.filled(total_frames, 0.0f32)
+    let pos: u64 = 0u64
+    while pos < total_frames {
+        let n = std.num.min(512u64, total_frames - pos)
+        c.render_block(mut fl.items.slice_mut(pos, pos + n), mut fr.items.slice_mut(pos, pos + n))
+        pos += n
+    }
+
+    c.panic()
+    for ti in 0..c.project.tracks.len() {
+        c.project.tracks[ti].mute = saved_mutes[ti]
+        c.project.tracks[ti].solo = saved_solos[ti]
+        c.project.tracks[ti].bus = saved_buses[ti]
+        c.project.tracks[ti].send_reverb = saved_rev_sends[ti]
+        c.project.tracks[ti].send_delay = saved_dly_sends[ti]
+    }
+    c.project.tracks[track_idx].volume = saved_vol
+    c.project.tracks[track_idx].pan = saved_pan
+    c.project.master_volume = saved_master_vol
+    c.project.loop_enabled = saved_loop
+    c.pattern_mode = saved_pat_mode
+    c.playhead_beat = saved_beat
+    c.playing = was_playing
+    c.offline_exporting = false
+
+    c.slots[si].frozen_sample = .Some(LoadedSample {
+        path: "frozen_track_${tid}",
+        sample_rate: c.sample_rate,
+        left: move fl,
+        right: move fr,
+    })
+    c.project.tracks[track_idx].frozen = true
+    true
+}
+
+pub fn RenderCore.unfreeze_track(mut c: RenderCore, track_idx: u64) {
+    if track_idx >= c.project.tracks.len() { return }
+    let tid = c.project.tracks[track_idx].id
+    c.project.tracks[track_idx].frozen = false
+    if c.slot_index(tid) is .Some(si) {
+        c.slots[si].frozen_sample = .None
+    }
 }
 
 pub fn RenderCore.set_track_cab_ir(mut c: RenderCore, track_id: u64, sample: LoadedSample) {
@@ -342,14 +468,99 @@ pub fn RenderCore.clear_track_audio_samples(mut c: RenderCore, track_id: u64) {
     }
 }
 
+/// Zero-latency YIN-style first-peak normalized autocorrelation pitch detector (45 Hz Drop-G 7-String to 1200 Hz).
+pub fn detect_pitch_hz(samples: [f32], sr: f32) -> f32 {
+    let n = samples.len()
+    if n < 512u64 || sr < 8000.0 { return 0.0 }
+    let energy: f32 = 0.0
+    for i in 0..n { energy += samples[i] * samples[i] }
+    let rms = std.f32.sqrt(energy / n.to_f32())
+    if rms < 0.012 { return 0.0 }
+
+    let min_lag = std.num.max((sr / 1200.0).to_u64(), 16u64)
+    let max_lag = std.num.min((sr / 45.0).to_u64(), n / 2u64)
+    if min_lag + 2u64 >= max_lag { return 0.0 }
+
+    let span = max_lag - min_lag
+    let corrs = Vec.filled(span, 0.0f32)
+    let win = n - max_lag
+    let global_max: f32 = 0.0
+    for k in 0..span {
+        let lag = min_lag + k
+        let num: f32 = 0.0
+        let da: f32 = 0.0
+        let db: f32 = 0.0
+        let i: u64 = 0u64
+        while i < win {
+            let a = samples[i]
+            let b = samples[i + lag]
+            num += a * b
+            da += a * a
+            db += b * b
+            i += 2u64
+        }
+        let c = num / (std.f32.sqrt(da * db) + 0.000001)
+        corrs[k] = c
+        if c > global_max { global_max = c }
+    }
+    if global_max < 0.65 { return 0.0 }
+
+    // Pick the FIRST strong local peak (>= 88% of global_max) so pure harmonics/higher notes never octave-drop!
+    let thresh = std.f32.max(global_max * 0.88, 0.65)
+    let best_k: u64 = 0u64
+    let found = false
+    for k in 1..(span - 1u64) {
+        let c = corrs[k]
+        if c >= thresh && c >= corrs[k - 1u64] && c >= corrs[k + 1u64] {
+            best_k = k
+            found = true
+            break
+        }
+    }
+    if !found {
+        for k in 0..span {
+            if corrs[k] >= global_max - 0.0001 { best_k = k; break }
+        }
+    }
+    // Parabolic sub-sample peak refinement for < 1 cent tuning accuracy!
+    let refined_lag = (min_lag + best_k).to_f32()
+    if best_k > 0u64 && best_k + 1u64 < span {
+        let y0 = corrs[best_k - 1u64]
+        let y1 = corrs[best_k]
+        let y2 = corrs[best_k + 1u64]
+        let denom = y0 - 2.0 * y1 + y2
+        if std.f32.abs(denom) > 0.00001 {
+            let delta = std.f32.clamp(0.5 * (y0 - y2) / denom, -0.5, 0.5)
+            refined_lag += delta
+        }
+    }
+    if refined_lag <= 1.0 { return 0.0 }
+    sr / refined_lag
+}
+
 pub fn RenderCore.feed_live_input(mut c: RenderCore, left: [f32], right: [f32]) {
     let n = std.num.min(std.num.min(left.len(), right.len()), c.live_in_l.len())
     for i in 0..n {
         c.live_in_l[i] = left[i]
         c.live_in_r[i] = right[i]
+        c.tuner_ring[c.tuner_write] = (left[i] + right[i]) * 0.5
+        c.tuner_write = (c.tuner_write + 1u64) % c.tuner_ring.len()
     }
     c.live_in_read = 0u64
     c.live_in_len = n
+    if n > 0u64 {
+        let hz = detect_pitch_hz(c.tuner_ring.view_of(), c.sample_rate)
+        if hz > 40.0 {
+            c.tuner_hz = hz
+            let midi_f = 69.0 + 12.0 * std.f32.log2(hz / 440.0)
+            let nearest = std.f32.round(midi_f)
+            c.tuner_midi = std.f32.clamp(nearest, 0.0, 127.0).to_u8()
+            c.tuner_cents = std.f32.clamp((midi_f - nearest) * 100.0, -50.0, 50.0)
+            c.tuner_active = true
+        } else {
+            c.tuner_active = false
+        }
+    }
 }
 
 /// Downsample peak amplitudes of a loaded AudioTrack clip for crisp Playlist waveform drawing.
@@ -682,6 +893,28 @@ priv fn RenderCore.render_subblock(
         let gl = std.f32.cos(angle) * 1.4142135 * vol
         let gr = std.f32.sin(angle) * 1.4142135 * vol
 
+        // Frozen Track Fast-Path: stream pre-rendered stereo buffer at near-zero CPU!
+        let did_frozen = false
+        if c.project.tracks[ti].frozen && c.slots[si].frozen_sample.is_some() {
+            did_frozen = true
+            if do_seq && !tr_mute {
+                if c.slots[si].frozen_sample is .Some(fsmp) {
+                    let flen = std.num.min(fsmp.left.len(), fsmp.right.len())
+                    let sr_f = std.f64.max(c.sample_rate.to_f64(), 8000.0)
+                    let base_s = c.project.beat_to_seconds(b0)
+                    let base_idx = (base_s * sr_f).to_u64()
+                    for fi in 0..frames {
+                        let ix = base_idx + fi
+                        if ix < flen {
+                            c.scratch_l[fi] = fsmp.left[ix]
+                            c.scratch_r[fi] = fsmp.right[ix]
+                        }
+                    }
+                }
+            }
+        }
+
+        if !did_frozen {
         match c.project.tracks[ti].instrument {
             .Synth { params } => {
                 if auto_val is .Some(av) && (auto_target == .FilterCutoff || auto_target == .Drive) {
@@ -812,6 +1045,20 @@ priv fn RenderCore.render_subblock(
                 mut c.scratch_r.items.slice_mut(0u64, frames),
             )
         }
+
+        // Run Native VST2 / VST3 Audio FX Insert plugin (Neural DSP, Valhalla, FabFilter, etc.)!
+        let vfx_h = c.slots[si].vst_fx_handle
+        if !tr_mute && eff_fx.vst_fx_enabled && vfx_h > 0 && requiem_core.VstHost.vst_status(vfx_h) == 2 {
+            let _ = requiem_core.VstHost.vst_process_fx(
+                vfx_h,
+                bpm,
+                cur_beat,
+                c.playing,
+                mut c.scratch_l.items.slice_mut(0u64, frames),
+                mut c.scratch_r.items.slice_mut(0u64, frames),
+            )
+        }
+        } // end !did_frozen
 
         // Sidechain Kick Ducking / Pump Compressor (reject self-sidechain and deleted source tracks!)
         let sc_src_id = eff_fx.sidechain_source_id

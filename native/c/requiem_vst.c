@@ -1284,7 +1284,7 @@ int32_t req_vst_show_gui(int32_t handle, const uint8_t *title_utf8, size_t title
     return 1;
 }
 
-int32_t req_vst_process(
+static int32_t req_vst_process_impl(
     int32_t handle,
     double bpm,
     double beat,
@@ -1292,7 +1292,8 @@ int32_t req_vst_process(
     float *out_l,
     size_t out_l_len,
     float *out_r,
-    size_t out_r_len
+    size_t out_r_len,
+    int feed_input
 ) {
     if (handle <= 0 || handle > REQ_MAX_VSTS || !out_l || !out_r) return 0;
     size_t total_frames = out_l_len < out_r_len ? out_l_len : out_r_len;
@@ -1324,6 +1325,26 @@ int32_t req_vst_process(
 
         for (int32_t c = 0; c < inst->alloc_ch; c++) {
             memset(inst->out_ch[c], 0, frames * sizeof(float));
+            if (feed_input) {
+                memset(inst->in_ch[c], 0, frames * sizeof(float));
+            }
+        }
+        if (feed_input && inst->alloc_ch >= 1) {
+            for (size_t i = 0; i < frames; i++) {
+                float il = out_l[offset + i];
+                float ir = out_r[offset + i];
+                if (!isfinite(il)) il = 0.0f;
+                if (!isfinite(ir)) ir = 0.0f;
+                inst->in_ch[0][i] = il;
+                if (inst->alloc_ch >= 2) inst->in_ch[1][i] = ir;
+            }
+            for (int32_t b = 0; b < inst->vst3_in_buses; b++) {
+                inst->vst3_in_bus_bufs[b].silenceFlags = (b == 0) ? 0ULL : ~0ULL;
+            }
+        } else {
+            for (int32_t b = 0; b < inst->vst3_in_buses; b++) {
+                inst->vst3_in_bus_bufs[b].silenceFlags = ~0ULL;
+            }
         }
 
         if (!inst->is_vst3 && inst->vst2 && inst->vst2->process_replacing) {
@@ -1445,4 +1466,30 @@ int32_t req_vst_process(
 
     LeaveCriticalSection(&inst->audio_cs);
     return 1;
+}
+
+int32_t req_vst_process(
+    int32_t handle,
+    double bpm,
+    double beat,
+    int32_t playing,
+    float *out_l,
+    size_t out_l_len,
+    float *out_r,
+    size_t out_r_len
+) {
+    return req_vst_process_impl(handle, bpm, beat, playing, out_l, out_l_len, out_r, out_r_len, 0);
+}
+
+int32_t req_vst_process_fx(
+    int32_t handle,
+    double bpm,
+    double beat,
+    int32_t playing,
+    float *io_l,
+    size_t io_l_len,
+    float *io_r,
+    size_t io_r_len
+) {
+    return req_vst_process_impl(handle, bpm, beat, playing, io_l, io_l_len, io_r, io_r_len, 1);
 }

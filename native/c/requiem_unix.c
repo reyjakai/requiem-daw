@@ -423,3 +423,7 @@ int32_t req_vst_process(int32_t h, double bpm, double beat, int32_t playing, flo
     (void)h;(void)bpm;(void)beat;(void)playing;(void)l;(void)ll;(void)r;(void)rl;
     return 0;
 }
+int32_t req_vst_process_fx(int32_t h, double bpm, double beat, int32_t playing, float *l, size_t ll, float *r, size_t rl) {
+    (void)h;(void)bpm;(void)beat;(void)playing;(void)l;(void)ll;(void)r;(void)rl;
+    return 0;
+}
