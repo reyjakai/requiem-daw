@@ -185,6 +185,35 @@ pub fn draw_tracks_column(s: DawState, mut v: ui.View<Msg>) {
             }
         }
 
+        // Live Loading Progress Banner when tracks are still loading
+        let pend = s.pending_load_count()
+        if pend > 0u64 {
+            let total_t = std.num.max(s.core.project.tracks.len(), 1u64)
+            let done_t = if total_t > pend { total_t - pend } else { 0u64 }
+            let load_bar_st = v.style(ui.Style {
+                bg: .Some(c_amber_bg()),
+                border: .Some(c_amber()),
+                border_w: 1.0,
+                radius: 4.0,
+                pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0 },
+            })
+            let load_txt_st = v.style(ui.Style { color: .Some(c_amber()), font: f_micro_mono() })
+            let dots = match (s.load_anim_tick / 8u64) % 4u64 {
+                0u64 => ""
+                1u64 => "."
+                2u64 => ".."
+                _ => "..."
+            }
+            v.col("tr_load_banner", ui.Box { gap: 3.0, style: load_bar_st }) { mut v =>
+                v.text("tl_txt", "LOADING TRACKS (${done_t}/${total_t})${dots}", load_txt_st)
+                let frac = done_t.to_f32() / total_t.to_f32()
+                v.row("tl_prog", ui.Box { w: .Fill, h: .Fixed { pt: 4.0 } }) { mut v =>
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: 190.0, h: 4.0 }, fill: c_well(), radius: 2.0 })
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: 190.0 * frac, h: 4.0 }, fill: c_amber(), radius: 2.0 })
+                }
+            }
+        }
+
         v.scroll("tr_scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
             for ti in 0..s.core.project.tracks.len() {
                 let tr = s.core.project.tracks[ti]
@@ -241,8 +270,9 @@ pub fn draw_tracks_column(s: DawState, mut v: ui.View<Msg>) {
                     radius: 3.0,
                 })
 
+                let lstate = if ti < s.track_states.len() { s.track_states[ti] } else { TrackLoadState.Ready }
                 v.col_ix(ti, ui.Box { gap: 5.0, style: card_st }) { mut v =>
-                    // Top row: Color Swatch + Track Name + GUI / M / S / X
+                    // Top row: Color Swatch + Track Name + GUI/Status + M / S / X
                     v.row("tr_r1", ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
                         v.row("tr_id", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
                             let sw_st = v.style(ui.Style { bg: .Some(rgb_color(tr.color, 1.0)), radius: 2.0 })
@@ -251,13 +281,61 @@ pub fn draw_tracks_column(s: DawState, mut v: ui.View<Msg>) {
                             v.on_click(.SelectTrack { idx: ti })
                         }
                         v.row("tr_btns", ui.Box { w: .Hug, align: .Center, gap: 3.0 }) { mut v =>
-                            let has_gui = match tr.instrument {
-                                .Synth { .. } => true
-                                .Vst { .. } => true
-                                .Sampler { .. } => false
-                            }
-                            if has_gui {
-                                v.button_styled("gui", "GUI", gui_st, .OpenTrackGui { idx: ti })
+                            match tr.instrument {
+                                .Synth { .. } => {
+                                    v.button_styled("gui", "GUI", gui_st, .OpenTrackGui { idx: ti })
+                                }
+                                .Vst { .. } => {
+                                    if lstate == .Ready {
+                                        let ok_gui = v.style(ui.Style {
+                                            bg: .Some(c_emerald_bg()),
+                                            hover_bg: .Some(c_hover()),
+                                            border: .Some(c_emerald()),
+                                            border_w: 1.0,
+                                            color: .Some(c_emerald()),
+                                            font: f_micro(),
+                                            pad: ui.Insets { left: 5.0, top: 2.0, right: 5.0, bottom: 2.0 },
+                                            radius: 3.0,
+                                        })
+                                        v.button_styled("gui", "GUI", ok_gui, .OpenTrackGui { idx: ti })
+                                    } else if lstate == .Loading {
+                                        let ld_gui = v.style(ui.Style {
+                                            bg: .Some(c_amber_bg()),
+                                            border: .Some(c_amber()),
+                                            border_w: 1.0,
+                                            color: .Some(c_amber()),
+                                            font: f_micro_mono(),
+                                            pad: ui.Insets { left: 4.0, top: 2.0, right: 4.0, bottom: 2.0 },
+                                            radius: 3.0,
+                                        })
+                                        v.text("gui_ld", "...", ld_gui)
+                                    } else if lstate == .Broken || lstate == .Missing {
+                                        let err_gui = v.style(ui.Style {
+                                            bg: .Some(c_panel()),
+                                            hover_bg: .Some(c_crimson_bg()),
+                                            border: .Some(c_crimson_dim()),
+                                            border_w: 1.0,
+                                            color: .Some(c_crimson_hi()),
+                                            font: f_micro(),
+                                            pad: ui.Insets { left: 4.0, top: 2.0, right: 4.0, bottom: 2.0 },
+                                            radius: 3.0,
+                                        })
+                                        v.button_styled("gui_err", "ERR", err_gui, .SelectTrack { idx: ti })
+                                    } else {
+                                        // VST3 / synth fallback — don't show misleading active GUI button
+                                        let fb_gui = v.style(ui.Style {
+                                            bg: .Some(c_panel()),
+                                            border: .Some(c_border()),
+                                            border_w: 1.0,
+                                            color: .Some(c_text_dim()),
+                                            font: f_micro(),
+                                            pad: ui.Insets { left: 4.0, top: 2.0, right: 4.0, bottom: 2.0 },
+                                            radius: 3.0,
+                                        })
+                                        v.button_styled("gui_fb", "VST3", fb_gui, .SelectTrack { idx: ti })
+                                    }
+                                }
+                                .Sampler { .. } => {}
                             }
                             v.button_styled("m", "M", m_st, .ToggleMute { idx: ti })
                             v.button_styled("s", "S", s_st, .ToggleSolo { idx: ti })
@@ -265,14 +343,52 @@ pub fn draw_tracks_column(s: DawState, mut v: ui.View<Msg>) {
                         }
                     }
 
-                    // Bottom row: Instrument Label + Volume Slider + Pan Readout
-                    v.row("tr_r2", ui.Box { align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
-                        v.text("inst", tr.instrument.short_label(), sub_st)
-                        draw_h_slider(mut v, "vol", 76.0, tr.volume / 1.25, rgb_color(tr.color, 0.92)) { v_norm =>
+                    // Bottom row: Status Badge + Instrument Label + Volume Slider + Pan Readout
+                    v.row("tr_r2", ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
+                        v.row("tr_sub_g", ui.Box { w: .Fill, align: .Center, gap: 4.0 }) { mut v =>
+                            if lstate == .Loading {
+                                let ld_st = v.style(ui.Style {
+                                    bg: .Some(c_amber_bg()),
+                                    border: .Some(c_amber()),
+                                    border_w: 1.0,
+                                    radius: 3.0,
+                                    color: .Some(c_amber()),
+                                    font: f_micro_mono(),
+                                    pad: ui.Insets { left: 4.0, top: 1.0, right: 4.0, bottom: 1.0 },
+                                })
+                                v.text("ld_b", "LOAD..", ld_st)
+                            } else if lstate == .Broken || lstate == .Missing {
+                                let ms_st = v.style(ui.Style {
+                                    bg: .Some(c_crimson_bg()),
+                                    border: .Some(c_crimson_dim()),
+                                    border_w: 1.0,
+                                    radius: 3.0,
+                                    color: .Some(c_crimson_hi()),
+                                    font: f_micro_mono(),
+                                    pad: ui.Insets { left: 4.0, top: 1.0, right: 4.0, bottom: 1.0 },
+                                })
+                                v.text("ms_b", if lstate == .Broken { "BROKEN" } else { "MISS" }, ms_st)
+                            } else if lstate == .Fallback {
+                                let fb_st = v.style(ui.Style {
+                                    bg: .Some(c_raised()),
+                                    border: .Some(c_border_hi()),
+                                    border_w: 1.0,
+                                    radius: 3.0,
+                                    color: .Some(c_text_sec()),
+                                    font: f_micro_mono(),
+                                    pad: ui.Insets { left: 4.0, top: 1.0, right: 4.0, bottom: 1.0 },
+                                })
+                                v.text("fb_b", "FALLBK", fb_st)
+                            }
+                            v.text("inst", tr.instrument.short_label(), sub_st)
+                            v.on_click(.SelectTrack { idx: ti })
+                        }
+                        draw_h_slider(mut v, "vol", 64.0, tr.volume / 1.25, rgb_color(tr.color, 0.92)) { v_norm =>
                             Msg.SetTrackVolume { idx: ti, norm: v_norm }
                         }
                         v.text("pan", fmt_f2(tr.pan), pan_st)
                     }
+                    v.on_click(.SelectTrack { idx: ti })
                 }
             }
         }
@@ -393,12 +509,27 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                         }
                     }
                     .Vst { params } => {
+                        let vst_st = if s.selected_track < s.track_states.len() { s.track_states[s.selected_track] } else { TrackLoadState.Missing }
                         v.text("vst_tag", "NATIVE VST2 / VST3 HOST", sec_st)
                         v.text("vst_nm", "Plugin: ${params.plugin_name}", hdr_st)
-                        let pdisp = if params.plugin_path.is_empty() { "(no binary selected)" } else { requiem_core.file_basename(params.plugin_path) }
+                        let pdisp = if params.plugin_path.is_empty() { "(no binary path)" } else { requiem_core.file_basename(params.plugin_path) }
                         v.text("vst_pt", pdisp, dim_st)
+                        if vst_st == .Ready {
+                            let ok_st = v.style(ui.Style { color: .Some(c_emerald()), font: f_micro_mono() })
+                            v.text("vst_ok", "STATUS: NATIVE VST2 READY", ok_st)
+                            draw_pill(mut v, "vst_gui", "Open Native Plugin GUI (STA)", true, c_emerald(), .OpenNativeVstGui)
+                        } else if vst_st == .Loading {
+                            let ld_st = v.style(ui.Style { color: .Some(c_amber()), font: f_micro_mono() })
+                            v.text("vst_ld", "STATUS: PROBING PLUGIN BINARY...", ld_st)
+                        } else if vst_st == .Fallback {
+                            let fb_st = v.style(ui.Style { color: .Some(c_amber()), font: f_micro_mono() })
+                            v.text("vst_fb", "STATUS: VST3 DETECTED (SYNTH FALLBACK)", fb_st)
+                        } else {
+                            let er_st = v.style(ui.Style { color: .Some(c_crimson_hi()), font: f_micro_mono() })
+                            v.text("vst_er", "STATUS: PLUGIN MISSING / BROKEN", er_st)
+                            v.text("vst_er2", "Binary could not be loaded — using fallback synth.", dim_st)
+                        }
                         draw_pill(mut v, "vst_browse", "Browse VST2 / VST3...", false, c_crimson(), .BrowseTrackVst)
-                        draw_pill(mut v, "vst_gui", "Open Native Plugin GUI (STA)", true, c_crimson(), .OpenNativeVstGui)
                     }
                 }
             }
@@ -421,64 +552,91 @@ pub fn draw_mixer(s: DawState, mut v: ui.View<Msg>) {
     let dim_st = v.style(ui.Style { color: .Some(c_text_dim()), font: f_micro() })
     let db_st = v.style(ui.Style { color: .Some(c_text_sec()), font: f_micro_mono() })
 
+    let vp_w = v.width()
+    let avail_w = std.f32.max(vp_w - 132.0, 240.0)
+    let strip_w: f32 = 84.0
+    let max_vis = std.num.max(std.f32.floor(avail_w / (strip_w + 6.0)).to_u64(), 1u64)
+    let total_tr = s.core.project.tracks.len()
+    let max_start = if total_tr > max_vis { total_tr - max_vis } else { 0u64 }
+    let start_ix = std.num.min(s.mixer_scroll_idx, max_start)
+    let end_ix = std.num.min(start_ix + max_vis, total_tr)
+
     v.col("mixer", ui.Box { w: .Fill, h: .Fixed { pt: 174.0 }, gap: 5.0, style: mix_st }) { mut v =>
-        v.row("mx_hdr", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-            v.text("mx_ttl", "MIXER CONSOLE", hdr_st)
-            v.text("mx_hint", "Drag vertical faders & rotary pan dials  |  Click strip to focus", dim_st)
+        v.row("mx_hdr", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+            v.row("mx_hl", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                v.text("mx_ttl", "MIXER CONSOLE", hdr_st)
+                v.text("mx_hint", "Drag faders & rotary pan dials  |  Wheel over mixer to scroll channels (${start_ix + 1u64}-${end_ix} of ${total_tr})", dim_st)
+            }
+            if total_tr > max_vis {
+                v.row("mx_nav", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                    draw_pill(mut v, "mx_prev", "<", start_ix > 0u64, c_crimson(), .MixerScroll { delta: -2 })
+                    draw_pill(mut v, "mx_next", ">", end_ix < total_tr, c_crimson(), .MixerScroll { delta: 2 })
+                }
+            }
         }
 
-        v.row("mx_strips", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
-            // Per-track strips
-            for ti in 0..s.core.project.tracks.len() {
-                let tr = s.core.project.tracks[ti]
-                let is_sel = ti == s.selected_track
-                let strip_st = v.style(ui.Style {
-                    bg: .Some(if is_sel { c_card_sel() } else { c_panel() }),
-                    border: .Some(if is_sel { c_crimson() } else { c_border() }),
-                    border_w: 1.0,
-                    radius: 5.0,
-                    pad: ui.Insets { left: 6.0, top: 5.0, right: 6.0, bottom: 5.0 },
-                })
-                let nm_st = v.style(ui.Style { color: .Some(c_text_pri()), font: f_micro() })
-                let pk_l = if ti < s.core.track_peaks_l.len() { s.core.track_peaks_l[ti] } else { 0.0 }
-                let pk_r = if ti < s.core.track_peaks_r.len() { s.core.track_peaks_r[ti] } else { 0.0 }
+        v.row("mx_strips", ui.Box { w: .Fill, h: .Fill, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+            v.row("mx_tracks_row", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+                for ti in start_ix..end_ix {
+                    let tr = s.core.project.tracks[ti]
+                    let is_sel = ti == s.selected_track
+                    let strip_st = v.style(ui.Style {
+                        bg: .Some(if is_sel { c_card_sel() } else { c_panel() }),
+                        border: .Some(if is_sel { c_crimson() } else { c_border() }),
+                        border_w: 1.0,
+                        radius: 5.0,
+                        pad: ui.Insets { left: 6.0, top: 5.0, right: 6.0, bottom: 5.0 },
+                    })
+                    let nm_st = v.style(ui.Style { color: .Some(c_text_pri()), font: f_micro() })
+                    let pk_l = if ti < s.core.track_peaks_l.len() { s.core.track_peaks_l[ti] } else { 0.0 }
+                    let pk_r = if ti < s.core.track_peaks_r.len() { s.core.track_peaks_r[ti] } else { 0.0 }
 
-                v.col_ix(ti, ui.Box { w: .Fixed { pt: 88.0 }, h: .Fill, align: .Center, justify: .SpaceBetween, style: strip_st }) { mut v =>
-                    let cap_st = v.style(ui.Style { bg: .Some(rgb_color(tr.color, 0.95)), radius: 1.5 })
-                    v.rect("cap", ui.Box { w: .Fill, h: .Fixed { pt: 3.0 }, style: cap_st })
-                    v.text("nm", tr.name, nm_st)
+                    v.col_ix(ti, ui.Box { w: .Fixed { pt: strip_w }, h: .Fill, align: .Center, justify: .SpaceBetween, style: strip_st }) { mut v =>
+                        let cap_st = v.style(ui.Style { bg: .Some(rgb_color(tr.color, 0.95)), radius: 1.5 })
+                        v.rect("cap", ui.Box { w: .Fill, h: .Fixed { pt: 3.0 }, style: cap_st })
+                        v.text("nm", tr.name, nm_st)
 
-                    v.row("mid", ui.Box { align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
-                        draw_v_fader(mut v, "fad", 22.0, 68.0, tr.volume / 1.25, rgb_color(tr.color, 0.95)) { vn =>
-                            .SetTrackVolume { idx: ti, norm: vn }
+                        v.row("mid", ui.Box { align: .Center, justify: .Center, gap: 5.0 }) { mut v =>
+                            draw_v_fader(mut v, "fad", 22.0, 68.0, tr.volume / 1.25, rgb_color(tr.color, 0.95)) { vn =>
+                                .SetTrackVolume { idx: ti, norm: vn }
+                            }
+                            draw_vu_meter(mut v, "vu", 12.0, 68.0, pk_l, pk_r)
+                            draw_rotary_knob(mut v, "pan", "", 22.0, (tr.pan + 1.0) * 0.5, rgb_color(tr.color, 0.90)) { vn =>
+                                .SetTrackPan { idx: ti, norm: vn }
+                            }
                         }
-                        draw_vu_meter(mut v, "vu", 12.0, 68.0, pk_l, pk_r)
-                        draw_rotary_knob(mut v, "pan", "", 22.0, (tr.pan + 1.0) * 0.5, rgb_color(tr.color, 0.90)) { vn =>
-                            .SetTrackPan { idx: ti, norm: vn }
+
+                        v.text("db", fmt_db(tr.volume), db_st)
+
+                        v.row("ms", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+                            let m_st = v.style(ui.Style {
+                                bg: .Some(if tr.mute { c_crimson() } else { c_raised() }),
+                                color: .Some(if tr.mute { c_text_pri() } else { c_text_sec() }),
+                                font: f_micro(),
+                                pad: ui.Insets { left: 6.0, top: 1.5, right: 6.0, bottom: 1.5 },
+                                radius: 3.0,
+                            })
+                            let s_st = v.style(ui.Style {
+                                bg: .Some(if tr.solo { c_amber() } else { c_raised() }),
+                                color: .Some(if tr.solo { c_well() } else { c_text_sec() }),
+                                font: f_micro(),
+                                pad: ui.Insets { left: 6.0, top: 1.5, right: 6.0, bottom: 1.5 },
+                                radius: 3.0,
+                            })
+                            v.button_styled("m", "M", m_st, .ToggleMute { idx: ti })
+                            v.button_styled("s", "S", s_st, .ToggleSolo { idx: ti })
                         }
+                        v.on_click(.SelectTrack { idx: ti })
                     }
-
-                    v.text("db", fmt_db(tr.volume), db_st)
-
-                    v.row("ms", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
-                        let m_st = v.style(ui.Style {
-                            bg: .Some(if tr.mute { c_crimson() } else { c_raised() }),
-                            color: .Some(if tr.mute { c_text_pri() } else { c_text_sec() }),
-                            font: f_micro(),
-                            pad: ui.Insets { left: 6.0, top: 1.5, right: 6.0, bottom: 1.5 },
-                            radius: 3.0,
-                        })
-                        let s_st = v.style(ui.Style {
-                            bg: .Some(if tr.solo { c_amber() } else { c_raised() }),
-                            color: .Some(if tr.solo { c_well() } else { c_text_sec() }),
-                            font: f_micro(),
-                            pad: ui.Insets { left: 6.0, top: 1.5, right: 6.0, bottom: 1.5 },
-                            radius: 3.0,
-                        })
-                        v.button_styled("m", "M", m_st, .ToggleMute { idx: ti })
-                        v.button_styled("s", "S", s_st, .ToggleSolo { idx: ti })
+                }
+                v.on_input { move ev =>
+                    match ev.kind {
+                        .Wheel { dx, dy, .. } => {
+                            let d: i64 = if dx > 0.1 || dy > 0.1 { 1 } else if dx < -0.1 || dy < -0.1 { -1 } else { 0 }
+                            if d != 0 { .Send(.MixerScroll { delta: d }) } else { .Pass }
+                        }
+                        _ => .Pass
                     }
-                    v.on_click(.SelectTrack { idx: ti })
                 }
             }
 

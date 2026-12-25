@@ -92,7 +92,7 @@ pub fn main() -> u8 {
             clean = false
             r.sh.clear()
             r.sh.window(ui.app.MAIN, "REQUIEM — Obsidian Studio DAW (Blood)", 1520.0, 920.0)
-            r.sh.every("audio_tick", std.time.millis(14), Msg.AudioTick)
+            r.sh.every("audio_tick", std.time.millis(10), Msg.AudioTick)
             r.reconcile_windows()
             if !opened {
                 if !r.is_open(ui.app.MAIN) {

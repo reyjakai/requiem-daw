@@ -42,7 +42,7 @@ priv fn read_flp_varint(d: [u8], mut pos: u64) -> u64 {
     len
 }
 
-/// Decode FL Studio UTF-16LE or ASCII/UTF-8 null-terminated event strings.
+/// Decode FL Studio UTF-16LE or ASCII/UTF-8 null-terminated event strings cleanly to UTF-8.
 priv fn decode_fl_str(chunk: [u8]) -> str {
     let out = std.bytes.Bytes.new()
     if chunk.len() >= 2u64 && chunk[1u64] == 0u8 {
@@ -52,10 +52,27 @@ priv fn decode_fl_str(chunk: [u8]) -> str {
             if code == 0u16 {
                 break
             }
-            if code < 128u16 {
+            if code < 0x80u16 {
                 out.push_byte(code.to_u8())
+            } else if code == 0x2013u16 || code == 0x2014u16 || code == 0x2212u16 {
+                // En-dash / Em-dash / Minus -> clean ASCII hyphen
+                out.push_byte(45u8)
+            } else if code == 0x2018u16 || code == 0x2019u16 {
+                // Smart single quotes -> '
+                out.push_byte(39u8)
+            } else if code == 0x201Cu16 || code == 0x201Du16 {
+                // Smart double quotes -> "
+                out.push_byte(34u8)
+            } else if code == 0x00A0u16 {
+                // Non-breaking space -> space
+                out.push_byte(32u8)
+            } else if code < 0x800u16 {
+                out.push_byte((0xC0u16 | (code >> 6u16)).to_u8())
+                out.push_byte((0x80u16 | (code & 0x3Fu16)).to_u8())
             } else {
-                out.push_byte(63u8)
+                out.push_byte((0xE0u16 | (code >> 12u16)).to_u8())
+                out.push_byte((0x80u16 | ((code >> 6u16) & 0x3Fu16)).to_u8())
+                out.push_byte((0x80u16 | (code & 0x3Fu16)).to_u8())
             }
             i += 2u64
         }
@@ -64,8 +81,11 @@ priv fn decode_fl_str(chunk: [u8]) -> str {
             if b == 0u8 {
                 break
             }
-            if b < 128u8 {
+            if b >= 32u8 && b < 127u8 {
                 out.push_byte(b)
+            } else if b >= 128u8 {
+                // Preserve valid Latin-1 / UTF-8 safely as space or hyphen if control
+                out.push_byte(45u8)
             }
         }
     }

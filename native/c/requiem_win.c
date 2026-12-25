@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <mmsystem.h>
 #include <commdlg.h>
+#include <shellapi.h>
 #include <objbase.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -17,16 +18,17 @@
 // 1. Lock-free SPSC Stereo Audio Ring Buffer + Dedicated waveOut Thread
 // ============================================================================
 
-#define REQ_RING_CAP   16384u  // Power of two stereo frames (~371 ms max buffer)
+#define REQ_RING_CAP   32768u  // Power of two stereo frames (~743 ms max buffer)
 #define REQ_RING_MASK  (REQ_RING_CAP - 1u)
 #define REQ_BUF_FRAMES 512u    // ~11.6 ms per hardware block
-#define REQ_NUM_HDRS   4u
+#define REQ_NUM_HDRS   6u
 
 static float          g_ring_l[REQ_RING_CAP];
 static float          g_ring_r[REQ_RING_CAP];
 static volatile LONG  g_ring_write = 0;
 static volatile LONG  g_ring_read  = 0;
 static volatile LONG  g_audio_run  = 0;
+static volatile LONG  g_underruns  = 0;
 static HANDLE         g_audio_thread = NULL;
 static HWAVEOUT       g_wave_out = NULL;
 static uint32_t       g_sample_rate = 44100u;
@@ -44,6 +46,9 @@ static void fill_wave_block(int16_t *dst, uint32_t frames) {
     if (avail > REQ_RING_CAP) avail = 0;
 
     uint32_t n = frames < avail ? frames : avail;
+    if (n < frames && n > 0) {
+        InterlockedIncrement(&g_underruns);
+    }
     for (uint32_t i = 0; i < n; i++) {
         uint32_t idx = ((uint32_t)r + i) & REQ_RING_MASK;
         dst[i * 2u]      = float_to_i16(g_ring_l[idx]);
@@ -170,6 +175,10 @@ uint32_t req_audio_push(const float *left, size_t left_len, const float *right, 
 void req_audio_flush(void) {
     LONG w = InterlockedCompareExchange(&g_ring_write, 0, 0);
     InterlockedExchange(&g_ring_read, w);
+}
+
+uint32_t req_audio_underruns(void) {
+    return (uint32_t)InterlockedCompareExchange(&g_underruns, 0, 0);
 }
 
 // ============================================================================
@@ -390,4 +399,93 @@ int32_t req_get_env_path(int32_t kind, uint8_t *out, size_t out_cap) {
     DWORD n = GetEnvironmentVariableW(name, buf, 1024);
     if (n == 0 || n >= 1024) return 0;
     return copy_wide_to_utf8(buf, out, out_cap);
+}
+
+// ============================================================================
+// 5. Fast Safe VST Binary Probe + Explorer Reveal + Windows Right-Click Poll
+// ============================================================================
+
+// Returns: 0 = missing/broken, 1 = valid 64-bit VST2 DLL, 2 = valid VST3 bundle/file
+int32_t req_vst_probe(const uint8_t *path_utf8, size_t path_len) {
+    if (!path_utf8 || path_len == 0) return 0;
+    wchar_t wpath[1024];
+    int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)path_utf8, (int)path_len, wpath, 1023);
+    if (n <= 0) return 0;
+    wpath[n] = L'\0';
+
+    DWORD attr = GetFileAttributesW(wpath);
+    if (attr == INVALID_FILE_ATTRIBUTES) return 0;
+
+    // Check if it ends with .vst3
+    if (n >= 5 && _wcsicmp(wpath + n - 5, L".vst3") == 0) {
+        return 2;
+    }
+
+    // For VST2 .dll: safely load without executing DllMain (DONT_RESOLVE_DLL_REFERENCES)
+    // and check for VSTPluginMain or main export!
+    HMODULE mod = LoadLibraryExW(wpath, NULL, DONT_RESOLVE_DLL_REFERENCES);
+    if (!mod) return 0;
+    FARPROC e1 = GetProcAddress(mod, "VSTPluginMain");
+    FARPROC e2 = GetProcAddress(mod, "main");
+    FreeLibrary(mod);
+    return (e1 || e2) ? 1 : 0;
+}
+
+int32_t req_reveal_in_explorer(const uint8_t *path_utf8, size_t path_len) {
+    if (!path_utf8 || path_len == 0) return 0;
+    wchar_t wpath[1024];
+    int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)path_utf8, (int)path_len, wpath, 1023);
+    if (n <= 0) return 0;
+    wpath[n] = L'\0';
+    // Normalize forward slashes to backslashes for explorer /select
+    for (int i = 0; i < n; i++) {
+        if (wpath[i] == L'/') wpath[i] = L'\\';
+    }
+    wchar_t arg[1100];
+    wcscpy_s(arg, 1100, L"/select,\"");
+    wcscat_s(arg, 1100, wpath);
+    wcscat_s(arg, 1100, L"\"");
+    HINSTANCE res = ShellExecuteW(NULL, L"open", L"explorer.exe", arg, NULL, SW_SHOWNORMAL);
+    return ((intptr_t)res > 32) ? 1 : 0;
+}
+
+static int g_prev_rbtn = 0;
+
+// Edge-triggered Windows right-click detector for our foreground Requiem window.
+// Writes logical (DPI-unscaled) client coordinates into out_xy[0]=x, out_xy[1]=y and returns 1 on press.
+int32_t req_poll_right_click(float *out_xy, size_t out_len) {
+    if (!out_xy || out_len < 2) return 0;
+    int down = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) ? 1 : 0;
+    int edge = (down && !g_prev_rbtn) ? 1 : 0;
+    g_prev_rbtn = down;
+    if (!edge) return 0;
+
+    HWND fg = GetForegroundWindow();
+    if (!fg) return 0;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(fg, &pid);
+    if (pid != GetCurrentProcessId()) return 0;
+
+    POINT pt;
+    if (!GetCursorPos(&pt)) return 0;
+    if (!ScreenToClient(fg, &pt)) return 0;
+
+    RECT rc;
+    GetClientRect(fg, &rc);
+    if (pt.x < 0 || pt.y < 0 || pt.x >= rc.right || pt.y >= rc.bottom) return 0;
+
+    UINT dpi = 96;
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    if (u32) {
+        typedef UINT (WINAPI *get_dpi_fn)(HWND);
+        get_dpi_fn fn = (get_dpi_fn)(void *)GetProcAddress(u32, "GetDpiForWindow");
+        if (fn) {
+            UINT d = fn(fg);
+            if (d >= 72 && d <= 480) dpi = d;
+        }
+    }
+    float scale = (float)dpi / 96.0f;
+    out_xy[0] = (float)pt.x / scale;
+    out_xy[1] = (float)pt.y / scale;
+    return 1;
 }

@@ -78,15 +78,35 @@ pub fn draw_browser(s: DawState, mut v: ui.View<Msg>) {
         }
 
         v.scroll("br_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
-            // 1. Example Songs
+            // 1. Example Songs (right-click or click '...' for context menu)
             let ex_lbl = if s.sec_examples { "v  Example Songs" } else { ">  Example Songs" }
             v.button_styled("sec_ex", ex_lbl, sec_st, .ToggleBrowserSec { sec: 0u8 })
             if s.sec_examples {
                 if filter_match("Cyberspace (DP3Softworks)", s.browser_filter) {
-                    v.button_styled("ex_cyber", "Cyberspace (DP3Softworks)", item_st, .LoadCyberspace)
+                    let already_hov = if s.hovered_browser is .Some(hb) { hb.kind == 0u8 } else { false }
+                    v.row("ex_cyber_r", ui.Box { align: .Center, justify: .SpaceBetween, gap: 3.0 }) { mut v =>
+                        v.button_box("ex_cyber", "Cyberspace (DP3Softworks)", .Fill, .Hug, item_st, .LoadCyberspace)
+                        v.button_styled("ex_cyber_m", "...", add_st, .OpenBrowserCtx { kind: 0u8, name: "Cyberspace (DP3Softworks)", path: "" })
+                        v.on_input { move ev =>
+                            match ev.kind {
+                                .Move if !already_hov => .Send(.HoverBrowserItem { kind: 0u8, name: "Cyberspace (DP3Softworks)", path: "" })
+                                _ => .Pass
+                            }
+                        }
+                    }
                 }
                 if filter_match("Nocturne Starter Beat", s.browser_filter) {
-                    v.button_styled("ex_noct", "Nocturne Starter Beat", item_st, .LoadStarterBeat)
+                    let already_hov = if s.hovered_browser is .Some(hb) { hb.kind == 1u8 } else { false }
+                    v.row("ex_noct_r", ui.Box { align: .Center, justify: .SpaceBetween, gap: 3.0 }) { mut v =>
+                        v.button_box("ex_noct", "Nocturne Starter Beat", .Fill, .Hug, item_st, .LoadStarterBeat)
+                        v.button_styled("ex_noct_m", "...", add_st, .OpenBrowserCtx { kind: 1u8, name: "Nocturne Starter Beat", path: "" })
+                        v.on_input { move ev =>
+                            match ev.kind {
+                                .Move if !already_hov => .Send(.HoverBrowserItem { kind: 1u8, name: "Nocturne Starter Beat", path: "" })
+                                _ => .Pass
+                            }
+                        }
+                    }
                 }
             }
 
@@ -132,7 +152,7 @@ pub fn draw_browser(s: DawState, mut v: ui.View<Msg>) {
                 }
             }
 
-            // 4. FL Studio Projects (.flp)
+            // 4. FL Studio Projects (.flp) — supports Right-Click & '...' context menu!
             let fl_lbl = if s.sec_projects { "v  FL Studio Projects (${s.flp_projects.len()})" } else { ">  FL Studio Projects (${s.flp_projects.len()})" }
             v.button_styled("sec_fl", fl_lbl, sec_st, .ToggleBrowserSec { sec: 3u8 })
             if s.sec_projects {
@@ -143,11 +163,45 @@ pub fn draw_browser(s: DawState, mut v: ui.View<Msg>) {
                     for fi in 0..s.flp_projects.len() {
                         let item = s.flp_projects[fi]
                         if filter_match(item.name, s.browser_filter) {
-                            v.row_ix(400u64 + fi, ui.Box { align: .Center }) { mut v =>
+                            let already_hov = if s.hovered_browser is .Some(hb) { hb.path == item.path } else { false }
+                            v.row_ix(400u64 + fi, ui.Box { align: .Center, justify: .SpaceBetween, gap: 3.0 }) { mut v =>
                                 v.button_box("fl_open", item.name, .Fill, .Hug, item_st, .LoadBrowserFlp { path: item.path.clone() })
+                                v.button_styled("fl_ctx", "...", add_st, .OpenBrowserCtx { kind: 2u8, name: item.name.clone(), path: item.path.clone() })
+                                v.on_input { move ev =>
+                                    match ev.kind {
+                                        .Move if !already_hov => .Send(.HoverBrowserItem { kind: 2u8, name: item.name.clone(), path: item.path.clone() })
+                                        _ => .Pass
+                                    }
+                                }
                             }
                         }
                     }
+                }
+            }
+        }
+
+        // Right-Click / '...' Context Action Drawer pinned cleanly at bottom of Browser
+        if s.ctx_menu is .Some(ctx) {
+            let ctx_st = v.style(ui.Style {
+                bg: .Some(c_card_sel()),
+                border: .Some(c_crimson()),
+                border_w: 1.0,
+                radius: 5.0,
+                pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 6.0 },
+            })
+            let ctx_ttl = v.style(ui.Style { color: .Some(c_text_pri()), font: f_micro() })
+            v.col("br_ctx_box", ui.Box { gap: 5.0, style: ctx_st }) { mut v =>
+                v.text("ctx_nm", ctx.name, ctx_ttl)
+                v.row("ctx_btns", ui.Box { gap: 4.0 }) { mut v =>
+                    if ctx.kind == 0u8 {
+                        draw_pill(mut v, "ctx_ld", "Load", true, c_crimson(), .LoadCyberspace)
+                    } else if ctx.kind == 1u8 {
+                        draw_pill(mut v, "ctx_ld", "Load", true, c_crimson(), .LoadStarterBeat)
+                    } else {
+                        draw_pill(mut v, "ctx_ld", "Load", true, c_crimson(), .LoadBrowserFlp { path: ctx.path.clone() })
+                        draw_pill(mut v, "ctx_rev", "Folder", false, c_crimson(), .RevealInExplorer { path: ctx.path.clone() })
+                    }
+                    draw_pill(mut v, "ctx_x", "x", false, c_crimson(), .CloseBrowserCtx)
                 }
             }
         }

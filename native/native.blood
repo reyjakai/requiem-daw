@@ -6,8 +6,12 @@ pub extern service NativeSys {
     fn audio_queued_frames() -> u32 = "req_audio_queued_frames"
     fn audio_push(left: [f32], right: [f32]) -> u32 = "req_audio_push"
     fn audio_flush() = "req_audio_flush"
+    fn audio_underruns() -> u32 = "req_audio_underruns"
     fn dialog_file(is_save: i32, filter_kind: i32, mut out: [u8]) -> i32 = "req_dialog_file"
     fn vst_open_editor(path: [u8], title: [u8]) -> i32 = "req_vst_open_editor"
+    fn vst_probe(path: [u8]) -> i32 = "req_vst_probe"
+    fn reveal_in_explorer(path: [u8]) -> i32 = "req_reveal_in_explorer"
+    fn poll_right_click(mut out_xy: [f32]) -> i32 = "req_poll_right_click"
     fn get_env_path(kind: i32, mut out: [u8]) -> i32 = "req_get_env_path"
 }
 
@@ -29,6 +33,10 @@ pub fn audio_push(left: [f32], right: [f32]) -> u32 needs { NativeSys } {
 
 pub fn audio_flush() needs { NativeSys } {
     NativeSys.audio_flush()
+}
+
+pub fn audio_underruns() -> u32 needs { NativeSys } {
+    NativeSys.audio_underruns()
 }
 
 /// Filter kinds: 0=Project/FLP/MIDI, 1=WAV Audio, 2=VST Plugin, 3=Save Project, 4=Save WAV, 5=Save MIDI
@@ -56,6 +64,26 @@ pub fn open_vst_editor(dll_path: str, title: str) -> bool needs { NativeSys } {
     let pb = std.bytes.of_str(dll_path)
     let tb = std.bytes.of_str(title)
     NativeSys.vst_open_editor(pb.view_of(), tb.view_of()) != 0
+}
+
+/// Returns: 0 = missing/broken, 1 = valid 64-bit VST2 DLL, 2 = valid VST3 bundle
+pub fn vst_probe(path: str) -> i32 needs { NativeSys } {
+    let pb = std.bytes.of_str(path)
+    NativeSys.vst_probe(pb.view_of())
+}
+
+pub fn reveal_in_explorer(path: str) -> bool needs { NativeSys } {
+    let pb = std.bytes.of_str(path)
+    NativeSys.reveal_in_explorer(pb.view_of()) != 0
+}
+
+pub fn poll_right_click() -> Option<(f32, f32)> needs { NativeSys } {
+    let xy = Vec.filled(2u64, 0.0f32)
+    let hit = NativeSys.poll_right_click(mut xy.items.slice_mut(0u64, 2u64))
+    if hit != 0 {
+        return .Some((xy[0u64], xy[1u64]))
+    }
+    .None
 }
 
 pub fn env_appdata() -> Option<str> needs { NativeSys } {

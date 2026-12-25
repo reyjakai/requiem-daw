@@ -22,7 +22,11 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
     let track_count = std.num.max(s.core.project.tracks.len(), 1u64)
     let lane_h: f32 = 22.0
     let ruler_h: f32 = 22.0
-    let body_h = std.f32.clamp(ruler_h + track_count.to_f32() * lane_h + 4.0, 96.0, 178.0)
+    let body_h = std.f32.clamp(ruler_h + track_count.to_f32() * lane_h + 4.0, 96.0, 198.0)
+
+    let vp_w = v.width()
+    let side_w: f32 = (if s.show_browser { 224.0 } else { 0.0 }) + 224.0 + (if s.show_inspector { 268.0 } else { 0.0 })
+    let view_w = std.f32.max(vp_w - side_w + 32.0, 600.0)
 
     v.col("playlist_panel", ui.Box { w: .Fill, h: .Fixed { pt: body_h + 26.0 }, style: box_st }) { mut v =>
         // Playlist Header Bar
@@ -49,7 +53,7 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
         v.row("pl_surface", ui.Box { w: .Fill, h: .Fill, style: surf_st }) { mut v =>
             let zoom = s.playlist_zoom
             let scroll = s.playlist_scroll_x
-            let view_w: f32 = 1100.0
+            let scroll_y = s.playlist_scroll_y
 
             // Bar ruler background
             let _ = v.paint_rect(ui.PaintRect {
@@ -97,7 +101,10 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
             // Track lanes + clips + mini note density bars
             for ti in 0..s.core.project.tracks.len() {
                 let tr = s.core.project.tracks[ti]
-                let ly = ruler_h + ti.to_f32() * lane_h
+                let ly = ruler_h + ti.to_f32() * lane_h - scroll_y
+                if ly + lane_h < ruler_h || ly > body_h {
+                    continue
+                }
                 let lane_bg = if ti == s.selected_track {
                     ui.Color.srgb(26u8, 22u8, 30u8, 1.0)
                 } else if ti % 2u64 == 0u64 {
@@ -165,6 +172,36 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
                 }
             }
 
+            // Bar ruler background (painted last over scrolled lanes so ruler stays pinned!)
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: 0.0, y: 0.0, w: view_w, h: ruler_h },
+                fill: ui.Color.srgb(24u8, 22u8, 28u8, 1.0),
+                border_w: 1.0,
+                border_color: c_border(),
+            })
+            if lx1 > 0.0 && lx0 < view_w {
+                let cx0 = std.f32.max(lx0, 0.0)
+                let cx1 = std.f32.min(lx1, view_w)
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x: cx0, y: 0.0, w: cx1 - cx0, h: ruler_h },
+                    fill: ui.Color.srgb(120u8, 36u8, 48u8, 0.35),
+                })
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x: cx0, y: ruler_h - 2.0, w: cx1 - cx0, h: 2.0 },
+                    fill: c_crimson(),
+                })
+            }
+            for bi in start_bar..(start_bar + num_bars) {
+                let bx = (bi.to_f32() * 4.0 * zoom) - scroll
+                if zoom * 4.0 >= 28.0 || bi % 4u64 == 0u64 {
+                    let _ = v.paint_text("${bi + 1u64}", ui.PaintText {
+                        at: ui.Rect { x: bx + 4.0, y: 4.0, w: 36.0, h: 14.0 },
+                        color: c_text_sec(),
+                        font: f_micro_mono(),
+                    })
+                }
+            }
+
             // Pixel-snapped Playhead
             let ph_x = std.f32.round(s.core.playhead_beat.to_f32() * zoom - scroll)
             if ph_x >= 0.0 && ph_x <= view_w {
@@ -174,7 +211,7 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
                     radius: 2.0,
                 })
                 let _ = v.paint_rect(ui.PaintRect {
-                    at: ui.Rect { x: ph_x, y: 0.0, w: 1.5, h: total_h },
+                    at: ui.Rect { x: ph_x, y: 0.0, w: 1.5, h: body_h },
                     fill: c_emerald(),
                 })
             }
@@ -187,17 +224,21 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
                         if ev.y <= ruler_h {
                             .Send(.SeekBeat { beat })
                         } else {
-                            let ti = std.f32.floor((ev.y - ruler_h) / lane_h).to_u64()
+                            let ti = std.f32.floor((ev.y - ruler_h + scroll_y) / lane_h).to_u64()
                             .Send(.PlaylistClick { track_idx: ti, beat, right_click: button == .Right })
                         }
                     }
                     .Wheel { dx, dy, .. } => {
                         if ev.mods.ctrl {
-                            let fac: f32 = if dy < 0.0 { 1.18 } else { 0.84 }
+                            let fac: f32 = if dy < 0.0 { 1.15 } else { 0.87 }
                             .Send(.PlaylistZoom { factor: fac })
+                        } else if ev.mods.shift {
+                            .Send(.PlaylistScroll { dx: dy * 2.0, dy: 0.0 })
+                        } else if track_count > 8u64 {
+                            .Send(.PlaylistScroll { dx: dx * 2.0, dy: dy * 1.2 })
                         } else {
-                            let delta = if std.f32.abs(dx) > 0.1 { dx * 24.0 } else { dy * 28.0 }
-                            .Send(.PlaylistScroll { dx: delta })
+                            let d_x = if std.f32.abs(dx) > 0.1 { dx * 2.0 } else { dy * 2.0 }
+                            .Send(.PlaylistScroll { dx: d_x, dy: 0.0 })
                         }
                     }
                     _ => .Pass
@@ -266,11 +307,16 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
         let keys_w: f32 = 52.0
         let ruler_h: f32 = 20.0
         let row_h = s.pr_row_h
-        let top_pitch: i64 = 96     // C7
-        let low_pitch: i64 = 24     // C1
+        let top_pitch: i64 = 108    // C8
+        let low_pitch: i64 = 12     // C0
         let zoom_x = s.pr_zoom_x
         let scroll_x = s.pr_scroll_x
         let scroll_y = s.pr_scroll_y
+        let vp_w = v.width()
+        let vp_h = v.height()
+        let side_w: f32 = (if s.show_browser { 224.0 } else { 0.0 }) + 224.0 + (if s.show_inspector { 268.0 } else { 0.0 })
+        let view_w = std.f32.max(vp_w - side_w - keys_w + 32.0, 600.0)
+        let view_h = std.f32.max(vp_h - 140.0, 500.0)
 
         v.row("pr_mid", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             // Left Interactive Piano Keyboard
@@ -286,7 +332,7 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                 while p_cur >= low_pitch {
                     let idx = (top_pitch - p_cur).to_f32()
                     let y = ruler_h + idx * row_h - scroll_y
-                    if y + row_h >= ruler_h && y <= 820.0 {
+                    if y + row_h >= ruler_h && y <= view_h {
                         let p8 = p_cur.to_u8()
                         let blk = requiem_core.is_black_key(p8)
                         let is_aud = if s.audition_pitch is .Some(ap) { ap == p8 } else { false }
@@ -327,7 +373,7 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                             }
                         }
                         .Up { .. } => .Send(.AuditionStop)
-                        .Wheel { dy, .. } => .Send(.PrScroll { dx: 0.0, dy: dy * 30.0 })
+                        .Wheel { dy, .. } => .Send(.PrScroll { dx: 0.0, dy: dy * 1.8 })
                         _ => .Pass
                     }
                 }
@@ -336,8 +382,6 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
             // Main Piano Roll Grid Canvas (GPU PaintRect + PaintText)
             let grid_st = v.style(ui.Style { bg: .Some(c_well()), clip_children: true })
             v.row("pr_grid", ui.Box { w: .Fill, h: .Fill, style: grid_st }) { mut v =>
-                let view_w: f32 = 1200.0
-                let view_h: f32 = 820.0
 
                 // 1. Pitch rows with subtle scale highlighting
                 let p_cur = top_pitch
@@ -517,12 +561,12 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                         .Up { .. } => .Send(.PrPointerUp)
                         .Wheel { dx, dy, .. } => {
                             if ev.mods.ctrl {
-                                let fac: f32 = if dy < 0.0 { 1.18 } else { 0.84 }
+                                let fac: f32 = if dy < 0.0 { 1.15 } else { 0.87 }
                                 .Send(.PrZoomX { factor: fac })
                             } else if ev.mods.shift {
-                                .Send(.PrScroll { dx: dy * 36.0, dy: 0.0 })
+                                .Send(.PrScroll { dx: dy * 2.2, dy: 0.0 })
                             } else {
-                                .Send(.PrScroll { dx: dx * 32.0, dy: dy * 32.0 })
+                                .Send(.PrScroll { dx: dx * 2.0, dy: dy * 1.8 })
                             }
                         }
                         _ => .Pass
@@ -557,7 +601,7 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                     if s.active_pattern_index() is .Some(pix) {
                         for n in s.core.project.patterns[pix].notes {
                             let nx = n.start_beat.to_f32() * zoom_x - scroll_x
-                            if nx < 0.0 || nx > 1200.0 {
+                            if nx < 0.0 || nx > view_w {
                                 continue
                             }
                             let h_stem = std.f32.clamp(n.velocity, 0.05, 1.0) * (vel_h - 10.0)
