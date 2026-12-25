@@ -332,6 +332,7 @@ static int is_safe_pack_entry(const char *rel_name) {
     for (size_t i = 0; i <= el; i++) ext[i] = (char)tolower((unsigned char)dot[i]);
     return (
         strcmp(ext, ".sfz") == 0 ||
+        strcmp(ext, ".sfzh") == 0 ||
         strcmp(ext, ".wav") == 0 ||
         strcmp(ext, ".flac") == 0 ||
         strcmp(ext, ".ogg") == 0 ||
