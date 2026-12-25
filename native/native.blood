@@ -8,6 +8,7 @@ pub extern service NativeSys {
     fn audio_flush() = "req_audio_flush"
     fn audio_underruns() -> u32 = "req_audio_underruns"
     fn dialog_file(is_save: i32, filter_kind: i32, mut out: [u8]) -> i32 = "req_dialog_file"
+    fn dialog_folder(mut out: [u8]) -> i32 = "req_dialog_folder"
     fn vst_open_editor(path: [u8], title: [u8]) -> i32 = "req_vst_open_editor"
     fn vst_probe(path: [u8]) -> i32 = "req_vst_probe"
     fn vst_create(path: [u8], state: [u8]) -> i32 = "req_vst_create"
@@ -70,6 +71,14 @@ pub fn save_file_dialog(filter_kind: i32) -> Option<str> needs { NativeSys } {
     if n <= 0 {
         return .None
     }
+    let s = std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()]) catch { _ => "" }
+    if s.is_empty() { .None } else { .Some(move s) }
+}
+
+pub fn pick_folder_dialog() -> Option<str> needs { NativeSys } {
+    let buf = Vec.filled(2048u64, 0u8)
+    let n = NativeSys.dialog_folder(mut buf.items.slice_mut(0u64, 2048u64))
+    if n <= 0 { return .None }
     let s = std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()]) catch { _ => "" }
     if s.is_empty() { .None } else { .Some(move s) }
 }
