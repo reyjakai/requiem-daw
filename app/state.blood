@@ -1,0 +1,1093 @@
+namespace requiem_app
+
+@derive(Copy, Eq)
+pub enum PianoTool {
+    Draw
+    Select
+    Erase
+    Slice
+}
+
+@derive(Copy, Eq)
+pub enum HeaderMenu {
+    None
+    File
+    Add
+    View
+}
+
+@derive(Copy, Eq)
+pub enum SynthParamId {
+    TimbreMorph
+    EvenOdd
+    HarmonicSlope
+    Prism
+    Harmonizer
+    Pluck
+    FilterCutoff
+    FilterResonance
+    FilterEnvAmt
+    FilterDecay
+    PhaserMix
+    PhaserRate
+    PhaserWidth
+    UnisonDetune
+    UnisonPan
+    Attack
+    Decay
+    Sustain
+    Release
+    Drive
+    ChorusMix
+    ReverbMix
+}
+
+@derive(Copy, Eq)
+pub enum SamplerParamId {
+    Gain
+    Pitch
+    Decay
+}
+
+pub enum Msg {
+    Noop
+    AudioTick
+    TogglePlay
+    StopRewind
+    ToggleLoop
+    TogglePatternMode
+    ToggleFollow
+    AdjustBpm { delta: f64 }
+    AdjustBars { delta: f64 }
+
+    // Header menus & panel toggles
+    SetMenu { menu: HeaderMenu }
+    ToggleBrowser
+    TogglePlaylist
+    ToggleMixer
+    ToggleInspector
+    ToggleSynthRack
+
+    // File actions
+    NewProject
+    LoadCyberspace
+    LoadStarterBeat
+    OpenFile
+    SaveProject
+    ImportFlp
+    ImportMidi
+    ExportMidi
+    ExportWav
+    LoadBrowserFlp { path: str }
+
+    // Track actions
+    SelectTrack { idx: u64 }
+    AddSynthTrack { preset_idx: u64 }
+    AddDrumTrack { drum: requiem_core.BuiltinDrum }
+    AddVstTrack
+    DeleteTrack { idx: u64 }
+    ToggleMute { idx: u64 }
+    ToggleSolo { idx: u64 }
+    SetTrackVolume { idx: u64, norm: f32 }
+    SetTrackPan { idx: u64, norm: f32 }
+    SetMasterVolume { norm: f32 }
+    OpenTrackGui { idx: u64 }
+
+    // Synth & Sampler editing
+    ApplySynthPreset { preset_idx: u64 }
+    ApplyUserPreset { path: str }
+    SaveCurrentPreset
+    SetSynthParam { param: SynthParamId, norm: f32 }
+    StepUnisonVoices { delta: i32 }
+    LoadWavResynth
+    SetSamplerDrum { drum: requiem_core.BuiltinDrum }
+    ApplyDrumToSelected { drum: requiem_core.BuiltinDrum }
+    ToggleSamplerOneShot
+    SetSamplerParam { param: SamplerParamId, norm: f32 }
+    LoadTrackWav
+    BrowseTrackVst
+    OpenNativeVstGui
+
+    // Browser
+    SetBrowserFilter { text: str }
+    ToggleBrowserSec { sec: u8 }
+    PreviewDrum { drum: requiem_core.BuiltinDrum }
+    RefreshBrowser
+
+    // Playlist interactions
+    SeekBeat { beat: f64 }
+    PlaylistScroll { dx: f32 }
+    PlaylistZoom { factor: f32 }
+    PlaylistClick { track_idx: u64, beat: f64, right_click: bool }
+
+    // Piano Roll interactions
+    SetPianoTool { tool: PianoTool }
+    CycleSnap
+    ToggleGhost
+    ToggleVel
+    CycleScaleRoot
+    CycleScaleKind
+    DuplicatePattern
+    ClearPattern
+    PrZoomX { factor: f32 }
+    PrScroll { dx: f32, dy: f32 }
+    PrPointerDown { beat: f64, pitch: u8, right_click: bool, shift: bool }
+    PrPointerDrag { beat: f64, pitch: u8 }
+    PrPointerUp
+    DeleteSelectedNotes
+    PrVelocitySet { beat: f64, vel: f32 }
+    AuditionPitch { pitch: u8 }
+    AuditionStop
+}
+
+pub struct BrowserFileItem {
+    pub name: str
+    pub path: str
+}
+
+pub struct DawState {
+    pub core: requiem_dsp.RenderCore
+    pub audio_active: bool = false
+    pub audio_buf_l: Vec<f32>
+    pub audio_buf_r: Vec<f32>
+
+    pub selected_track: u64 = 0u64
+    pub open_menu: HeaderMenu = HeaderMenu.None
+    pub show_browser: bool = true
+    pub show_playlist: bool = true
+    pub show_mixer: bool = true
+    pub show_inspector: bool = true
+    pub show_synth_rack: bool = false
+    pub follow_playhead: bool = true
+
+    // Playlist viewport
+    pub playlist_zoom: f32 = 22.0   // px per beat
+    pub playlist_scroll_x: f32 = 0.0
+
+    // Piano Roll state
+    pub piano_tool: PianoTool = PianoTool.Draw
+    pub snap_div: u64 = 16u64       // 4=1/4, 8=1/8, 16=1/16, 32=1/32
+    pub show_ghost: bool = true
+    pub show_vel: bool = true
+    pub scale_root: u8 = 9u8        // A
+    pub scale_kind: requiem_core.ScaleKind = requiem_core.ScaleKind.NaturalMinor
+    pub pr_zoom_x: f32 = 64.0       // px per beat
+    pub pr_scroll_x: f32 = 0.0
+    pub pr_scroll_y: f32 = 340.0    // scrolls vertically across pitches (top = C7 = 96)
+    pub pr_row_h: f32 = 15.0
+    pub selected_notes: Vec<u64> = []
+    pub marquee_active: bool = false
+    pub marquee_b0: f64 = 0.0
+    pub marquee_p0: u8 = 60u8
+    pub marquee_b1: f64 = 0.0
+    pub marquee_p1: u8 = 60u8
+    pub audition_pitch: Option<u8> = Option.None
+
+    // Browser state
+    pub browser_filter: str = ""
+    pub sec_examples: bool = true
+    pub sec_drums: bool = true
+    pub sec_presets: bool = true
+    pub sec_projects: bool = true
+    pub flp_projects: Vec<BrowserFileItem> = []
+    pub user_presets: Vec<BrowserFileItem> = []
+
+    pub phaser_ui_phase: f32 = 0.0
+    pub status_msg: str = "Ready — Press Space to play!"
+}
+
+pub fn load_cyberspace_project() -> requiem_core.Project needs { std.sys.Fs } {
+    let paths = [
+        "assets/cyberspace.requiem.json",
+        "../assets/cyberspace.requiem.json",
+    ]
+    for p in paths {
+        let text = std.sys.Fs.read_text(p) catch { _ => "" }
+        if text.len() > 500u64 {
+            let parsed = requiem_core.decode_project_json(text) catch { _ => requiem_core.Project.default_starter_beat() }
+            if parsed.tracks.len() > 0u64 {
+                return parsed
+            }
+        }
+    }
+    requiem_core.Project.default_starter_beat()
+}
+
+pub fn scan_flp_projects(base: str, depth: u64, mut out: Vec<BrowserFileItem>) needs { std.sys.Fs } {
+    if depth == 0u64 || out.len() >= 48u64 {
+        return
+    }
+    let entries = std.sys.Fs.list(base) catch { _ => [] }
+    for e in entries {
+        if out.len() >= 48u64 {
+            break
+        }
+        let full = std.path.join(base, e.name)
+        if e.name.ends_with(".flp") || e.name.ends_with(".FLP") {
+            out.push(BrowserFileItem { name: e.name.clone(), path: move full })
+        } else if !e.name.starts_with(".") && e.name != "Backup" {
+            scan_flp_projects(full, depth - 1u64, mut out)
+        }
+    }
+}
+
+pub fn scan_user_presets(dir: str, mut out: Vec<BrowserFileItem>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { _ => [] }
+    for e in entries {
+        if e.name.ends_with(".json") {
+            let full = std.path.join(dir, e.name)
+            out.push(BrowserFileItem { name: e.name.clone(), path: move full })
+        }
+    }
+}
+
+pub fn DawState.init() -> DawState needs { std.sys.Fs, requiem_native.NativeSys } {
+    let proj = load_cyberspace_project()
+    let started = requiem_native.audio_start(44100u32)
+    let flps: Vec<BrowserFileItem> = []
+    if requiem_native.env_userprofile() is .Some(up) {
+        let fl_dir = std.path.join(up, "Documents/Image-Line/FL Studio/Projects")
+        scan_flp_projects(fl_dir, 2u64, mut flps)
+    }
+    let upresets: Vec<BrowserFileItem> = []
+    if requiem_native.env_appdata() is .Some(ad) {
+        let pdir = std.path.join(ad, "RequiemDAW/presets")
+        scan_user_presets(pdir, mut upresets)
+    }
+    let status = if started {
+        "${proj.name} (${fmt_f1(proj.bpm.to_f32())} BPM) — Direct3D 12 + 44.1 kHz Audio Ready | Space to Play"
+    } else {
+        "${proj.name} (${fmt_f1(proj.bpm.to_f32())} BPM) — Headless/Offline Mode"
+    }
+    DawState {
+        core: requiem_dsp.RenderCore.new(44100.0, move proj),
+        audio_active: started,
+        audio_buf_l: Vec.filled(512u64, 0.0f32),
+        audio_buf_r: Vec.filled(512u64, 0.0f32),
+        flp_projects: move flps,
+        user_presets: move upresets,
+        status_msg: move status,
+    }
+}
+
+pub fn DawState.snap_beat(s: DawState, b: f64) -> f64 {
+    let step = 4.0 / s.snap_div.to_f64()
+    std.f64.max(std.f64.floor(b / step) * step, 0.0)
+}
+
+pub fn DawState.snap_step(s: DawState) -> f64 {
+    4.0 / s.snap_div.to_f64()
+}
+
+pub fn DawState.active_pattern_index(s: DawState) -> Option<u64> {
+    if s.selected_track >= s.core.project.tracks.len() {
+        return .None
+    }
+    if s.core.project.first_pattern_for_track(s.selected_track) is .Some(pid) {
+        return s.core.project.pattern_index(pid)
+    }
+    .None
+}
+
+pub fn DawState.pump_audio(mut s: DawState) needs { requiem_native.NativeSys } {
+    if !s.audio_active {
+        return
+    }
+    // Keep ~45 ms (2048 frames) buffered in the lock-free C waveOut ring buffer
+    let blocks: u64 = 0u64
+    while requiem_native.audio_queued_frames() < 2048u32 && blocks < 5u64 {
+        s.core.render_block(
+            mut s.audio_buf_l.items.slice_mut(0u64, 512u64),
+            mut s.audio_buf_r.items.slice_mut(0u64, 512u64),
+        )
+        let _ = requiem_native.audio_push(s.audio_buf_l.view_of(), s.audio_buf_r.view_of())
+        blocks += 1u64
+    }
+}
+
+pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs { std.sys.Fs, requiem_native.NativeSys } {
+    match move msg {
+        .Noop => {}
+        .AudioTick => {
+            s.pump_audio()
+            s.phaser_ui_phase = std.f32.rem_euclid(s.phaser_ui_phase + 0.06, std.f32.TAU)
+            // Follow playhead smoothly when enabled & playing
+            if s.core.playing && s.follow_playhead {
+                let px_pr = s.core.playhead_beat.to_f32() * s.pr_zoom_x
+                if px_pr > s.pr_scroll_x + 560.0 || px_pr < s.pr_scroll_x {
+                    s.pr_scroll_x = std.f32.max(px_pr - 120.0, 0.0)
+                }
+                let px_pl = s.core.playhead_beat.to_f32() * s.playlist_zoom
+                if px_pl > s.playlist_scroll_x + 580.0 || px_pl < s.playlist_scroll_x {
+                    s.playlist_scroll_x = std.f32.max(px_pl - 80.0, 0.0)
+                }
+            }
+        }
+        .TogglePlay => {
+            s.core.playing = !s.core.playing
+            if !s.core.playing {
+                s.core.release_all_seq_notes()
+            }
+            s.status_msg = if s.core.playing { "Playing..." } else { "Paused" }
+        }
+        .StopRewind => {
+            s.core.playing = false
+            s.core.panic()
+            s.core.seek_beat(0.0)
+            requiem_native.audio_flush()
+            s.pr_scroll_x = 0.0
+            s.playlist_scroll_x = 0.0
+            s.status_msg = "Stopped — rewound to bar 1"
+        }
+        .ToggleLoop => {
+            s.core.project.loop_enabled = !s.core.project.loop_enabled
+        }
+        .TogglePatternMode => {
+            s.core.pattern_mode = !s.core.pattern_mode
+            s.core.active_track_ix = s.selected_track
+            s.status_msg = if s.core.pattern_mode { "Pattern Mode (solo active track)" } else { "Song Mode (full arrangement)" }
+        }
+        .ToggleFollow => {
+            s.follow_playhead = !s.follow_playhead
+        }
+        .AdjustBpm { delta } => {
+            s.core.project.bpm = std.f64.clamp(s.core.project.bpm + delta, 30.0, 300.0)
+        }
+        .AdjustBars { delta } => {
+            s.core.project.loop_end_beat = std.f64.clamp(s.core.project.loop_end_beat + delta * 4.0, 4.0, 1024.0)
+        }
+        .SetMenu { menu } => {
+            s.open_menu = if s.open_menu == menu { .None } else { menu }
+        }
+        .ToggleBrowser => {
+            s.show_browser = !s.show_browser
+            s.open_menu = .None
+        }
+        .TogglePlaylist => {
+            s.show_playlist = !s.show_playlist
+            s.open_menu = .None
+        }
+        .ToggleMixer => {
+            s.show_mixer = !s.show_mixer
+            s.open_menu = .None
+        }
+        .ToggleInspector => {
+            s.show_inspector = !s.show_inspector
+            s.open_menu = .None
+        }
+        .ToggleSynthRack => {
+            s.show_synth_rack = !s.show_synth_rack
+            s.open_menu = .None
+        }
+        .NewProject => {
+            s.open_menu = .None
+            s.core.playing = false
+            s.core.panic()
+            s.core.set_project(requiem_core.Project.new_empty())
+            s.core.seek_beat(0.0)
+            s.selected_track = 0u64
+            s.selected_notes.clear()
+            s.status_msg = "Created new Requiem project"
+        }
+        .LoadCyberspace => {
+            s.open_menu = .None
+            s.core.playing = false
+            s.core.panic()
+            let p = load_cyberspace_project()
+            let nm = p.name.clone()
+            s.core.set_project(move p)
+            s.core.seek_beat(0.0)
+            s.selected_track = 0u64
+            s.selected_notes.clear()
+            s.status_msg = "Loaded ${nm}"
+        }
+        .LoadStarterBeat => {
+            s.open_menu = .None
+            s.core.playing = false
+            s.core.panic()
+            s.core.set_project(requiem_core.Project.default_starter_beat())
+            s.core.seek_beat(0.0)
+            s.selected_track = 0u64
+            s.selected_notes.clear()
+            s.status_msg = "Loaded Nocturne Starter Beat (136 BPM)"
+        }
+        .OpenFile => {
+            s.open_menu = .None
+            if requiem_native.open_file_dialog(0) is .Some(path) {
+                s.load_any_path(path)
+            }
+        }
+        .ImportFlp => {
+            s.open_menu = .None
+            if requiem_native.open_file_dialog(0) is .Some(path) {
+                s.load_any_path(path)
+            }
+        }
+        .ImportMidi => {
+            s.open_menu = .None
+            if requiem_native.open_file_dialog(0) is .Some(path) {
+                s.load_any_path(path)
+            }
+        }
+        .LoadBrowserFlp { path } => {
+            s.load_any_path(path)
+        }
+        .SaveProject => {
+            s.open_menu = .None
+            if requiem_native.save_file_dialog(3) is .Some(path) {
+                let json = requiem_core.encode_project_json(s.core.project)
+                let ok = std.sys.write_text(path, json) catch { _ => () }
+                let _ = ok
+                s.status_msg = "Saved project to ${requiem_core.file_basename(path)}"
+            }
+        }
+        .ExportMidi => {
+            s.open_menu = .None
+            if requiem_native.save_file_dialog(5) is .Some(path) {
+                let res = requiem_core.export_midi_file(s.core.project, path) catch { _ => () }
+                let _ = res
+                s.status_msg = "Exported MIDI to ${requiem_core.file_basename(path)}"
+            }
+        }
+        .ExportWav => {
+            s.open_menu = .None
+            if requiem_native.save_file_dialog(4) is .Some(path) {
+                let res = requiem_dsp.render_project_to_wav(s.core.project, 44100u32, 180.0, path) catch { _ => () }
+                let _ = res
+                s.status_msg = "Exported stereo WAV to ${requiem_core.file_basename(path)}"
+            }
+        }
+        .SelectTrack { idx } => {
+            if idx < s.core.project.tracks.len() {
+                s.selected_track = idx
+                s.core.active_track_ix = idx
+                s.selected_notes.clear()
+            }
+        }
+        .AddSynthTrack { preset_idx } => {
+            s.open_menu = .None
+            let presets = requiem_core.SynthParams.presets()
+            let pr = presets[preset_idx % presets.len()].clone()
+            let tname = pr.preset_name.clone()
+            let pat_id = s.core.project.alloc_id()
+            let clip_id = s.core.project.alloc_id()
+            let tr_id = s.core.project.alloc_id()
+            let len_b = std.f64.max(s.core.project.loop_end_beat, 16.0)
+            s.core.project.patterns.push(requiem_core.Pattern.new(pat_id, "${tname} Pat", len_b))
+            let col = requiem_core.track_palette(s.core.project.tracks.len())
+            s.core.project.tracks.push(requiem_core.Track {
+                id: tr_id,
+                name: move tname,
+                color: col,
+                instrument: .Synth { params: move pr },
+                volume: 0.78,
+                clips: [requiem_core.PlaylistClip { id: clip_id, pattern_id: pat_id, start_beat: 0.0, length_beats: len_b }],
+            })
+            s.core.sync_slots()
+            s.selected_track = s.core.project.tracks.len() - 1u64
+            s.status_msg = "Added synth track"
+        }
+        .AddDrumTrack { drum } => {
+            s.open_menu = .None
+            let tname = drum.label()
+            let pat_id = s.core.project.alloc_id()
+            let clip_id = s.core.project.alloc_id()
+            let tr_id = s.core.project.alloc_id()
+            let len_b = std.f64.max(s.core.project.loop_end_beat, 16.0)
+            s.core.project.patterns.push(requiem_core.Pattern.new(pat_id, "${tname} Pat", len_b))
+            let col = requiem_core.track_palette(s.core.project.tracks.len())
+            s.core.project.tracks.push(requiem_core.Track {
+                id: tr_id,
+                name: move tname,
+                color: col,
+                instrument: .Sampler { params: requiem_core.SamplerParams.drum(drum, .None) },
+                volume: 0.84,
+                clips: [requiem_core.PlaylistClip { id: clip_id, pattern_id: pat_id, start_beat: 0.0, length_beats: len_b }],
+            })
+            s.core.sync_slots()
+            s.selected_track = s.core.project.tracks.len() - 1u64
+            s.core.preview_drum(drum)
+            s.status_msg = "Added drum track: ${drum.label()}"
+        }
+        .AddVstTrack => {
+            s.open_menu = .None
+            let pat_id = s.core.project.alloc_id()
+            let clip_id = s.core.project.alloc_id()
+            let tr_id = s.core.project.alloc_id()
+            let len_b = std.f64.max(s.core.project.loop_end_beat, 16.0)
+            s.core.project.patterns.push(requiem_core.Pattern.new(pat_id, "VST Pat", len_b))
+            let col = requiem_core.track_palette(s.core.project.tracks.len())
+            s.core.project.tracks.push(requiem_core.Track {
+                id: tr_id,
+                name: "VST Instrument",
+                color: col,
+                instrument: .Vst { params: requiem_core.VstPluginParams { plugin_name: "VST Instrument" } },
+                volume: 0.82,
+                clips: [requiem_core.PlaylistClip { id: clip_id, pattern_id: pat_id, start_beat: 0.0, length_beats: len_b }],
+            })
+            s.core.sync_slots()
+            s.selected_track = s.core.project.tracks.len() - 1u64
+            s.status_msg = "Added VST track — click Browse in Inspector to load .dll/.vst3"
+        }
+        .DeleteTrack { idx } => {
+            if s.core.project.tracks.len() > 1u64 && idx < s.core.project.tracks.len() {
+                let keep: Vec<requiem_core.Track> = []
+                for i in 0..s.core.project.tracks.len() {
+                    if i != idx {
+                        keep.push(s.core.project.tracks[i].clone())
+                    }
+                }
+                s.core.project.tracks = move keep
+                if s.selected_track >= s.core.project.tracks.len() {
+                    s.selected_track = s.core.project.tracks.len() - 1u64
+                }
+                s.status_msg = "Removed track"
+            }
+        }
+        .ToggleMute { idx } => {
+            if idx < s.core.project.tracks.len() {
+                s.core.project.tracks[idx].mute = !s.core.project.tracks[idx].mute
+            }
+        }
+        .ToggleSolo { idx } => {
+            if idx < s.core.project.tracks.len() {
+                s.core.project.tracks[idx].solo = !s.core.project.tracks[idx].solo
+            }
+        }
+        .SetTrackVolume { idx, norm } => {
+            if idx < s.core.project.tracks.len() {
+                s.core.project.tracks[idx].volume = std.f32.clamp(norm * 1.25, 0.0, 1.25)
+            }
+        }
+        .SetTrackPan { idx, norm } => {
+            if idx < s.core.project.tracks.len() {
+                s.core.project.tracks[idx].pan = std.f32.clamp(norm * 2.0 - 1.0, -1.0, 1.0)
+            }
+        }
+        .SetMasterVolume { norm } => {
+            s.core.project.master_volume = std.f32.clamp(norm * 1.25, 0.0, 1.25)
+        }
+        .OpenTrackGui { idx } => {
+            if idx < s.core.project.tracks.len() {
+                s.selected_track = idx
+                match s.core.project.tracks[idx].instrument {
+                    .Synth { .. } => s.show_synth_rack = true
+                    .Vst { params } => {
+                        if !params.plugin_path.is_empty() {
+                            let ok = requiem_native.open_vst_editor(params.plugin_path, params.plugin_name)
+                            s.status_msg = if ok { "Opened native VST GUI (dedicated STA thread)" } else { "Could not open native VST GUI — check plugin path" }
+                        } else {
+                            s.status_msg = "Select a VST .dll in the Inspector first"
+                        }
+                    }
+                    .Sampler { .. } => {
+                        s.show_inspector = true
+                    }
+                }
+            }
+        }
+        .ApplySynthPreset { preset_idx } => {
+            if s.selected_track < s.core.project.tracks.len() {
+                let presets = requiem_core.SynthParams.presets()
+                let pr = presets[preset_idx % presets.len()].clone()
+                let nm = pr.preset_name.clone()
+                s.core.project.tracks[s.selected_track].instrument = .Synth { params: move pr }
+                s.status_msg = "Loaded preset: ${nm}"
+            }
+        }
+        .ApplyUserPreset { path } => {
+            if s.selected_track < s.core.project.tracks.len() {
+                let txt = std.sys.Fs.read_text(path) catch { _ => "" }
+                if !txt.is_empty() {
+                    if (try requiem_core.decode_synth_json(txt)) is .Ok(pr) {
+                        let nm = pr.preset_name.clone()
+                        s.core.project.tracks[s.selected_track].instrument = .Synth { params: move pr }
+                        s.status_msg = "Loaded user preset: ${nm}"
+                    }
+                }
+            }
+        }
+        .SaveCurrentPreset => {
+            if s.selected_track < s.core.project.tracks.len() {
+                if s.core.project.tracks[s.selected_track].instrument is .Synth { params } {
+                    if requiem_native.env_appdata() is .Some(ad) {
+                        let pdir = std.path.join(ad, "RequiemDAW/presets")
+                        let _ = std.sys.Fs.make_dir_all(pdir) catch { _ => () }
+                        let fname = "${s.core.project.tracks[s.selected_track].name}_custom.json"
+                        let full = std.path.join(pdir, fname)
+                        let json = requiem_core.encode_synth_json(params)
+                        let _ = std.sys.write_text(full, json) catch { _ => () }
+                        s.user_presets.clear()
+                        scan_user_presets(pdir, mut s.user_presets)
+                        s.status_msg = "Saved preset to ${fname}"
+                    }
+                }
+            }
+        }
+        .SetSynthParam { param, norm } => {
+            s.set_synth_param(param, std.f32.clamp(norm, 0.0, 1.0))
+        }
+        .StepUnisonVoices { delta } => {
+            if s.selected_track < s.core.project.tracks.len() {
+                if s.core.project.tracks[s.selected_track].instrument is .Synth { params } {
+                    let next = params.clone()
+                    let cur = next.unison_voices.to_i32() + delta
+                    next.unison_voices = std.num.clamp(cur, 1, 7).to_u8()
+                    s.core.project.tracks[s.selected_track].instrument = .Synth { params: move next }
+                }
+            }
+        }
+        .LoadWavResynth => {
+            if s.selected_track < s.core.project.tracks.len() {
+                if requiem_native.open_file_dialog(1) is .Some(path) {
+                    let loaded_opt: Option<requiem_dsp.LoadedSample> = try requiem_dsp.load_wav_file(path)
+                    if move loaded_opt is .Some(sample) {
+                        let prof = requiem_dsp.analyze_sample_for_resynthesis(sample)
+                        if s.core.project.tracks[s.selected_track].instrument is .Synth { params } {
+                            let next = params.clone()
+                            next.resynth_profile = .Some(move prof)
+                            next.resynth_mix = 0.85
+                            next.resynth_source = .Some(requiem_core.file_basename(path))
+                            s.core.project.tracks[s.selected_track].instrument = .Synth { params: move next }
+                            s.status_msg = "Resynthesized 64 partials from ${requiem_core.file_basename(path)}"
+                        }
+                    }
+                }
+            }
+        }
+        .SetSamplerDrum { drum } => {
+            if s.selected_track < s.core.project.tracks.len() {
+                if s.core.project.tracks[s.selected_track].instrument is .Sampler { params } {
+                    let next = params.clone()
+                    next.builtin_drum = drum
+                    next.sample_path = .None
+                    s.core.project.tracks[s.selected_track].instrument = .Sampler { params: move next }
+                    s.core.set_track_sample(s.core.project.tracks[s.selected_track].id, .None)
+                    s.core.preview_drum(drum)
+                }
+            }
+        }
+        .ApplyDrumToSelected { drum } => {
+            if s.selected_track < s.core.project.tracks.len() {
+                s.core.project.tracks[s.selected_track].instrument = .Sampler {
+                    params: requiem_core.SamplerParams.drum(drum, .None),
+                }
+                s.core.set_track_sample(s.core.project.tracks[s.selected_track].id, .None)
+                s.core.preview_drum(drum)
+                s.status_msg = "Assigned ${drum.label()} to active track"
+            }
+        }
+        .ToggleSamplerOneShot => {
+            if s.selected_track < s.core.project.tracks.len() {
+                if s.core.project.tracks[s.selected_track].instrument is .Sampler { params } {
+                    let next = params.clone()
+                    next.one_shot = !next.one_shot
+                    s.core.project.tracks[s.selected_track].instrument = .Sampler { params: move next }
+                }
+            }
+        }
+        .SetSamplerParam { param, norm } => {
+            if s.selected_track < s.core.project.tracks.len() {
+                if s.core.project.tracks[s.selected_track].instrument is .Sampler { params } {
+                    let next = params.clone()
+                    let v = std.f32.clamp(norm, 0.0, 1.0)
+                    match param {
+                        .Gain => next.gain = v * 2.0
+                        .Pitch => next.pitch_semitones = v * 24.0 - 12.0
+                        .Decay => next.decay = 0.05 + v * 1.45
+                    }
+                    s.core.project.tracks[s.selected_track].instrument = .Sampler { params: move next }
+                }
+            }
+        }
+        .LoadTrackWav => {
+            if s.selected_track < s.core.project.tracks.len() {
+                if requiem_native.open_file_dialog(1) is .Some(path) {
+                    let loaded_opt: Option<requiem_dsp.LoadedSample> = try requiem_dsp.load_wav_file(path)
+                    if move loaded_opt is .Some(sample) {
+                        let tid = s.core.project.tracks[s.selected_track].id
+                        let sp = requiem_core.SamplerParams {
+                            sample_path: .Some(path.clone()),
+                            builtin_drum: .DanceKick,
+                        }
+                        s.core.project.tracks[s.selected_track].instrument = .Sampler { params: move sp }
+                        s.core.preview_sample(sample.clone())
+                        s.core.set_track_sample(tid, .Some(move sample))
+                        s.status_msg = "Loaded WAV sample: ${requiem_core.file_basename(path)}"
+                    }
+                }
+            }
+        }
+        .BrowseTrackVst => {
+            if s.selected_track < s.core.project.tracks.len() {
+                if requiem_native.open_file_dialog(2) is .Some(path) {
+                    let nm = requiem_core.file_basename(path)
+                    s.core.project.tracks[s.selected_track].instrument = .Vst {
+                        params: requiem_core.VstPluginParams {
+                            plugin_name: nm.clone(),
+                            plugin_path: path.clone(),
+                        },
+                    }
+                    s.status_msg = "Selected VST plugin: ${nm}"
+                }
+            }
+        }
+        .OpenNativeVstGui => {
+            if s.selected_track < s.core.project.tracks.len() {
+                if s.core.project.tracks[s.selected_track].instrument is .Vst { params } {
+                    if !params.plugin_path.is_empty() {
+                        let ok = requiem_native.open_vst_editor(params.plugin_path, params.plugin_name)
+                        s.status_msg = if ok { "Opened native VST GUI window" } else { "Native VST GUI unavailable for this binary" }
+                    }
+                }
+            }
+        }
+        .SetBrowserFilter { text } => {
+            s.browser_filter = move text
+        }
+        .ToggleBrowserSec { sec } => {
+            if sec == 0u8 { s.sec_examples = !s.sec_examples }
+            else if sec == 1u8 { s.sec_drums = !s.sec_drums }
+            else if sec == 2u8 { s.sec_presets = !s.sec_presets }
+            else if sec == 3u8 { s.sec_projects = !s.sec_projects }
+        }
+        .PreviewDrum { drum } => {
+            s.core.preview_drum(drum)
+            s.status_msg = "Preview: ${drum.label()}"
+        }
+        .RefreshBrowser => {
+            s.flp_projects.clear()
+            if requiem_native.env_userprofile() is .Some(up) {
+                scan_flp_projects(std.path.join(up, "Documents/Image-Line/FL Studio/Projects"), 2u64, mut s.flp_projects)
+            }
+            s.user_presets.clear()
+            if requiem_native.env_appdata() is .Some(ad) {
+                scan_user_presets(std.path.join(ad, "RequiemDAW/presets"), mut s.user_presets)
+            }
+            s.status_msg = "Refreshed Browser (${s.flp_projects.len()} FLPs, ${s.user_presets.len()} presets)"
+        }
+        .SeekBeat { beat } => {
+            s.core.seek_beat(beat)
+            requiem_native.audio_flush()
+        }
+        .PlaylistScroll { dx } => {
+            s.follow_playhead = false
+            s.playlist_scroll_x = std.f32.max(s.playlist_scroll_x + dx, 0.0)
+        }
+        .PlaylistZoom { factor } => {
+            s.playlist_zoom = std.f32.clamp(s.playlist_zoom * factor, 4.0, 96.0)
+        }
+        .PlaylistClick { track_idx, beat, right_click } => {
+            if track_idx < s.core.project.tracks.len() {
+                s.selected_track = track_idx
+                if right_click {
+                    let keep: Vec<requiem_core.PlaylistClip> = []
+                    for cl in s.core.project.tracks[track_idx].clips {
+                        if !(beat >= cl.start_beat && beat <= cl.start_beat + cl.length_beats) {
+                            keep.push(cl)
+                        }
+                    }
+                    s.core.project.tracks[track_idx].clips = move keep
+                } else {
+                    s.core.seek_beat(beat)
+                    requiem_native.audio_flush()
+                }
+            }
+        }
+        .SetPianoTool { tool } => {
+            s.piano_tool = tool
+            s.marquee_active = false
+        }
+        .CycleSnap => {
+            s.snap_div = match s.snap_div {
+                4u64 => 8u64
+                8u64 => 16u64
+                16u64 => 32u64
+                _ => 4u64
+            }
+        }
+        .ToggleGhost => { s.show_ghost = !s.show_ghost }
+        .ToggleVel => { s.show_vel = !s.show_vel }
+        .CycleScaleRoot => { s.scale_root = (s.scale_root + 1u8) % 12u8 }
+        .CycleScaleKind => { s.scale_kind = s.scale_kind.next() }
+        .DuplicatePattern => {
+            if s.active_pattern_index() is .Some(pix) {
+                let len = s.core.project.patterns[pix].length_beats
+                let orig_n = s.core.project.patterns[pix].notes.len()
+                for i in 0..orig_n {
+                    let n = s.core.project.patterns[pix].notes[i]
+                    let nid = s.core.project.alloc_id()
+                    s.core.project.patterns[pix].notes.push(requiem_core.Note {
+                        id: nid,
+                        pitch: n.pitch,
+                        start_beat: n.start_beat + len,
+                        duration_beats: n.duration_beats,
+                        velocity: n.velocity,
+                    })
+                }
+                s.core.project.patterns[pix].length_beats = len * 2.0
+                if s.core.project.tracks[s.selected_track].clips.len() > 0u64 {
+                    s.core.project.tracks[s.selected_track].clips[0u64].length_beats = len * 2.0
+                }
+                s.status_msg = "Duplicated pattern"
+            }
+        }
+        .ClearPattern => {
+            if s.active_pattern_index() is .Some(pix) {
+                s.core.project.patterns[pix].notes.clear()
+                s.selected_notes.clear()
+                s.status_msg = "Cleared active pattern"
+            }
+        }
+        .PrZoomX { factor } => {
+            s.pr_zoom_x = std.f32.clamp(s.pr_zoom_x * factor, 18.0, 220.0)
+        }
+        .PrScroll { dx, dy } => {
+            if std.f32.abs(dx) > 0.1 {
+                s.follow_playhead = false
+            }
+            s.pr_scroll_x = std.f32.max(s.pr_scroll_x + dx, 0.0)
+            s.pr_scroll_y = std.f32.clamp(s.pr_scroll_y + dy, 0.0, 960.0)
+        }
+        .PrPointerDown { beat, pitch, right_click, shift } => {
+            let .Some(pix) = s.active_pattern_index() else {
+                return
+            }
+            // Hit-test existing note
+            let hit: Option<u64> = .None
+            for ni in 0..s.core.project.patterns[pix].notes.len() {
+                let n = s.core.project.patterns[pix].notes[ni]
+                if n.pitch == pitch && beat >= n.start_beat && beat <= n.start_beat + n.duration_beats {
+                    hit = .Some(ni)
+                    break
+                }
+            }
+
+            if right_click || s.piano_tool == .Erase {
+                if hit is .Some(hi) {
+                    let keep: Vec<requiem_core.Note> = []
+                    for ni in 0..s.core.project.patterns[pix].notes.len() {
+                        if ni != hi {
+                            keep.push(s.core.project.patterns[pix].notes[ni])
+                        }
+                    }
+                    s.core.project.patterns[pix].notes = move keep
+                }
+                return
+            }
+
+            match s.piano_tool {
+                .Draw => {
+                    if hit is .Some(hi) {
+                        let nid = s.core.project.patterns[pix].notes[hi].id
+                        if !shift { s.selected_notes.clear() }
+                        s.selected_notes.push(nid)
+                    } else {
+                        let sb = s.snap_beat(beat)
+                        let dur = std.f64.max(s.snap_step(), 0.25)
+                        let nid = s.core.project.alloc_id()
+                        s.core.project.patterns[pix].notes.push(requiem_core.Note {
+                            id: nid,
+                            pitch,
+                            start_beat: sb,
+                            duration_beats: dur,
+                            velocity: 0.86,
+                        })
+                        s.selected_notes.clear()
+                        s.selected_notes.push(nid)
+                    }
+                    if s.selected_track < s.core.project.tracks.len() {
+                        s.core.preview_note_on(s.core.project.tracks[s.selected_track].id, pitch, 0.85)
+                        s.audition_pitch = .Some(pitch)
+                    }
+                }
+                .Select => {
+                    s.marquee_active = true
+                    s.marquee_b0 = beat
+                    s.marquee_p0 = pitch
+                    s.marquee_b1 = beat
+                    s.marquee_p1 = pitch
+                    if !shift {
+                        s.selected_notes.clear()
+                    }
+                    if hit is .Some(hi) {
+                        s.selected_notes.push(s.core.project.patterns[pix].notes[hi].id)
+                    }
+                }
+                .Slice => {
+                    if hit is .Some(hi) {
+                        let n = s.core.project.patterns[pix].notes[hi]
+                        let cut = s.snap_beat(beat)
+                        if cut > n.start_beat + 0.0625 && cut < n.start_beat + n.duration_beats - 0.0625 {
+                            let right_dur = (n.start_beat + n.duration_beats) - cut
+                            s.core.project.patterns[pix].notes[hi].duration_beats = cut - n.start_beat
+                            let nid = s.core.project.alloc_id()
+                            s.core.project.patterns[pix].notes.push(requiem_core.Note {
+                                id: nid,
+                                pitch: n.pitch,
+                                start_beat: cut,
+                                duration_beats: right_dur,
+                                velocity: n.velocity,
+                            })
+                        }
+                    }
+                }
+                .Erase => {}
+            }
+        }
+        .PrPointerDrag { beat, pitch } => {
+            if s.marquee_active {
+                s.marquee_b1 = beat
+                s.marquee_p1 = pitch
+                if s.active_pattern_index() is .Some(pix) {
+                    let b_lo = std.f64.min(s.marquee_b0, s.marquee_b1)
+                    let b_hi = std.f64.max(s.marquee_b0, s.marquee_b1)
+                    let p_lo = std.num.min(s.marquee_p0, s.marquee_p1)
+                    let p_hi = std.num.max(s.marquee_p0, s.marquee_p1)
+                    s.selected_notes.clear()
+                    for n in s.core.project.patterns[pix].notes {
+                        let n_end = n.start_beat + n.duration_beats
+                        if n.pitch >= p_lo && n.pitch <= p_hi && n_end >= b_lo && n.start_beat <= b_hi {
+                            s.selected_notes.push(n.id)
+                        }
+                    }
+                }
+            }
+        }
+        .PrPointerUp => {
+            s.marquee_active = false
+            if s.audition_pitch is .Some(ap) {
+                if s.selected_track < s.core.project.tracks.len() {
+                    s.core.preview_note_off(s.core.project.tracks[s.selected_track].id, ap)
+                }
+                s.audition_pitch = .None
+            }
+        }
+        .DeleteSelectedNotes => {
+            if !s.selected_notes.is_empty() {
+                if s.active_pattern_index() is .Some(pix) {
+                    let keep: Vec<requiem_core.Note> = []
+                    for n in s.core.project.patterns[pix].notes {
+                        if !s.selected_notes.contains(n.id) {
+                            keep.push(n)
+                        }
+                    }
+                    s.core.project.patterns[pix].notes = move keep
+                    s.selected_notes.clear()
+                }
+            }
+        }
+        .PrVelocitySet { beat, vel } => {
+            if s.active_pattern_index() is .Some(pix) {
+                let best_i: Option<u64> = .None
+                let best_d: f64 = 0.5
+                for ni in 0..s.core.project.patterns[pix].notes.len() {
+                    let d = std.f64.abs(s.core.project.patterns[pix].notes[ni].start_beat - beat)
+                    if d < best_d {
+                        best_d = d
+                        best_i = .Some(ni)
+                    }
+                }
+                if best_i is .Some(bi) {
+                    s.core.project.patterns[pix].notes[bi].velocity = std.f32.clamp(vel, 0.08, 1.0)
+                }
+            }
+        }
+        .AuditionPitch { pitch } => {
+            if s.selected_track < s.core.project.tracks.len() {
+                if s.audition_pitch is .Some(prev) {
+                    s.core.preview_note_off(s.core.project.tracks[s.selected_track].id, prev)
+                }
+                s.core.preview_note_on(s.core.project.tracks[s.selected_track].id, pitch, 0.88)
+                s.audition_pitch = .Some(pitch)
+            }
+        }
+        .AuditionStop => {
+            if s.audition_pitch is .Some(prev) {
+                if s.selected_track < s.core.project.tracks.len() {
+                    s.core.preview_note_off(s.core.project.tracks[s.selected_track].id, prev)
+                }
+                s.audition_pitch = .None
+            }
+        }
+    }
+}
+
+priv fn DawState.load_any_path(mut s: DawState, path: str) needs { std.sys.Fs } {
+    if path.ends_with(".flp") || path.ends_with(".FLP") {
+        let flp_opt: Option<requiem_core.Project> = try requiem_core.import_flp_file(path)
+        if move flp_opt is .Some(proj) {
+            let nm = proj.name.clone()
+            s.core.playing = false
+            s.core.panic()
+            s.core.set_project(move proj)
+            s.core.seek_beat(0.0)
+            s.selected_track = 0u64
+            s.status_msg = "Imported FL Studio project: ${nm}"
+        } else {
+            s.status_msg = "Failed to parse FLP file"
+        }
+    } else if path.ends_with(".mid") || path.ends_with(".midi") {
+        let mid_opt: Option<requiem_core.Project> = try requiem_core.import_midi_file(path)
+        if move mid_opt is .Some(proj) {
+            let nm = proj.name.clone()
+            s.core.playing = false
+            s.core.panic()
+            s.core.set_project(move proj)
+            s.core.seek_beat(0.0)
+            s.selected_track = 0u64
+            s.status_msg = "Imported MIDI: ${nm}"
+        } else {
+            s.status_msg = "Failed to import MIDI file"
+        }
+    } else {
+        let txt = std.sys.Fs.read_text(path) catch { _ => "" }
+        if !txt.is_empty() {
+            if (try requiem_core.decode_project_json(txt)) is .Ok(proj) {
+                let nm = proj.name.clone()
+                s.core.playing = false
+                s.core.panic()
+                s.core.set_project(move proj)
+                s.core.seek_beat(0.0)
+                s.selected_track = 0u64
+                s.status_msg = "Opened project: ${nm}"
+            } else {
+                s.status_msg = "Invalid project JSON file"
+            }
+        }
+    }
+}
+
+priv fn DawState.set_synth_param(mut s: DawState, param: SynthParamId, v: f32) {
+    if s.selected_track >= s.core.project.tracks.len() {
+        return
+    }
+    if s.core.project.tracks[s.selected_track].instrument is .Synth { params } {
+        let next = params.clone()
+        match param {
+            .TimbreMorph => next.timbre_morph = v
+            .EvenOdd => next.even_odd = v * 2.0 - 1.0
+            .HarmonicSlope => next.harmonic_slope = 0.4 + v * 2.2
+            .Prism => next.prism = v * 2.0 - 1.0
+            .Harmonizer => next.harmonizer = v
+            .Pluck => next.pluck = v
+            .FilterCutoff => next.filter_cutoff = 80.0 * std.f32.exp2(v * 7.8)
+            .FilterResonance => next.filter_resonance = v
+            .FilterEnvAmt => next.filter_env_amt = v * 10.0 - 4.0
+            .FilterDecay => next.filter_decay = 0.02 + v * 1.98
+            .PhaserMix => next.phaser_mix = v
+            .PhaserRate => next.phaser_rate = 0.05 + v * 4.95
+            .PhaserWidth => next.phaser_width = 0.5 + v * 5.5
+            .UnisonDetune => next.unison_detune = v * 60.0
+            .UnisonPan => next.unison_pan = v
+            .Attack => next.attack = 0.002 + v * v * 1.2
+            .Decay => next.decay = 0.02 + v * 1.98
+            .Sustain => next.sustain = v
+            .Release => next.release = 0.01 + v * v * 2.0
+            .Drive => next.drive = v
+            .ChorusMix => next.chorus_mix = v
+            .ReverbMix => next.reverb_mix = v
+        }
+        s.core.project.tracks[s.selected_track].instrument = .Synth { params: move next }
+    }
+}

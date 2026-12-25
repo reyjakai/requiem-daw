@@ -1,0 +1,452 @@
+namespace requiem_core
+
+@derive(Copy, Eq)
+pub enum MidiError {
+    InvalidHeader
+    UnexpectedEof
+}
+
+priv fn read_be16(data: [u8], pos: u64) -> u16 {
+    ((data[pos].to_u16() << 8u16) | data[pos + 1u64].to_u16())
+}
+
+priv fn read_be32(data: [u8], pos: u64) -> u32 {
+    (data[pos].to_u32() << 24u32) | (data[pos + 1u64].to_u32() << 16u32) | (data[pos + 2u64].to_u32() << 8u32) | data[pos + 3u64].to_u32()
+}
+
+priv fn read_vlq(data: [u8], mut pos: u64, end: u64) -> u64 {
+    let val: u64 = 0u64
+    for _ in 0..4u64 {
+        if pos >= end {
+            return val
+        }
+        let b = data[pos]
+        pos += 1u64
+        val = (val << 7u64) | (b & 0x7Fu8).to_u64()
+        if (b & 0x80u8) == 0u8 {
+            return val
+        }
+    }
+    val
+}
+
+priv fn push_vlq(mut out: std.bytes.Bytes, v: u64) {
+    let buf: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let n: u64 = 1u64
+    buf[0u64] = (v & 0x7Fu64).to_u8()
+    let rem = v >> 7u64
+    while rem > 0u64 && n < 4u64 {
+        buf[n] = ((rem & 0x7Fu64) | 0x80u64).to_u8()
+        rem = rem >> 7u64
+        n += 1u64
+    }
+    loop (i: u64 = n) {
+        if i == 0u64 {
+            break
+        }
+        out.push_byte(buf[i - 1u64])
+        continue(i - 1u64)
+    }
+}
+
+priv fn ascii_lower_contains(hay: str, needle: str) -> bool {
+    let low = std.bytes.Bytes.with_capacity(hay.len())
+    for i in 0..hay.len() {
+        let b = hay.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            low.push_byte(b + 32u8)
+        } else {
+            low.push_byte(b)
+        }
+    }
+    let s = low.to_str() catch { _ => "" }
+    s.contains(needle)
+}
+
+@derive(Copy)
+priv struct ActiveMidiNote {
+    ch: u8
+    key: u8
+    start_tick: u64
+    vel: f32
+}
+
+/// Pure-Blood Standard MIDI File (SMF Format 0 & 1) importer.
+pub fn import_midi_bytes(data: [u8], song_name: str) -> Project fails { MidiError } {
+    if data.len() < 14u64 {
+        fail .InvalidHeader
+    }
+    if data[0u64] != 77u8 || data[1u64] != 84u8 || data[2u64] != 104u8 || data[3u64] != 100u8 {
+        fail .InvalidHeader
+    }
+    let hdr_len = read_be32(data, 4u64).to_u64()
+    if 8u64 + hdr_len > data.len() || hdr_len < 6u64 {
+        fail .UnexpectedEof
+    }
+    let num_tracks = read_be16(data, 10u64).to_u64()
+    let division = read_be16(data, 12u64)
+    let tpq: f64 = if (division & 0x8000u16) == 0u16 {
+        std.num.max(division.to_u64(), 1u64).to_f64()
+    } else {
+        480.0
+    }
+
+    let project = Project {
+        name: song_name.clone(),
+        bpm: 120.0,
+        time_sig_num: 4u8,
+        time_sig_den: 4u8,
+        loop_enabled: true,
+        loop_start_beat: 0.0,
+        loop_end_beat: 16.0,
+        master_volume: 0.92,
+    }
+    let found_tempo = false
+    let pos: u64 = 8u64 + hdr_len
+    let presets = SynthParams.presets()
+
+    for t_idx in 0..num_tracks {
+        if pos + 8u64 > data.len() {
+            break
+        }
+        let is_mtrk = data[pos] == 77u8 && data[pos + 1u64] == 84u8 && data[pos + 2u64] == 114u8 && data[pos + 3u64] == 107u8
+        let trk_len = read_be32(data, pos + 4u64).to_u64()
+        pos += 8u64
+        let trk_end = std.num.min(pos + trk_len, data.len())
+        if !is_mtrk {
+            pos = trk_end
+            continue
+        }
+
+        let abs_ticks: u64 = 0u64
+        let running_status: u8 = 0u8
+        let track_name: Option<str> = .None
+        let active: Vec<ActiveMidiNote> = []
+        let notes: Vec<Note> = []
+        let is_perc = false
+
+        while pos < trk_end {
+            let delta = read_vlq(data, mut pos, trk_end)
+            abs_ticks += delta
+            if pos >= trk_end {
+                break
+            }
+            let status = data[pos]
+            if (status & 0x80u8) != 0u8 {
+                pos += 1u64
+                if status < 0xF0u8 {
+                    running_status = status
+                }
+            } else {
+                status = running_status
+            }
+
+            if status == 0xFFu8 {
+                if pos >= trk_end {
+                    break
+                }
+                let meta_type = data[pos]
+                pos += 1u64
+                let mlen = read_vlq(data, mut pos, trk_end)
+                let mend = std.num.min(pos + mlen, trk_end)
+                if meta_type == 0x51u8 && mend - pos >= 3u64 && !found_tempo {
+                    let us = (data[pos].to_u64() << 16u64) | (data[pos + 1u64].to_u64() << 8u64) | data[pos + 2u64].to_u64()
+                    if us > 0u64 {
+                        project.bpm = std.f64.clamp(60000000.0 / us.to_f64(), 30.0, 300.0)
+                        found_tempo = true
+                    }
+                } else if meta_type == 0x58u8 && mend - pos >= 2u64 {
+                    let num = data[pos]
+                    let den_pow = data[pos + 1u64]
+                    if num > 0u8 {
+                        project.time_sig_num = num
+                    }
+                    if den_pow <= 4u8 {
+                        project.time_sig_den = (1u8 << den_pow)
+                    }
+                } else if meta_type == 0x03u8 && mend > pos {
+                    let b = std.bytes.Bytes.with_capacity(mend - pos)
+                    for bi in pos..mend {
+                        let ch = data[bi]
+                        if ch >= 32u8 && ch < 127u8 {
+                            b.push_byte(ch)
+                        }
+                    }
+                    let s = b.to_str() catch { _ => "" }
+                    let trimmed = s.trim()
+                    if !trimmed.is_empty() {
+                        track_name = .Some(move trimmed)
+                    }
+                }
+                pos = mend
+            } else if status == 0xF0u8 || status == 0xF7u8 {
+                let slen = read_vlq(data, mut pos, trk_end)
+                pos = std.num.min(pos + slen, trk_end)
+            } else {
+                let hi = status & 0xF0u8
+                let ch = status & 0x0Fu8
+                if ch == 9u8 {
+                    is_perc = true
+                }
+                if hi == 0xC0u8 || hi == 0xD0u8 {
+                    if pos < trk_end {
+                        pos += 1u64
+                    }
+                } else if hi == 0x80u8 || hi == 0x90u8 || hi == 0xA0u8 || hi == 0xB0u8 || hi == 0xE0u8 {
+                    if pos + 2u64 > trk_end {
+                        pos = trk_end
+                        break
+                    }
+                    let d1 = data[pos] & 0x7Fu8
+                    let d2 = data[pos + 1u64] & 0x7Fu8
+                    pos += 2u64
+
+                    if hi == 0x90u8 && d2 > 0u8 {
+                        active.push(ActiveMidiNote {
+                            ch,
+                            key: d1,
+                            start_tick: abs_ticks,
+                            vel: d2.to_f32() / 127.0,
+                        })
+                    } else if hi == 0x80u8 || (hi == 0x90u8 && d2 == 0u8) {
+                        let found_ix: Option<u64> = .None
+                        for ai in 0..active.len() {
+                            if active[ai].ch == ch && active[ai].key == d1 {
+                                found_ix = .Some(ai)
+                                break
+                            }
+                        }
+                        if found_ix is .Some(ix) {
+                            let an = active[ix]
+                            let last = active.len() - 1u64
+                            if ix != last {
+                                active[ix] = active[last]
+                            }
+                            let _ = active.pop() catch { _ => an }
+                            let start_beat = an.start_tick.to_f64() / tpq
+                            let dt = if abs_ticks > an.start_tick { abs_ticks - an.start_tick } else { 0u64 }
+                            let dur = std.f64.max(dt.to_f64() / tpq, 0.0625)
+                            let nid = project.alloc_id()
+                            notes.push(Note {
+                                id: nid,
+                                pitch: an.key,
+                                start_beat,
+                                duration_beats: dur,
+                                velocity: an.vel,
+                            })
+                        }
+                    }
+                } else {
+                    pos = trk_end
+                    break
+                }
+            }
+        }
+        pos = trk_end
+
+        // Flush unclosed notes
+        for an in active {
+            let nid = project.alloc_id()
+            notes.push(Note {
+                id: nid,
+                pitch: an.key,
+                start_beat: an.start_tick.to_f64() / tpq,
+                duration_beats: 0.5,
+                velocity: an.vel,
+            })
+        }
+
+        if notes.is_empty() {
+            continue
+        }
+
+        let max_end: f64 = 4.0
+        let pitch_sum: f64 = 0.0
+        for n in notes {
+            let e = n.start_beat + n.duration_beats
+            if e > max_end {
+                max_end = e
+            }
+            pitch_sum += n.pitch.to_f64()
+        }
+        let avg_pitch = pitch_sum / notes.len().to_f64()
+        let pat_len = std.f64.max(std.f64.ceil(max_end / 4.0), 1.0) * 4.0
+        let disp_name = match move track_name {
+            .Some(s) => move s
+            .None => "Track ${project.tracks.len() + 1u64}"
+        }
+        let pat_id = project.alloc_id()
+        let pat = Pattern { id: pat_id, name: "${disp_name} Pat", length_beats: pat_len, notes: move notes }
+        project.patterns.push(move pat)
+
+        let inst = if is_perc || ascii_lower_contains(disp_name, "drum") || ascii_lower_contains(disp_name, "kick") {
+            Instrument.Sampler { params: SamplerParams.drum(.DanceKick, .None) }
+        } else if ascii_lower_contains(disp_name, "bass") || avg_pitch < 48.0 {
+            Instrument.Synth { params: SynthParams.preset_cyber_bass() }
+        } else if ascii_lower_contains(disp_name, "pad") || ascii_lower_contains(disp_name, "string") {
+            Instrument.Synth { params: SynthParams.preset_nocturne_pad() }
+        } else if ascii_lower_contains(disp_name, "piano") || ascii_lower_contains(disp_name, "key") {
+            Instrument.Synth { params: SynthParams.preset_electric_piano() }
+        } else {
+            let pr = presets[t_idx % presets.len()].clone()
+            Instrument.Synth { params: move pr }
+        }
+
+        let col = track_palette(project.tracks.len())
+        let clip_id = project.alloc_id()
+        let tr_id = project.alloc_id()
+        project.tracks.push(Track {
+            id: tr_id,
+            name: move disp_name,
+            color: col,
+            instrument: move inst,
+            volume: 0.78,
+            clips: [PlaylistClip { id: clip_id, pattern_id: pat_id, start_beat: 0.0, length_beats: pat_len }],
+        })
+    }
+
+    if project.tracks.is_empty() {
+        return Project.new_empty()
+    }
+    project.loop_end_beat = project.total_beats()
+    project
+}
+
+@derive(Copy)
+priv struct RawMidiEv {
+    tick: u64
+    is_on: bool
+    key: u8
+    vel: u8
+}
+
+/// Pure-Blood Standard MIDI File (SMF Format 1) exporter.
+pub fn export_midi_bytes(project: Project) -> Vec<u8> {
+    let tpq: u16 = 480u16
+    let out = std.bytes.Bytes.new()
+
+    // MThd header (Format 1, 1 meta track + N project tracks, 480 TPQ)
+    out.push_str("MThd")
+    out.push_u32_be(6u32)
+    out.push_u16_be(1u16)
+    out.push_u16_be((project.tracks.len() + 1u64).to_u16())
+    out.push_u16_be(tpq)
+
+    // Track 0: tempo & time signature
+    let meta = std.bytes.Bytes.new()
+    let us_per_beat = std.f64.round(60000000.0 / std.f64.max(project.bpm, 20.0)).to_u32()
+    meta.push_byte(0u8)
+    meta.push_byte(0xFFu8)
+    meta.push_byte(0x51u8)
+    meta.push_byte(3u8)
+    meta.push_byte(((us_per_beat >> 16u32) & 0xFFu32).to_u8())
+    meta.push_byte(((us_per_beat >> 8u32) & 0xFFu32).to_u8())
+    meta.push_byte((us_per_beat & 0xFFu32).to_u8())
+    // End of track
+    meta.push_byte(0u8)
+    meta.push_byte(0xFFu8)
+    meta.push_byte(0x2Fu8)
+    meta.push_byte(0u8)
+
+    out.push_str("MTrk")
+    out.push_u32_be(meta.len().to_u32())
+    out.push_bytes(meta.view_of())
+
+    for ti in 0..project.tracks.len() {
+        let tr = project.tracks[ti]
+        let evs: Vec<RawMidiEv> = []
+        for cl in tr.clips {
+            if project.pattern_index(cl.pattern_id) is .Some(pix) {
+                let pat = project.patterns[pix]
+                let pat_len = std.f64.max(pat.length_beats, 0.25)
+                let offset: f64 = 0.0
+                while offset < cl.length_beats - 0.000001 {
+                    for note in pat.notes {
+                        let rel = offset + note.start_beat
+                        if rel >= cl.length_beats - 0.000001 {
+                            continue
+                        }
+                        let abs_start = cl.start_beat + rel
+                        let dur = std.f64.min(note.duration_beats, cl.length_beats - rel)
+                        let abs_end = abs_start + std.f64.max(dur, 0.01)
+                        let st = std.f64.round(abs_start * tpq.to_f64()).to_u64()
+                        let en = std.num.max(std.f64.round(abs_end * tpq.to_f64()).to_u64(), st + 1u64)
+                        let k = std.num.min(note.pitch, 127u8)
+                        let v = std.f32.clamp(std.f32.round(note.velocity * 127.0), 1.0, 127.0).to_u8()
+                        evs.push(RawMidiEv { tick: st, is_on: true, key: k, vel: v })
+                        evs.push(RawMidiEv { tick: en, is_on: false, key: k, vel: 0u8 })
+                    }
+                    offset += pat_len
+                }
+            }
+        }
+
+        evs.sort_by { (a: RawMidiEv, b: RawMidiEv) -> Ordering =>
+            if a.tick < b.tick {
+                .Less
+            } else if a.tick > b.tick {
+                .Greater
+            } else if !a.is_on && b.is_on {
+                .Less
+            } else if a.is_on && !b.is_on {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+
+        let ch: u8 = match tr.instrument {
+            .Sampler { .. } => 9u8
+            .Vst { params } => if params.is_drum_kit { 9u8 } else { (ti % 15u64).to_u8() }
+            .Synth { .. } => {
+                let c = (ti % 15u64).to_u8()
+                if c >= 9u8 { c + 1u8 } else { c }
+            }
+        }
+
+        let trk = std.bytes.Bytes.new()
+        // Track Name meta event
+        let name_bytes = std.bytes.of_str(tr.name)
+        trk.push_byte(0u8)
+        trk.push_byte(0xFFu8)
+        trk.push_byte(0x03u8)
+        push_vlq(mut trk, name_bytes.len())
+        trk.push_bytes(name_bytes.view_of())
+
+        let last_tick: u64 = 0u64
+        for ev in evs {
+            let delta = if ev.tick > last_tick { ev.tick - last_tick } else { 0u64 }
+            last_tick = ev.tick
+            push_vlq(mut trk, delta)
+            if ev.is_on {
+                trk.push_byte(0x90u8 | (ch & 0x0Fu8))
+            } else {
+                trk.push_byte(0x80u8 | (ch & 0x0Fu8))
+            }
+            trk.push_byte(ev.key)
+            trk.push_byte(ev.vel)
+        }
+        // End of track
+        trk.push_byte(0u8)
+        trk.push_byte(0xFFu8)
+        trk.push_byte(0x2Fu8)
+        trk.push_byte(0u8)
+
+        out.push_str("MTrk")
+        out.push_u32_be(trk.len().to_u32())
+        out.push_bytes(trk.view_of())
+    }
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn import_midi_file(path: str) -> Project needs { std.sys.Fs } fails { std.sys.IoError, MidiError } {
+    let bytes = std.sys.Fs.read(path)?
+    let name = file_basename(path)
+    import_midi_bytes(bytes.view_of(), name)?
+}
+
+pub fn export_midi_file(project: Project, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = export_midi_bytes(project)
+    std.sys.Fs.write(path, bytes)?
+}

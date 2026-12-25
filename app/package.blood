@@ -1,0 +1,12 @@
+Package {
+    name: "requiem_app"
+    version: "0.1.0"
+    entry: "requiem_app.main"
+    deps: [
+        Dep { name: "requiem_core" }
+        Dep { name: "requiem_dsp" }
+        Dep { name: "requiem_native", allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+}

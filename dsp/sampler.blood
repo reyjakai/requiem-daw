@@ -1,0 +1,446 @@
+namespace requiem_dsp
+
+@derive(Copy, Eq)
+pub enum WavError {
+    InvalidWav
+    UnsupportedFormat
+}
+
+pub struct LoadedSample {
+    pub path: str
+    pub sample_rate: f32
+    pub left: Vec<f32>
+    pub right: Vec<f32>
+}
+
+priv fn rd_u16(b: [u8], o: u64) -> u16 {
+    b[o].to_u16() | (b[o + 1u64].to_u16() << 8u16)
+}
+
+priv fn rd_u32(b: [u8], o: u64) -> u32 {
+    b[o].to_u32() | (b[o + 1u64].to_u32() << 8u32) | (b[o + 2u64].to_u32() << 16u32) | (b[o + 3u64].to_u32() << 24u32)
+}
+
+priv fn tag_eq(b: [u8], o: u64, c0: u8, c1: u8, c2: u8, c3: u8) -> bool {
+    b[o] == c0 && b[o + 1u64] == c1 && b[o + 2u64] == c2 && b[o + 3u64] == c3
+}
+
+/// Pure-Blood PCM & IEEE-float WAV decoder (8/16/24/32-bit PCM & 32-bit float, mono/stereo).
+pub fn decode_wav_bytes(data: [u8], path: str) -> LoadedSample fails { WavError } {
+    if data.len() < 44u64 {
+        fail .InvalidWav
+    }
+    if !tag_eq(data, 0u64, 82u8, 73u8, 70u8, 70u8) || !tag_eq(data, 8u64, 87u8, 65u8, 86u8, 69u8) {
+        fail .InvalidWav
+    }
+
+    let fmt_tag: u16 = 0u16
+    let channels: u16 = 1u16
+    let sample_rate: u32 = 44100u32
+    let bits: u16 = 16u16
+    let data_start: u64 = 0u64
+    let data_len: u64 = 0u64
+
+    let pos: u64 = 12u64
+    while pos + 8u64 <= data.len() {
+        let csz = rd_u32(data, pos + 4u64).to_u64()
+        let body = pos + 8u64
+        let body_end = std.num.min(body + csz, data.len())
+        if tag_eq(data, pos, 102u8, 109u8, 116u8, 32u8) && body + 16u64 <= body_end {
+            fmt_tag = rd_u16(data, body)
+            channels = std.num.max(rd_u16(data, body + 2u64), 1u16)
+            sample_rate = std.num.max(rd_u32(data, body + 4u64), 8000u32)
+            bits = rd_u16(data, body + 14u64)
+        } else if tag_eq(data, pos, 100u8, 97u8, 116u8, 97u8) {
+            data_start = body
+            data_len = body_end - body
+        }
+        let pad = csz & 1u64
+        pos = body + csz + pad
+    }
+
+    if data_len == 0u64 || (fmt_tag != 1u16 && fmt_tag != 3u16) {
+        fail .UnsupportedFormat
+    }
+
+    let bps = (bits / 8u16).to_u64()
+    if bps == 0u64 {
+        fail .UnsupportedFormat
+    }
+    let ch_u64 = channels.to_u64()
+    let frame_bytes = bps * ch_u64
+    let num_frames = data_len / frame_bytes
+    let left: Vec<f32> = Vec.with_capacity(num_frames)
+    let right: Vec<f32> = Vec.with_capacity(num_frames)
+
+    for f in 0..num_frames {
+        let base = data_start + f * frame_bytes
+        let l: f32 = decode_sample_val(data, base, fmt_tag, bits)
+        let r: f32 = if ch_u64 > 1u64 {
+            decode_sample_val(data, base + bps, fmt_tag, bits)
+        } else {
+            l
+        }
+        left.push(l)
+        right.push(r)
+    }
+
+    LoadedSample {
+        path: path.clone(),
+        sample_rate: sample_rate.to_f32(),
+        left: move left,
+        right: move right,
+    }
+}
+
+priv fn decode_sample_val(data: [u8], off: u64, fmt_tag: u16, bits: u16) -> f32 {
+    if fmt_tag == 3u16 && bits == 32u16 {
+        return std.f32.from_bits(rd_u32(data, off))
+    }
+    if bits == 8u16 {
+        return (data[off].to_f32() - 128.0) / 128.0
+    }
+    if bits == 16u16 {
+        let v = rd_u16(data, off).to_i16()
+        return v.to_f32() / 32768.0
+    }
+    if bits == 24u16 {
+        let raw = data[off].to_u32() | (data[off + 1u64].to_u32() << 8u32) | (data[off + 2u64].to_u32() << 16u32)
+        let signed = if (raw & 0x00800000u32) != 0u32 { (raw | 0xFF000000u32).to_i32() } else { raw.to_i32() }
+        return signed.to_f32() / 8388608.0
+    }
+    if bits == 32u16 {
+        let v = rd_u32(data, off).to_i32()
+        return v.to_f32() / 2147483648.0
+    }
+    0.0
+}
+
+pub fn load_wav_file(path: str) -> LoadedSample needs { std.sys.Fs } fails { std.sys.IoError, WavError } {
+    let bytes = std.sys.Fs.read(path)?
+    decode_wav_bytes(bytes.view_of(), path)?
+}
+
+/// Harmor-style WAV spectral resynthesis: extracts 64 harmonic partial magnitudes via Hann-windowed DFT.
+pub fn analyze_sample_for_resynthesis(sample: LoadedSample) -> Vec<f32> {
+    let profile = Vec.filled(NUM_PARTIALS, 0.0f32)
+    if sample.left.is_empty() {
+        return profile
+    }
+    let n: u64 = 1024u64
+    let start: u64 = if sample.left.len() > n * 2u64 { sample.left.len() / 5u64 } else { 0u64 }
+    let win_sig = Vec.filled(n, 0.0f32)
+    for i in 0..n {
+        let idx = start + i
+        let s: f32 = if idx < sample.left.len() {
+            (sample.left[idx] + sample.right[idx]) * 0.5
+        } else {
+            0.0
+        }
+        let w = 0.5 * (1.0 - std.f32.cos(std.f32.TAU * i.to_f32() / n.to_f32()))
+        win_sig[i] = s * w
+    }
+
+    // Coarse fundamental estimate (65..880 Hz)
+    let bin_hz = sample.sample_rate / n.to_f32()
+    let min_bin = std.num.max((65.0 / bin_hz).to_u64(), 1u64)
+    let max_bin = std.num.min((880.0 / bin_hz).to_u64(), n / 2u64 - 1u64)
+    let best_bin = min_bin
+    let best_mag: f32 = 0.0
+    for b in min_bin..=max_bin {
+        let re: f32 = 0.0
+        let im: f32 = 0.0
+        let step = std.f32.TAU * b.to_f32() / n.to_f32()
+        for i in 0..n {
+            let ang = step * i.to_f32()
+            re += win_sig[i] * std.f32.cos(ang)
+            im -= win_sig[i] * std.f32.sin(ang)
+        }
+        let mag = std.f32.sqrt(re * re + im * im)
+        if mag > best_mag {
+            best_mag = mag
+            best_bin = b
+        }
+    }
+    let f0 = std.f32.max(best_bin.to_f32() * bin_hz, 55.0)
+    let peak: f32 = 0.0001
+    for k in 1..=NUM_PARTIALS {
+        let target_hz = f0 * k.to_f32()
+        if target_hz >= sample.sample_rate * 0.45 {
+            break
+        }
+        let step = std.f32.TAU * target_hz / sample.sample_rate
+        let re: f32 = 0.0
+        let im: f32 = 0.0
+        for i in 0..n {
+            let ang = step * i.to_f32()
+            re += win_sig[i] * std.f32.cos(ang)
+            im -= win_sig[i] * std.f32.sin(ang)
+        }
+        let mag = std.f32.sqrt(re * re + im * im)
+        profile[k - 1u64] = mag
+        if mag > peak {
+            peak = mag
+        }
+    }
+    for i in 0..NUM_PARTIALS {
+        profile[i] = std.f32.clamp(profile[i] / peak, 0.0, 1.0)
+    }
+    profile
+}
+
+@derive(Copy)
+priv struct SamplerVoice {
+    active: bool = false
+    pitch: u8 = 60u8
+    velocity: f32 = 1.0
+    pos: f64 = 0.0
+    rate: f64 = 1.0
+    age: f32 = 0.0
+    releasing: bool = false
+    env: f32 = 1.0
+    noise_state: u32 = 0xDEADBEEFu32
+    noise_prev: f32 = 0.0
+    drum_phase: f32 = 0.0
+}
+
+priv fn SamplerVoice.next_noise(mut v: SamplerVoice) -> f32 {
+    v.noise_state = lcg_next(v.noise_state)
+    ((v.noise_state >> 8u32).to_f32() / 8388608.0) - 1.0
+}
+
+priv fn SamplerVoice.next_crisp_noise(mut v: SamplerVoice) -> f32 {
+    let n = v.next_noise()
+    let hp = (n - v.noise_prev) * 0.65
+    v.noise_prev = n
+    hp
+}
+
+priv fn catmull(ym1: f32, y0: f32, y1: f32, y2: f32, t: f32) -> f32 {
+    let a0 = -0.5 * ym1 + 1.5 * y0 - 1.5 * y1 + 0.5 * y2
+    let a1 = ym1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2
+    let a2 = -0.5 * ym1 + 0.5 * y1
+    ((a0 * t + a1) * t + a2) * t + y0
+}
+
+pub struct SamplerInstrument {
+    sample_rate: f32
+    loaded: Option<LoadedSample> = Option.None
+    voices: Vec<SamplerVoice>
+}
+
+pub fn SamplerInstrument.new(sample_rate: f32) -> SamplerInstrument {
+    let voices: Vec<SamplerVoice> = Vec.with_capacity(12u64)
+    for _ in 0..12u64 {
+        voices.push(SamplerVoice {})
+    }
+    SamplerInstrument { sample_rate, voices: move voices }
+}
+
+pub fn SamplerInstrument.set_sample(mut s: SamplerInstrument, move sample: Option<LoadedSample>) {
+    s.loaded = move sample
+}
+
+pub fn SamplerInstrument.note_on(mut s: SamplerInstrument, pitch: u8, velocity: f32, params: requiem_core.SamplerParams) {
+    let idx: u64 = 0u64
+    for i in 0..s.voices.len() {
+        if !s.voices[i].active {
+            idx = i
+            break
+        }
+    }
+    s.voices[idx].active = true
+    s.voices[idx].pitch = pitch
+    s.voices[idx].velocity = std.f32.clamp(velocity, 0.05, 1.0)
+    s.voices[idx].pos = 0.0
+    s.voices[idx].age = 0.0
+    s.voices[idx].releasing = false
+    s.voices[idx].env = 1.0
+    s.voices[idx].drum_phase = 0.0
+
+    let semi: f32 = if params.one_shot && s.loaded.is_none() {
+        params.pitch_semitones
+    } else {
+        (pitch.to_f32() - params.root_note.to_f32()) + params.pitch_semitones
+    }
+    let pitch_mult = std.f64.exp2(semi.to_f64() / 12.0)
+    let sr_ratio: f64 = if s.loaded is .Some(ref_s) {
+        ref_s.sample_rate.to_f64() / s.sample_rate.to_f64()
+    } else {
+        1.0
+    }
+    s.voices[idx].rate = pitch_mult * sr_ratio
+}
+
+pub fn SamplerInstrument.note_off(mut s: SamplerInstrument, pitch: u8, params: requiem_core.SamplerParams) {
+    if params.one_shot {
+        return
+    }
+    for v in mut s.voices {
+        if v.active && v.pitch == pitch {
+            v.releasing = true
+        }
+    }
+}
+
+pub fn SamplerInstrument.panic(mut s: SamplerInstrument) {
+    for v in mut s.voices {
+        v.active = false
+    }
+}
+
+pub fn SamplerInstrument.render_block(
+    mut s: SamplerInstrument,
+    params: requiem_core.SamplerParams,
+    mut out_l: [f32],
+    mut out_r: [f32],
+    gain_l: f32,
+    gain_r: f32,
+) {
+    let frames = out_l.len()
+    let sr = s.sample_rate
+    let inv_sr = 1.0 / sr
+    let rel_step = 1.0 / (std.f32.max(params.decay, 0.02) * sr)
+    let p_gain = std.f32.clamp(params.gain, 0.0, 2.0)
+
+    for i in 0..frames {
+        let sum_l: f32 = 0.0
+        let sum_r: f32 = 0.0
+
+        for vi in 0..s.voices.len() {
+            if !s.voices[vi].active {
+                continue
+            }
+            if s.voices[vi].releasing {
+                s.voices[vi].env -= rel_step
+                if s.voices[vi].env <= 0.001 {
+                    s.voices[vi].active = false
+                    continue
+                }
+            }
+
+            if s.loaded is .Some(sample) {
+                let len = sample.left.len()
+                let i0 = s.voices[vi].pos.to_u64()
+                if i0 + 1u64 >= len {
+                    s.voices[vi].active = false
+                    continue
+                }
+                let frac = (s.voices[vi].pos - i0.to_f64()).to_f32()
+                let im1 = if i0 > 0u64 { i0 - 1u64 } else { 0u64 }
+                let ip1 = std.num.min(i0 + 1u64, len - 1u64)
+                let ip2 = std.num.min(i0 + 2u64, len - 1u64)
+                let l = catmull(sample.left[im1], sample.left[i0], sample.left[ip1], sample.left[ip2], frac)
+                let r = catmull(sample.right[im1], sample.right[i0], sample.right[ip1], sample.right[ip2], frac)
+                s.voices[vi].pos += s.voices[vi].rate
+                let g = s.voices[vi].velocity * s.voices[vi].env * 0.90 * p_gain
+                sum_l += l * g
+                sum_r += r * g
+            } else {
+                let t = s.voices[vi].age
+                s.voices[vi].age += inv_sr
+                let sample_v: f32 = match params.builtin_drum {
+                    .DanceKick => {
+                        if t > 0.36 {
+                            s.voices[vi].active = false
+                            0.0
+                        } else {
+                            let freq = 50.0 + 160.0 * std.f32.exp(-t * 42.0)
+                            s.voices[vi].drum_phase = std.f32.rem_euclid(s.voices[vi].drum_phase + freq * inv_sr, 1.0)
+                            let click = std.f32.sin(t * 2800.0 * std.f32.TAU) * std.f32.exp(-t * 260.0) * 0.32
+                            let body = std.f32.sin(s.voices[vi].drum_phase * std.f32.TAU) * std.f32.exp(-t * 9.5)
+                            std.f32.tanh((body + click) * 1.45) * 0.96
+                        }
+                    }
+                    .Sub808Kick => {
+                        if t > 0.72 {
+                            s.voices[vi].active = false
+                            0.0
+                        } else {
+                            let freq = 40.0 + 95.0 * std.f32.exp(-t * 28.0)
+                            s.voices[vi].drum_phase = std.f32.rem_euclid(s.voices[vi].drum_phase + freq * inv_sr, 1.0)
+                            let click = std.f32.exp(-t * 320.0) * 0.22
+                            let body = std.f32.sin(s.voices[vi].drum_phase * std.f32.TAU) * std.f32.exp(-t * 3.8)
+                            std.f32.tanh((body + click) * 1.55) * 0.96
+                        }
+                    }
+                    .AcousticKick => {
+                        if t > 0.28 {
+                            s.voices[vi].active = false
+                            0.0
+                        } else {
+                            let freq = 62.0 + 115.0 * std.f32.exp(-t * 48.0)
+                            s.voices[vi].drum_phase = std.f32.rem_euclid(s.voices[vi].drum_phase + freq * inv_sr, 1.0)
+                            let beater = s.voices[vi].next_noise() * std.f32.exp(-t * 160.0) * 0.28
+                            let body = std.f32.sin(s.voices[vi].drum_phase * std.f32.TAU) * std.f32.exp(-t * 13.5)
+                            std.f32.tanh((body + beater) * 1.30) * 0.92
+                        }
+                    }
+                    .PunchSnare => {
+                        if t > 0.24 {
+                            s.voices[vi].active = false
+                            0.0
+                        } else {
+                            let freq = 185.0 + 75.0 * std.f32.exp(-t * 46.0)
+                            s.voices[vi].drum_phase = std.f32.rem_euclid(s.voices[vi].drum_phase + freq * inv_sr, 1.0)
+                            let tone = std.f32.sin(s.voices[vi].drum_phase * std.f32.TAU) * std.f32.exp(-t * 24.0) * 0.56
+                            let wires = s.voices[vi].next_crisp_noise() * std.f32.exp(-t * 16.0) * 0.85
+                            std.f32.tanh((tone + wires) * 1.15) * 0.88
+                        }
+                    }
+                    .ElectroSnare => {
+                        if t > 0.16 {
+                            s.voices[vi].active = false
+                            0.0
+                        } else {
+                            let freq = 215.0 + 90.0 * std.f32.exp(-t * 60.0)
+                            s.voices[vi].drum_phase = std.f32.rem_euclid(s.voices[vi].drum_phase + freq * inv_sr, 1.0)
+                            let tone = std.f32.sin(s.voices[vi].drum_phase * std.f32.TAU) * std.f32.exp(-t * 34.0) * 0.52
+                            let snap = s.voices[vi].next_crisp_noise() * std.f32.exp(-t * 26.0) * 0.92
+                            std.f32.tanh((tone + snap) * 1.20) * 0.86
+                        }
+                    }
+                    .Clap909 => {
+                        if t > 0.22 {
+                            s.voices[vi].active = false
+                            0.0
+                        } else {
+                            let burst1 = if t < 0.012 { 1.0 } else { 0.0 }
+                            let burst2 = if t >= 0.012 && t < 0.024 { 0.92 } else { 0.0 }
+                            let burst3 = if t >= 0.024 && t < 0.036 { 0.85 } else { 0.0 }
+                            let tail = if t >= 0.036 { std.f32.exp(-(t - 0.036) * 22.0) * 0.78 } else { 0.0 }
+                            let env = burst1 + burst2 + burst3 + tail
+                            std.f32.tanh(s.voices[vi].next_crisp_noise() * env * 1.35) * 0.84
+                        }
+                    }
+                    .ClosedHat => {
+                        if t > 0.075 {
+                            s.voices[vi].active = false
+                            0.0
+                        } else {
+                            let n = s.voices[vi].next_crisp_noise()
+                            let metal = std.f32.sin(t * 7800.0 * std.f32.TAU) * 0.18 + std.f32.sin(t * 10400.0 * std.f32.TAU) * 0.14
+                            (n * 0.82 + metal) * std.f32.exp(-t * 68.0) * 0.62
+                        }
+                    }
+                    .OpenHat => {
+                        if t > 0.34 {
+                            s.voices[vi].active = false
+                            0.0
+                        } else {
+                            let n = s.voices[vi].next_crisp_noise()
+                            let metal = std.f32.sin(t * 7600.0 * std.f32.TAU) * 0.22 + std.f32.sin(t * 9800.0 * std.f32.TAU) * 0.16
+                            (n * 0.78 + metal) * std.f32.exp(-t * 11.5) * 0.64
+                        }
+                    }
+                }
+                let g = s.voices[vi].velocity * s.voices[vi].env * p_gain
+                sum_l += sample_v * g
+                sum_r += sample_v * g
+            }
+        }
+
+        out_l[i] += sum_l * gain_l
+        out_r[i] += sum_r * gain_r
+    }
+}

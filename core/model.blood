@@ -1,0 +1,1194 @@
+namespace requiem_core
+
+pub const NUM_PARTIALS: u64 = 64u64
+
+@derive(Copy, Eq)
+pub struct Rgb {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+}
+
+@derive(Copy)
+pub struct Note {
+    pub id: u64
+    pub pitch: u8
+    pub start_beat: f64
+    pub duration_beats: f64
+    pub velocity: f32
+}
+
+pub struct Pattern {
+    pub id: u64
+    pub name: str
+    pub length_beats: f64
+    pub notes: Vec<Note>
+}
+
+pub fn Pattern.new(id: u64, move name: str, length_beats: f64) -> Pattern {
+    Pattern { id, name: move name, length_beats, notes: [] }
+}
+
+@derive(Copy)
+pub struct PlaylistClip {
+    pub id: u64
+    pub pattern_id: u64
+    pub start_beat: f64
+    pub length_beats: f64
+}
+
+@derive(Copy, Eq)
+pub enum BuiltinDrum {
+    DanceKick
+    Sub808Kick
+    AcousticKick
+    PunchSnare
+    ElectroSnare
+    Clap909
+    ClosedHat
+    OpenHat
+}
+
+pub fn BuiltinDrum.all() -> Vec<BuiltinDrum> {
+    [
+        BuiltinDrum.DanceKick,
+        BuiltinDrum.Sub808Kick,
+        BuiltinDrum.AcousticKick,
+        BuiltinDrum.PunchSnare,
+        BuiltinDrum.ElectroSnare,
+        BuiltinDrum.Clap909,
+        BuiltinDrum.ClosedHat,
+        BuiltinDrum.OpenHat,
+    ]
+}
+
+pub fn BuiltinDrum.label(d: BuiltinDrum) -> str {
+    match d {
+        .DanceKick => "Dance Kick"
+        .Sub808Kick => "808 Sub Kick"
+        .AcousticKick => "Acoustic Kick"
+        .PunchSnare => "Punch Snare"
+        .ElectroSnare => "Tight Electro Snare"
+        .Clap909 => "909 Clap"
+        .ClosedHat => "Closed Hat"
+        .OpenHat => "Open Hat"
+    }
+}
+
+pub fn BuiltinDrum.from_key(s: str) -> BuiltinDrum {
+    if s == "Sub808Kick" || s == "808 Sub Kick" || s == "Kick808" {
+        return .Sub808Kick
+    }
+    if s == "AcousticKick" || s == "Acoustic Kick" || s == "KickAcoustic" {
+        return .AcousticKick
+    }
+    if s == "PunchSnare" || s == "Punch Snare" || s == "Snare" {
+        return .PunchSnare
+    }
+    if s == "ElectroSnare" || s == "Tight Electro Snare" || s == "TightSnare" {
+        return .ElectroSnare
+    }
+    if s == "Clap909" || s == "909 Clap" || s == "Clap" || s == "ClapSnare" {
+        return .Clap909
+    }
+    if s == "ClosedHat" || s == "Closed Hat" || s == "HiHatClosed" || s == "HatClosed" {
+        return .ClosedHat
+    }
+    if s == "OpenHat" || s == "Open Hat" || s == "HiHatOpen" || s == "HatOpen" {
+        return .OpenHat
+    }
+    .DanceKick
+}
+
+pub fn BuiltinDrum.to_key(d: BuiltinDrum) -> str {
+    match d {
+        .DanceKick => "DanceKick"
+        .Sub808Kick => "Sub808Kick"
+        .AcousticKick => "AcousticKick"
+        .PunchSnare => "PunchSnare"
+        .ElectroSnare => "ElectroSnare"
+        .Clap909 => "Clap909"
+        .ClosedHat => "ClosedHat"
+        .OpenHat => "OpenHat"
+    }
+}
+
+pub struct SynthParams {
+    pub preset_name: str = "Requiem Lead"
+    pub timbre_morph: f32 = 0.15
+    pub even_odd: f32 = -0.10
+    pub harmonic_slope: f32 = 0.92
+    pub resynth_profile: Option<Vec<f32>> = Option.None
+    pub resynth_mix: f32 = 0.0
+    pub resynth_source: Option<str> = Option.None
+    pub prism: f32 = 0.06
+    pub harmonizer: f32 = 0.22
+    pub pluck: f32 = 0.25
+    pub filter_cutoff: f32 = 3200.0
+    pub filter_resonance: f32 = 0.35
+    pub filter_env_amt: f32 = 2.2
+    pub filter_decay: f32 = 0.28
+    pub phaser_mix: f32 = 0.18
+    pub phaser_rate: f32 = 0.45
+    pub phaser_width: f32 = 2.4
+    pub unison_voices: u8 = 5u8
+    pub unison_detune: f32 = 18.0
+    pub unison_pan: f32 = 0.72
+    pub attack: f32 = 0.008
+    pub decay: f32 = 0.22
+    pub sustain: f32 = 0.78
+    pub release: f32 = 0.16
+    pub drive: f32 = 0.22
+    pub chorus_mix: f32 = 0.20
+    pub reverb_mix: f32 = 0.16
+}
+
+pub fn SynthParams.preset_cyber_lead() -> SynthParams {
+    SynthParams {
+        preset_name: "Cyber Lead",
+        timbre_morph: 0.72,
+        even_odd: -0.26,
+        harmonic_slope: 1.12,
+        resynth_profile: .None,
+        resynth_mix: 0.0,
+        resynth_source: .None,
+        prism: 0.0,
+        harmonizer: 0.0,
+        pluck: 0.0,
+        filter_cutoff: 3450.0,
+        filter_resonance: 0.24,
+        filter_env_amt: 0.90,
+        filter_decay: 0.22,
+        phaser_mix: 0.28,
+        phaser_rate: 0.30,
+        phaser_width: 2.0,
+        unison_voices: 4u8,
+        unison_detune: 15.5,
+        unison_pan: 0.80,
+        attack: 0.005,
+        decay: 0.16,
+        sustain: 0.90,
+        release: 0.075,
+        drive: 0.10,
+        chorus_mix: 0.12,
+        reverb_mix: 0.06,
+    }
+}
+
+pub fn SynthParams.preset_cyber_bass() -> SynthParams {
+    SynthParams {
+        preset_name: "Cyber Bass",
+        timbre_morph: 0.22,
+        even_odd: -0.18,
+        harmonic_slope: 1.02,
+        resynth_profile: .None,
+        resynth_mix: 0.0,
+        resynth_source: .None,
+        prism: 0.0,
+        harmonizer: 0.04,
+        pluck: 0.14,
+        filter_cutoff: 1350.0,
+        filter_resonance: 0.30,
+        filter_env_amt: 1.6,
+        filter_decay: 0.16,
+        phaser_mix: 0.18,
+        phaser_rate: 0.24,
+        phaser_width: 2.2,
+        unison_voices: 4u8,
+        unison_detune: 13.0,
+        unison_pan: 0.55,
+        attack: 0.003,
+        decay: 0.14,
+        sustain: 0.86,
+        release: 0.065,
+        drive: 0.22,
+        chorus_mix: 0.05,
+        reverb_mix: 0.0,
+    }
+}
+
+pub fn SynthParams.preset_requiem_lead() -> SynthParams {
+    SynthParams {}
+}
+
+pub fn SynthParams.preset_punch_bass() -> SynthParams {
+    SynthParams {
+        preset_name: "Punch Bass",
+        timbre_morph: 0.28,
+        even_odd: -0.25,
+        harmonic_slope: 1.05,
+        resynth_profile: .None,
+        resynth_mix: 0.0,
+        resynth_source: .None,
+        prism: 0.0,
+        harmonizer: 0.10,
+        pluck: 0.35,
+        filter_cutoff: 650.0,
+        filter_resonance: 0.40,
+        filter_env_amt: 3.0,
+        filter_decay: 0.18,
+        phaser_mix: 0.0,
+        phaser_rate: 0.30,
+        phaser_width: 2.0,
+        unison_voices: 3u8,
+        unison_detune: 10.0,
+        unison_pan: 0.25,
+        attack: 0.004,
+        decay: 0.20,
+        sustain: 0.72,
+        release: 0.10,
+        drive: 0.35,
+        chorus_mix: 0.05,
+        reverb_mix: 0.04,
+    }
+}
+
+pub fn SynthParams.preset_electric_piano() -> SynthParams {
+    SynthParams {
+        preset_name: "Electric Piano",
+        timbre_morph: 0.55,
+        even_odd: 0.15,
+        harmonic_slope: 1.75,
+        resynth_profile: .None,
+        resynth_mix: 0.0,
+        resynth_source: .None,
+        prism: 0.14,
+        harmonizer: 0.05,
+        pluck: 0.62,
+        filter_cutoff: 2400.0,
+        filter_resonance: 0.15,
+        filter_env_amt: 1.4,
+        filter_decay: 0.45,
+        phaser_mix: 0.12,
+        phaser_rate: 0.65,
+        phaser_width: 3.2,
+        unison_voices: 3u8,
+        unison_detune: 7.5,
+        unison_pan: 0.55,
+        attack: 0.005,
+        decay: 0.65,
+        sustain: 0.35,
+        release: 0.42,
+        drive: 0.08,
+        chorus_mix: 0.30,
+        reverb_mix: 0.28,
+    }
+}
+
+pub fn SynthParams.preset_nocturne_pad() -> SynthParams {
+    SynthParams {
+        preset_name: "Nocturne Pad",
+        timbre_morph: 0.35,
+        even_odd: 0.0,
+        harmonic_slope: 1.15,
+        resynth_profile: .None,
+        resynth_mix: 0.0,
+        resynth_source: .None,
+        prism: 0.10,
+        harmonizer: 0.38,
+        pluck: 0.08,
+        filter_cutoff: 1400.0,
+        filter_resonance: 0.45,
+        filter_env_amt: 2.0,
+        filter_decay: 1.4,
+        phaser_mix: 0.48,
+        phaser_rate: 0.28,
+        phaser_width: 2.0,
+        unison_voices: 7u8,
+        unison_detune: 26.0,
+        unison_pan: 0.90,
+        attack: 0.32,
+        decay: 0.80,
+        sustain: 0.82,
+        release: 0.75,
+        drive: 0.10,
+        chorus_mix: 0.40,
+        reverb_mix: 0.42,
+    }
+}
+
+pub fn SynthParams.preset_chiptune_square() -> SynthParams {
+    SynthParams {
+        preset_name: "Chiptune Square",
+        timbre_morph: 1.0,
+        even_odd: -1.0,
+        harmonic_slope: 0.95,
+        resynth_profile: .None,
+        resynth_mix: 0.0,
+        resynth_source: .None,
+        prism: 0.0,
+        harmonizer: 0.0,
+        pluck: 0.10,
+        filter_cutoff: 12000.0,
+        filter_resonance: 0.10,
+        filter_env_amt: 0.0,
+        filter_decay: 0.20,
+        phaser_mix: 0.0,
+        phaser_rate: 0.50,
+        phaser_width: 2.0,
+        unison_voices: 1u8,
+        unison_detune: 0.0,
+        unison_pan: 0.0,
+        attack: 0.002,
+        decay: 0.12,
+        sustain: 0.85,
+        release: 0.06,
+        drive: 0.12,
+        chorus_mix: 0.0,
+        reverb_mix: 0.05,
+    }
+}
+
+pub fn SynthParams.preset_cathedral_bell() -> SynthParams {
+    SynthParams {
+        preset_name: "Cathedral Bell",
+        timbre_morph: 0.45,
+        even_odd: 0.25,
+        harmonic_slope: 1.25,
+        resynth_profile: .None,
+        resynth_mix: 0.0,
+        resynth_source: .None,
+        prism: 0.58,
+        harmonizer: 0.32,
+        pluck: 0.78,
+        filter_cutoff: 6800.0,
+        filter_resonance: 0.22,
+        filter_env_amt: 1.2,
+        filter_decay: 0.65,
+        phaser_mix: 0.20,
+        phaser_rate: 0.40,
+        phaser_width: 2.8,
+        unison_voices: 3u8,
+        unison_detune: 11.0,
+        unison_pan: 0.78,
+        attack: 0.003,
+        decay: 1.40,
+        sustain: 0.12,
+        release: 1.25,
+        drive: 0.06,
+        chorus_mix: 0.25,
+        reverb_mix: 0.55,
+    }
+}
+
+pub fn SynthParams.presets() -> Vec<SynthParams> {
+    [
+        SynthParams.preset_cyber_lead(),
+        SynthParams.preset_cyber_bass(),
+        SynthParams.preset_requiem_lead(),
+        SynthParams.preset_punch_bass(),
+        SynthParams.preset_electric_piano(),
+        SynthParams.preset_nocturne_pad(),
+        SynthParams.preset_chiptune_square(),
+        SynthParams.preset_cathedral_bell(),
+    ]
+}
+
+pub struct SamplerParams {
+    pub sample_path: Option<str> = Option.None
+    pub builtin_drum: BuiltinDrum = BuiltinDrum.DanceKick
+    pub root_note: u8 = 60u8
+    pub one_shot: bool = true
+    pub gain: f32 = 1.0
+    pub pitch_semitones: f32 = 0.0
+    pub decay: f32 = 0.45
+}
+
+pub fn SamplerParams.drum(d: BuiltinDrum, move sample_path: Option<str>) -> SamplerParams {
+    SamplerParams { sample_path: move sample_path, builtin_drum: d }
+}
+
+@derive(Copy, Eq)
+pub enum VstBackendMode {
+    NativeVst
+    PortableKit
+}
+
+pub struct VstPluginParams {
+    pub plugin_name: str = ""
+    pub plugin_path: str = ""
+    pub kit_path: Option<str> = Option.None
+    pub backend_mode: VstBackendMode = VstBackendMode.NativeVst
+    pub is_drum_kit: bool = false
+    pub state_bytes: Option<Vec<u8>> = Option.None
+}
+
+@derive(Copy)
+pub struct TrackFxParams {
+    pub multiband_punch: f32 = 0.0
+    pub low_punch_db: f32 = 0.0
+    pub high_air_db: f32 = 0.0
+    pub reverb_mix: f32 = 0.0
+}
+
+pub enum Instrument {
+    Synth { params: SynthParams }
+    Sampler { params: SamplerParams }
+    Vst { params: VstPluginParams }
+}
+
+pub fn Instrument.short_label(inst: Instrument) -> str {
+    match inst {
+        .Synth { params } => params.preset_name.clone()
+        .Sampler { params } => {
+            if params.sample_path is .Some(p) {
+                if !p.is_empty() {
+                    return file_basename(p)
+                }
+            }
+            params.builtin_drum.label()
+        }
+        .Vst { params } => {
+            if !params.plugin_name.is_empty() {
+                params.plugin_name.clone()
+            } else {
+                "VST Plugin"
+            }
+        }
+    }
+}
+
+pub struct Track {
+    pub id: u64
+    pub name: str
+    pub color: Rgb
+    pub instrument: Instrument
+    pub volume: f32 = 0.80
+    pub pan: f32 = 0.0
+    pub mute: bool = false
+    pub solo: bool = false
+    pub fx: TrackFxParams = TrackFxParams {}
+    pub clips: Vec<PlaylistClip> = []
+}
+
+pub struct Project {
+    pub name: str = "Untitled Requiem"
+    pub bpm: f64 = 136.0
+    pub time_sig_num: u8 = 4u8
+    pub time_sig_den: u8 = 4u8
+    pub loop_enabled: bool = true
+    pub loop_start_beat: f64 = 0.0
+    pub loop_end_beat: f64 = 16.0
+    pub master_volume: f32 = 0.90
+    pub next_id: u64 = 1u64
+    pub tracks: Vec<Track> = []
+    pub patterns: Vec<Pattern> = []
+}
+
+pub fn Project.alloc_id(mut p: Project) -> u64 {
+    let id = p.next_id
+    p.next_id += 1u64
+    id
+}
+
+pub fn Project.total_beats(p: Project) -> f64 {
+    let best: f64 = 16.0
+    for tr in p.tracks {
+        for cl in tr.clips {
+            let end_b = cl.start_beat + cl.length_beats
+            if end_b > best {
+                best = end_b
+            }
+        }
+    }
+    let bars = std.f64.ceil(best / 4.0)
+    std.f64.max(bars, 4.0) * 4.0
+}
+
+pub fn Project.pattern_index(p: Project, pat_id: u64) -> Option<u64> {
+    for i in 0..p.patterns.len() {
+        if p.patterns[i].id == pat_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Project.first_pattern_for_track(p: Project, track_ix: u64) -> Option<u64> {
+    if track_ix >= p.tracks.len() {
+        return .None
+    }
+    if p.tracks[track_ix].clips.len() > 0u64 {
+        return .Some(p.tracks[track_ix].clips[0u64].pattern_id)
+    }
+    .None
+}
+
+pub fn track_palette(index: u64) -> Rgb {
+    match index % 8u64 {
+        0u64 => Rgb { r: 214u8, g: 72u8, b: 84u8 }
+        1u64 => Rgb { r: 86u8, g: 160u8, b: 235u8 }
+        2u64 => Rgb { r: 168u8, g: 112u8, b: 228u8 }
+        3u64 => Rgb { r: 88u8, g: 204u8, b: 148u8 }
+        4u64 => Rgb { r: 235u8, g: 152u8, b: 72u8 }
+        5u64 => Rgb { r: 232u8, g: 192u8, b: 78u8 }
+        6u64 => Rgb { r: 78u8, g: 196u8, b: 212u8 }
+        _ => Rgb { r: 224u8, g: 116u8, b: 174u8 }
+    }
+}
+
+pub fn note_name(pitch: u8) -> str {
+    let names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+    let pc = (pitch % 12u8).to_u64()
+    let oct = (pitch.to_i64() / 12) - 1
+    "${names[pc]}${oct}"
+}
+
+pub fn is_black_key(pitch: u8) -> bool {
+    let pc = pitch % 12u8
+    pc == 1u8 || pc == 3u8 || pc == 6u8 || pc == 8u8 || pc == 10u8
+}
+
+@derive(Copy, Eq)
+pub enum ScaleKind {
+    NaturalMinor
+    HarmonicMinor
+    Major
+    Dorian
+    Phrygian
+}
+
+pub fn ScaleKind.label(s: ScaleKind) -> str {
+    match s {
+        .NaturalMinor => "Natural Minor"
+        .HarmonicMinor => "Harmonic Minor"
+        .Major => "Major"
+        .Dorian => "Dorian"
+        .Phrygian => "Phrygian"
+    }
+}
+
+pub fn ScaleKind.next(s: ScaleKind) -> ScaleKind {
+    match s {
+        .NaturalMinor => .HarmonicMinor
+        .HarmonicMinor => .Major
+        .Major => .Dorian
+        .Dorian => .Phrygian
+        .Phrygian => .NaturalMinor
+    }
+}
+
+pub fn is_in_scale(pitch: u8, root: u8, scale: ScaleKind) -> bool {
+    let rel = ((pitch.to_u64() + 12u64 - (root % 12u8).to_u64()) % 12u64).to_u8()
+    match scale {
+        .NaturalMinor => rel == 0u8 || rel == 2u8 || rel == 3u8 || rel == 5u8 || rel == 7u8 || rel == 8u8 || rel == 10u8
+        .HarmonicMinor => rel == 0u8 || rel == 2u8 || rel == 3u8 || rel == 5u8 || rel == 7u8 || rel == 8u8 || rel == 11u8
+        .Major => rel == 0u8 || rel == 2u8 || rel == 4u8 || rel == 5u8 || rel == 7u8 || rel == 9u8 || rel == 11u8
+        .Dorian => rel == 0u8 || rel == 2u8 || rel == 3u8 || rel == 5u8 || rel == 7u8 || rel == 9u8 || rel == 10u8
+        .Phrygian => rel == 0u8 || rel == 1u8 || rel == 3u8 || rel == 5u8 || rel == 7u8 || rel == 8u8 || rel == 10u8
+    }
+}
+
+pub fn file_basename(path: str) -> str {
+    let last_sep: i64 = -1
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == 47u8 || b == 92u8 {
+            last_sep = i.to_i64()
+        }
+    }
+    if last_sep >= 0 && (last_sep + 1).to_u64() < path.len() {
+        let start = (last_sep + 1).to_u64()
+        return path[start..path.len()].clone()
+    }
+    path.clone()
+}
+
+pub fn Project.new_empty() -> Project {
+    let p = Project { name: "New Requiem", bpm: 136.0, loop_end_beat: 16.0 }
+    let pat_id = p.alloc_id()
+    let clip_id = p.alloc_id()
+    let tr_id = p.alloc_id()
+    p.patterns.push(Pattern.new(pat_id, "Requiem Lead Pat", 16.0))
+    p.tracks.push(Track {
+        id: tr_id,
+        name: "Requiem Lead",
+        color: track_palette(0u64),
+        instrument: .Synth { params: SynthParams.preset_cyber_lead() },
+        clips: [PlaylistClip { id: clip_id, pattern_id: pat_id, start_beat: 0.0, length_beats: 16.0 }],
+    })
+    p
+}
+
+/// Built-in dark gothic synthwave starter beat (4 bars, 136 BPM, A minor) so Requiem always plays music out of the box!
+pub fn Project.default_starter_beat() -> Project {
+    let p = Project {
+        name: "Nocturne Starter Beat",
+        bpm: 136.0,
+        time_sig_num: 4u8,
+        time_sig_den: 4u8,
+        loop_enabled: true,
+        loop_start_beat: 0.0,
+        loop_end_beat: 16.0,
+        master_volume: 0.90,
+    }
+
+    // Track 1: Cyber Lead (A minor arpeggiated melody)
+    let lead_pat_id = p.alloc_id()
+    let lead_pat = Pattern.new(lead_pat_id, "Lead Motif", 16.0)
+    let lead_notes: [(u8, f64, f64, f32)] = [
+        (69u8, 0.0, 0.75, 0.88), (72u8, 1.0, 0.75, 0.84), (76u8, 2.0, 0.75, 0.92), (75u8, 3.0, 0.75, 0.80),
+        (72u8, 4.0, 0.75, 0.86), (69u8, 5.0, 0.75, 0.84), (67u8, 6.0, 1.50, 0.90),
+        (65u8, 8.0, 0.75, 0.86), (69u8, 9.0, 0.75, 0.84), (72u8, 10.0, 0.75, 0.90), (76u8, 11.0, 0.75, 0.94),
+        (79u8, 12.0, 1.25, 0.95), (76u8, 13.5, 0.50, 0.84), (72u8, 14.0, 1.75, 0.88),
+    ]
+    for ln in lead_notes {
+        let nid = p.alloc_id()
+        lead_pat.notes.push(Note { id: nid, pitch: ln.0, start_beat: ln.1, duration_beats: ln.2, velocity: ln.3 })
+    }
+    p.patterns.push(move lead_pat)
+    let lc = p.alloc_id()
+    let lt = p.alloc_id()
+    p.tracks.push(Track {
+        id: lt,
+        name: "Cyber Lead",
+        color: track_palette(0u64),
+        instrument: .Synth { params: SynthParams.preset_cyber_lead() },
+        volume: 0.78,
+        clips: [PlaylistClip { id: lc, pattern_id: lead_pat_id, start_beat: 0.0, length_beats: 16.0 }],
+    })
+
+    // Track 2: Cyber Bass (driving 8th-note dark bassline)
+    let bass_pat_id = p.alloc_id()
+    let bass_pat = Pattern.new(bass_pat_id, "Bass Pulse", 16.0)
+    let roots = [45u8, 45u8, 41u8, 43u8]
+    for bar in 0..4u64 {
+        let r = roots[bar]
+        for step in 0..8u64 {
+            let b = (bar.to_f64() * 4.0) + (step.to_f64() * 0.5)
+            let pitch = if step == 6u64 { r + 12u8 } else { r }
+            let vel: f32 = if step % 2u64 == 0u64 { 0.92 } else { 0.74 }
+            let nid = p.alloc_id()
+            bass_pat.notes.push(Note { id: nid, pitch, start_beat: b, duration_beats: 0.38, velocity: vel })
+        }
+    }
+    p.patterns.push(move bass_pat)
+    let bc = p.alloc_id()
+    let bt = p.alloc_id()
+    p.tracks.push(Track {
+        id: bt,
+        name: "Cyber Bass",
+        color: track_palette(1u64),
+        instrument: .Synth { params: SynthParams.preset_cyber_bass() },
+        volume: 0.80,
+        clips: [PlaylistClip { id: bc, pattern_id: bass_pat_id, start_beat: 0.0, length_beats: 16.0 }],
+    })
+
+    // Track 3: Cathedral Pad (dark sustained minor chords)
+    let pad_pat_id = p.alloc_id()
+    let pad_pat = Pattern.new(pad_pat_id, "Nocturne Pad", 16.0)
+    let chord_notes: [(u8, f64, f64)] = [
+        (57u8, 0.0, 8.0), (60u8, 0.0, 8.0), (64u8, 0.0, 8.0),
+        (53u8, 8.0, 4.0), (57u8, 8.0, 4.0), (60u8, 8.0, 4.0),
+        (55u8, 12.0, 4.0), (59u8, 12.0, 4.0), (62u8, 12.0, 4.0),
+    ]
+    for cn in chord_notes {
+        let nid = p.alloc_id()
+        pad_pat.notes.push(Note { id: nid, pitch: cn.0, start_beat: cn.1, duration_beats: cn.2, velocity: 0.62 })
+    }
+    p.patterns.push(move pad_pat)
+    let pc = p.alloc_id()
+    let pt = p.alloc_id()
+    p.tracks.push(Track {
+        id: pt,
+        name: "Nocturne Pad",
+        color: track_palette(2u64),
+        instrument: .Synth { params: SynthParams.preset_nocturne_pad() },
+        volume: 0.56,
+        clips: [PlaylistClip { id: pc, pattern_id: pad_pat_id, start_beat: 0.0, length_beats: 16.0 }],
+    })
+
+    // Track 4: Kick (4-on-the-floor)
+    let kick_pat_id = p.alloc_id()
+    let kick_pat = Pattern.new(kick_pat_id, "Kick Pat", 16.0)
+    for beat in 0..16u64 {
+        let nid = p.alloc_id()
+        kick_pat.notes.push(Note { id: nid, pitch: 60u8, start_beat: beat.to_f64(), duration_beats: 0.25, velocity: 0.96 })
+    }
+    p.patterns.push(move kick_pat)
+    let kc = p.alloc_id()
+    let kt = p.alloc_id()
+    p.tracks.push(Track {
+        id: kt,
+        name: "Kick",
+        color: track_palette(3u64),
+        instrument: .Sampler { params: SamplerParams.drum(.DanceKick, .None) },
+        volume: 0.88,
+        clips: [PlaylistClip { id: kc, pattern_id: kick_pat_id, start_beat: 0.0, length_beats: 16.0 }],
+    })
+
+    // Track 5: Snare (backbeat on 2 & 4)
+    let sn_pat_id = p.alloc_id()
+    let sn_pat = Pattern.new(sn_pat_id, "Snare Pat", 16.0)
+    for bar in 0..4u64 {
+        let n1 = p.alloc_id()
+        sn_pat.notes.push(Note { id: n1, pitch: 60u8, start_beat: bar.to_f64() * 4.0 + 1.0, duration_beats: 0.25, velocity: 0.90 })
+        let n2 = p.alloc_id()
+        sn_pat.notes.push(Note { id: n2, pitch: 60u8, start_beat: bar.to_f64() * 4.0 + 3.0, duration_beats: 0.25, velocity: 0.94 })
+    }
+    p.patterns.push(move sn_pat)
+    let sc = p.alloc_id()
+    let st = p.alloc_id()
+    p.tracks.push(Track {
+        id: st,
+        name: "Snare",
+        color: track_palette(4u64),
+        instrument: .Sampler { params: SamplerParams.drum(.PunchSnare, .None) },
+        volume: 0.78,
+        pan: 0.05,
+        clips: [PlaylistClip { id: sc, pattern_id: sn_pat_id, start_beat: 0.0, length_beats: 16.0 }],
+    })
+
+    // Track 6: Hi-Hat (driving 16th-note pulse)
+    let hat_pat_id = p.alloc_id()
+    let hat_pat = Pattern.new(hat_pat_id, "Hi-Hat Pat", 16.0)
+    for step in 0..32u64 {
+        let nid = p.alloc_id()
+        let vel: f32 = if step % 2u64 == 0u64 { 0.72 } else { 0.48 }
+        hat_pat.notes.push(Note { id: nid, pitch: 60u8, start_beat: step.to_f64() * 0.5, duration_beats: 0.125, velocity: vel })
+    }
+    p.patterns.push(move hat_pat)
+    let hc = p.alloc_id()
+    let ht = p.alloc_id()
+    p.tracks.push(Track {
+        id: ht,
+        name: "Hi-Hat",
+        color: track_palette(5u64),
+        instrument: .Sampler { params: SamplerParams.drum(.ClosedHat, .None) },
+        volume: 0.62,
+        pan: -0.10,
+        clips: [PlaylistClip { id: hc, pattern_id: hat_pat_id, start_beat: 0.0, length_beats: 16.0 }],
+    })
+
+    p
+}
+
+// ============================================================================
+// JSON Serialization & Deserialization (supports .requiem.json AND .prism.json!)
+// ============================================================================
+
+pub fn write_synth_json(mut w: std.json.Writer, s: SynthParams) {
+    w.begin_object()
+    w.field_str("preset_name", s.preset_name)
+    w.field_f32("timbre_morph", s.timbre_morph)
+    w.field_f32("even_odd", s.even_odd)
+    w.field_f32("harmonic_slope", s.harmonic_slope)
+    if s.resynth_profile is .Some(prof) {
+        w.key("resynth_profile")
+        w.begin_array()
+        for v in prof {
+            w.f32(v)
+        }
+        w.end_array()
+    } else {
+        w.field_null("resynth_profile")
+    }
+    w.field_f32("resynth_mix", s.resynth_mix)
+    if s.resynth_source is .Some(src) {
+        w.field_str("resynth_source", src)
+    } else {
+        w.field_null("resynth_source")
+    }
+    w.field_f32("prism", s.prism)
+    w.field_f32("harmonizer", s.harmonizer)
+    w.field_f32("pluck", s.pluck)
+    w.field_f32("filter_cutoff", s.filter_cutoff)
+    w.field_f32("filter_resonance", s.filter_resonance)
+    w.field_f32("filter_env_amt", s.filter_env_amt)
+    w.field_f32("filter_decay", s.filter_decay)
+    w.field_f32("phaser_mix", s.phaser_mix)
+    w.field_f32("phaser_rate", s.phaser_rate)
+    w.field_f32("phaser_width", s.phaser_width)
+    w.field_u64("unison_voices", s.unison_voices.to_u64())
+    w.field_f32("unison_detune", s.unison_detune)
+    w.field_f32("unison_pan", s.unison_pan)
+    w.field_f32("attack", s.attack)
+    w.field_f32("decay", s.decay)
+    w.field_f32("sustain", s.sustain)
+    w.field_f32("release", s.release)
+    w.field_f32("drive", s.drive)
+    w.field_f32("chorus_mix", s.chorus_mix)
+    w.field_f32("reverb_mix", s.reverb_mix)
+    w.end_object()
+}
+
+pub fn encode_synth_json(s: SynthParams) -> str {
+    let w = std.json.Writer.new()
+    write_synth_json(mut w, s)
+    w.finish()
+}
+
+pub fn encode_project_json(p: Project) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("name", p.name)
+    w.field_f64("bpm", p.bpm)
+    w.field_u64("time_sig_num", p.time_sig_num.to_u64())
+    w.field_u64("time_sig_den", p.time_sig_den.to_u64())
+    w.field_bool("loop_enabled", p.loop_enabled)
+    w.field_f64("loop_start_beat", p.loop_start_beat)
+    w.field_f64("loop_end_beat", p.loop_end_beat)
+    w.field_f32("master_volume", p.master_volume)
+    w.field_u64("next_id", p.next_id)
+
+    w.key("tracks")
+    w.begin_array()
+    for tr in p.tracks {
+        w.begin_object()
+        w.field_u64("id", tr.id)
+        w.field_str("name", tr.name)
+        w.key("color")
+        w.begin_array()
+        w.u64(tr.color.r.to_u64())
+        w.u64(tr.color.g.to_u64())
+        w.u64(tr.color.b.to_u64())
+        w.end_array()
+
+        w.key("instrument")
+        w.begin_object()
+        match tr.instrument {
+            .Synth { params } => {
+                w.key("RequiemSynth")
+                write_synth_json(mut w, params)
+            }
+            .Sampler { params } => {
+                w.key("Sampler")
+                w.begin_object()
+                if params.sample_path is .Some(sp) {
+                    w.field_str("sample_path", sp)
+                } else {
+                    w.field_null("sample_path")
+                }
+                w.field_str("builtin_drum", params.builtin_drum.to_key())
+                w.field_u64("root_note", params.root_note.to_u64())
+                w.field_bool("one_shot", params.one_shot)
+                w.field_f32("gain", params.gain)
+                w.field_f32("pitch_semitones", params.pitch_semitones)
+                w.field_f32("decay", params.decay)
+                w.end_object()
+            }
+            .Vst { params } => {
+                w.key("VstPlugin")
+                w.begin_object()
+                w.field_str("plugin_name", params.plugin_name)
+                w.field_str("plugin_path", params.plugin_path)
+                if params.kit_path is .Some(kp) {
+                    w.field_str("kit_path", kp)
+                } else {
+                    w.field_null("kit_path")
+                }
+                let bm = match params.backend_mode {
+                    .NativeVst => "NativeVst"
+                    .PortableKit => "PortableKit"
+                }
+                w.field_str("backend_mode", bm)
+                w.field_bool("is_drum_kit", params.is_drum_kit)
+                w.end_object()
+            }
+        }
+        w.end_object()
+
+        w.field_f32("volume", tr.volume)
+        w.field_f32("pan", tr.pan)
+        w.field_bool("mute", tr.mute)
+        w.field_bool("solo", tr.solo)
+
+        w.key("fx")
+        w.begin_object()
+        w.field_f32("multiband_punch", tr.fx.multiband_punch)
+        w.field_f32("low_punch_db", tr.fx.low_punch_db)
+        w.field_f32("high_air_db", tr.fx.high_air_db)
+        w.field_f32("reverb_mix", tr.fx.reverb_mix)
+        w.end_object()
+
+        w.key("clips")
+        w.begin_array()
+        for cl in tr.clips {
+            w.begin_object()
+            w.field_u64("id", cl.id)
+            w.field_u64("pattern_id", cl.pattern_id)
+            w.field_f64("start_beat", cl.start_beat)
+            w.field_f64("length_beats", cl.length_beats)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("patterns")
+    w.begin_array()
+    for pat in p.patterns {
+        w.begin_object()
+        w.field_u64("id", pat.id)
+        w.field_str("name", pat.name)
+        w.field_f64("length_beats", pat.length_beats)
+        w.key("notes")
+        w.begin_array()
+        for n in pat.notes {
+            w.begin_object()
+            w.field_u64("id", n.id)
+            w.field_u64("pitch", n.pitch.to_u64())
+            w.field_f64("start_beat", n.start_beat)
+            w.field_f64("duration_beats", n.duration_beats)
+            w.field_f32("velocity", n.velocity)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+
+    w.end_object()
+    w.finish()
+}
+
+priv fn j_f64(v: std.json.Value, key: str, fb: f64) -> f64 {
+    if v.get_view(key) is .Some(sub) {
+        if sub.as_f64() is .Some(x) {
+            return x
+        }
+        if sub.as_i64() is .Some(x) {
+            return x.to_f64()
+        }
+        if sub.as_u64() is .Some(x) {
+            return x.to_f64()
+        }
+    }
+    fb
+}
+
+priv fn j_f32(v: std.json.Value, key: str, fb: f32) -> f32 {
+    j_f64(v, key, fb.to_f64()).to_f32()
+}
+
+priv fn j_u64(v: std.json.Value, key: str, fb: u64) -> u64 {
+    if v.get_view(key) is .Some(sub) {
+        if sub.as_u64() is .Some(x) {
+            return x
+        }
+        if sub.as_i64() is .Some(x) {
+            if x >= 0 {
+                return x.to_u64()
+            }
+        }
+        if sub.as_f64() is .Some(x) {
+            if x >= 0.0 {
+                return x.to_u64()
+            }
+        }
+    }
+    fb
+}
+
+priv fn j_bool(v: std.json.Value, key: str, fb: bool) -> bool {
+    if v.get_view(key) is .Some(sub) {
+        if sub.as_bool() is .Some(x) {
+            return x
+        }
+    }
+    fb
+}
+
+priv fn j_str(v: std.json.Value, key: str, fb: str) -> str {
+    if v.get_view(key) is .Some(sub) {
+        if sub.as_str() is .Some(s) {
+            return move s
+        }
+    }
+    fb.clone()
+}
+
+priv fn j_opt_str(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(sub) {
+        if sub.as_str() is .Some(s) {
+            return .Some(move s)
+        }
+    }
+    .None
+}
+
+pub fn decode_synth_value(v: std.json.Value) -> SynthParams {
+    let profile: Option<Vec<f32>> = .None
+    if v.get_view("resynth_profile") is .Some(arr) {
+        if arr.is_array() && arr.len() > 0u64 {
+            let prof: Vec<f32> = []
+            for i in 0..arr.len() {
+                if arr.at_view(i) is .Some(el) {
+                    let x = el.as_f64() ?? 0.0
+                    prof.push(x.to_f32())
+                }
+            }
+            profile = .Some(move prof)
+        }
+    }
+    SynthParams {
+        preset_name: j_str(v, "preset_name", "Requiem Lead"),
+        timbre_morph: j_f32(v, "timbre_morph", 0.15),
+        even_odd: j_f32(v, "even_odd", -0.10),
+        harmonic_slope: j_f32(v, "harmonic_slope", 0.92),
+        resynth_profile: move profile,
+        resynth_mix: j_f32(v, "resynth_mix", 0.0),
+        resynth_source: j_opt_str(v, "resynth_source"),
+        prism: j_f32(v, "prism", 0.0),
+        harmonizer: j_f32(v, "harmonizer", 0.0),
+        pluck: j_f32(v, "pluck", 0.0),
+        filter_cutoff: j_f32(v, "filter_cutoff", 3200.0),
+        filter_resonance: j_f32(v, "filter_resonance", 0.30),
+        filter_env_amt: j_f32(v, "filter_env_amt", 1.5),
+        filter_decay: j_f32(v, "filter_decay", 0.25),
+        phaser_mix: j_f32(v, "phaser_mix", 0.0),
+        phaser_rate: j_f32(v, "phaser_rate", 0.35),
+        phaser_width: j_f32(v, "phaser_width", 2.0),
+        unison_voices: std.num.clamp(j_u64(v, "unison_voices", 1u64), 1u64, 7u64).to_u8(),
+        unison_detune: j_f32(v, "unison_detune", 12.0),
+        unison_pan: j_f32(v, "unison_pan", 0.60),
+        attack: j_f32(v, "attack", 0.008),
+        decay: j_f32(v, "decay", 0.20),
+        sustain: j_f32(v, "sustain", 0.80),
+        release: j_f32(v, "release", 0.12),
+        drive: j_f32(v, "drive", 0.10),
+        chorus_mix: j_f32(v, "chorus_mix", 0.10),
+        reverb_mix: j_f32(v, "reverb_mix", 0.08),
+    }
+}
+
+pub fn decode_synth_json(text: str) -> SynthParams fails { std.json.Bad } {
+    let val = std.json.Value.parse(text)?
+    decode_synth_value(val)
+}
+
+pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
+    let root = std.json.Value.parse(text)?
+    let p = Project {
+        name: j_str(root, "name", "Loaded Requiem"),
+        bpm: std.f64.clamp(j_f64(root, "bpm", 136.0), 20.0, 400.0),
+        time_sig_num: std.num.clamp(j_u64(root, "time_sig_num", 4u64), 1u64, 16u64).to_u8(),
+        time_sig_den: std.num.clamp(j_u64(root, "time_sig_den", 4u64), 1u64, 16u64).to_u8(),
+        loop_enabled: j_bool(root, "loop_enabled", true),
+        loop_start_beat: j_f64(root, "loop_start_beat", 0.0),
+        loop_end_beat: std.f64.max(j_f64(root, "loop_end_beat", 16.0), 4.0),
+        master_volume: j_f32(root, "master_volume", 0.90),
+        next_id: std.num.max(j_u64(root, "next_id", 1u64), 1u64),
+    }
+
+    if root.get_view("tracks") is .Some(tarr) {
+        for i in 0..tarr.len() {
+            if tarr.at_view(i) is .Some(tv) {
+                let col = track_palette(i)
+                if tv.get_view("color") is .Some(carr) {
+                    if carr.len() >= 3u64 {
+                        let r = if carr.at_view(0u64) is .Some(c0) { (c0.as_u64() ?? col.r.to_u64()).to_u8() } else { col.r }
+                        let g = if carr.at_view(1u64) is .Some(c1) { (c1.as_u64() ?? col.g.to_u64()).to_u8() } else { col.g }
+                        let b = if carr.at_view(2u64) is .Some(c2) { (c2.as_u64() ?? col.b.to_u64()).to_u8() } else { col.b }
+                        col = Rgb { r, g, b }
+                    }
+                }
+
+                let inst = Instrument.Synth { params: SynthParams.preset_cyber_lead() }
+                if tv.get_view("instrument") is .Some(iv) {
+                    if iv.get_view("RequiemSynth") is .Some(sv) {
+                        inst = .Synth { params: decode_synth_value(sv) }
+                    } else if iv.get_view("PrismSynth") is .Some(sv) {
+                        inst = .Synth { params: decode_synth_value(sv) }
+                    } else if iv.get_view("Sampler") is .Some(smv) {
+                        let dkey = j_str(smv, "builtin_drum", "DanceKick")
+                        inst = .Sampler {
+                            params: SamplerParams {
+                                sample_path: j_opt_str(smv, "sample_path"),
+                                builtin_drum: BuiltinDrum.from_key(dkey),
+                                root_note: std.num.clamp(j_u64(smv, "root_note", 60u64), 0u64, 127u64).to_u8(),
+                                one_shot: j_bool(smv, "one_shot", true),
+                                gain: j_f32(smv, "gain", 1.0),
+                                pitch_semitones: j_f32(smv, "pitch_semitones", 0.0),
+                                decay: j_f32(smv, "decay", 0.45),
+                            },
+                        }
+                    } else if iv.get_view("VstPlugin") is .Some(vv) {
+                        let bm_str = j_str(vv, "backend_mode", "NativeVst")
+                        let bm = if bm_str == "PortableKit" { VstBackendMode.PortableKit } else { VstBackendMode.NativeVst }
+                        inst = .Vst {
+                            params: VstPluginParams {
+                                plugin_name: j_str(vv, "plugin_name", "VST"),
+                                plugin_path: j_str(vv, "plugin_path", ""),
+                                kit_path: j_opt_str(vv, "kit_path"),
+                                backend_mode: bm,
+                                is_drum_kit: j_bool(vv, "is_drum_kit", false),
+                                state_bytes: .None,
+                            },
+                        }
+                    }
+                }
+
+                let fx = TrackFxParams {}
+                if tv.get_view("fx") is .Some(fv) {
+                    fx = TrackFxParams {
+                        multiband_punch: j_f32(fv, "multiband_punch", 0.0),
+                        low_punch_db: j_f32(fv, "low_punch_db", 0.0),
+                        high_air_db: j_f32(fv, "high_air_db", 0.0),
+                        reverb_mix: j_f32(fv, "reverb_mix", 0.0),
+                    }
+                }
+
+                let clips: Vec<PlaylistClip> = []
+                if tv.get_view("clips") is .Some(clarr) {
+                    for ci in 0..clarr.len() {
+                        if clarr.at_view(ci) is .Some(cv) {
+                            clips.push(PlaylistClip {
+                                id: j_u64(cv, "id", p.alloc_id()),
+                                pattern_id: j_u64(cv, "pattern_id", 1u64),
+                                start_beat: j_f64(cv, "start_beat", 0.0),
+                                length_beats: std.f64.max(j_f64(cv, "length_beats", 4.0), 0.25),
+                            })
+                        }
+                    }
+                }
+
+                p.tracks.push(Track {
+                    id: j_u64(tv, "id", p.alloc_id()),
+                    name: j_str(tv, "name", "Track ${i + 1u64}"),
+                    color: col,
+                    instrument: move inst,
+                    volume: j_f32(tv, "volume", 0.80),
+                    pan: j_f32(tv, "pan", 0.0),
+                    mute: j_bool(tv, "mute", false),
+                    solo: j_bool(tv, "solo", false),
+                    fx,
+                    clips: move clips,
+                })
+            }
+        }
+    }
+
+    if root.get_view("patterns") is .Some(parr) {
+        for i in 0..parr.len() {
+            if parr.at_view(i) is .Some(pv) {
+                let notes: Vec<Note> = []
+                if pv.get_view("notes") is .Some(narr) {
+                    for ni in 0..narr.len() {
+                        if narr.at_view(ni) is .Some(nv) {
+                            notes.push(Note {
+                                id: j_u64(nv, "id", p.alloc_id()),
+                                pitch: std.num.clamp(j_u64(nv, "pitch", 60u64), 0u64, 127u64).to_u8(),
+                                start_beat: std.f64.max(j_f64(nv, "start_beat", 0.0), 0.0),
+                                duration_beats: std.f64.max(j_f64(nv, "duration_beats", 0.25), 0.0625),
+                                velocity: std.f32.clamp(j_f32(nv, "velocity", 0.8), 0.05, 1.0),
+                            })
+                        }
+                    }
+                }
+                p.patterns.push(Pattern {
+                    id: j_u64(pv, "id", p.alloc_id()),
+                    name: j_str(pv, "name", "Pattern ${i + 1u64}"),
+                    length_beats: std.f64.max(j_f64(pv, "length_beats", 16.0), 1.0),
+                    notes: move notes,
+                })
+            }
+        }
+    }
+
+    if p.tracks.is_empty() {
+        return Project.new_empty()
+    }
+    p
+}

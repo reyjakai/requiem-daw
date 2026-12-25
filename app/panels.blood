@@ -1,0 +1,728 @@
+namespace requiem_app
+
+// ============================================================================
+// 1. UNIFIED 42px STUDIO HEADER BAR (Logo, Menus, Transport, LCD, Toggles)
+// ============================================================================
+
+pub fn draw_header(s: DawState, mut v: ui.View<Msg>) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(c_base()),
+        border: .Some(c_border()),
+        border_w: 1.0,
+        pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 },
+    })
+    let menu_st = v.style(ui.Style {
+        bg: .Some(c_base()),
+        hover_bg: .Some(c_raised()),
+        color: .Some(c_text_sec()),
+        hover_color: .Some(c_text_pri()),
+        font: f_body(),
+        pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0 },
+        radius: 4.0,
+    })
+    let menu_act_st = v.style(ui.Style {
+        bg: .Some(c_crimson_bg()),
+        border: .Some(c_crimson()),
+        border_w: 1.0,
+        color: .Some(c_text_pri()),
+        font: f_body(),
+        pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0 },
+        radius: 4.0,
+    })
+    let lcd_st = v.style(ui.Style {
+        bg: .Some(c_well()),
+        border: .Some(c_border()),
+        border_w: 1.0,
+        radius: 5.0,
+        pad: ui.Insets { left: 10.0, top: 3.0, right: 10.0, bottom: 3.0 },
+    })
+    let step_st = v.style(ui.Style {
+        bg: .Some(c_raised()),
+        hover_bg: .Some(c_hover()),
+        color: .Some(c_text_sec()),
+        font: f_micro_mono(),
+        pad: ui.Insets { left: 5.0, top: 2.0, right: 5.0, bottom: 2.0 },
+        radius: 3.0,
+    })
+    let dim_st = v.style(ui.Style { color: .Some(c_text_dim()), font: f_micro() })
+    let mono_st = v.style(ui.Style { color: .Some(c_text_pri()), font: f_mono() })
+    let lcd_txt_st = v.style(ui.Style { color: .Some(c_emerald()), font: f_lcd() })
+
+    v.row("header", ui.Box { w: .Fill, h: .Fixed { pt: 42.0 }, align: .Center, justify: .SpaceBetween, style: bar_st }) { mut v =>
+        // Left: Brand Emblem + Menus + Transport + Tempo + LCD
+        v.row("hdr_left", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            // Requiem Crimson Brand Mark
+            v.row("brand", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                v.canvas_static("logo_mark", ui.Size { w: 16.0, h: 16.0 }) { mut c =>
+                    // Diamond blood-drop / gothic crest
+                    c.tri_solid(ui.canvas.Pt.new(8.0, 1.0), ui.canvas.Pt.new(14.0, 9.0), ui.canvas.Pt.new(8.0, 15.0), c_crimson(), 0u32)
+                    c.tri_solid(ui.canvas.Pt.new(8.0, 1.0), ui.canvas.Pt.new(8.0, 15.0), ui.canvas.Pt.new(2.0, 9.0), c_crimson_hi(), 0u32)
+                }
+                let br_st = v.style(ui.Style { color: .Some(c_text_pri()), font: f_brand() })
+                let sub_st = v.style(ui.Style { color: .Some(c_crimson_hi()), font: f_brand() })
+                v.text("brand_a", "REQUIEM", br_st)
+                v.text("brand_b", "DAW", sub_st)
+            }
+
+            // Menus
+            v.button_styled("m_file", "File", if s.open_menu == .File { menu_act_st } else { menu_st }, .SetMenu { menu: .File })
+            v.button_styled("m_add", "Add", if s.open_menu == .Add { menu_act_st } else { menu_st }, .SetMenu { menu: .Add })
+            v.button_styled("m_view", "View", if s.open_menu == .View { menu_act_st } else { menu_st }, .SetMenu { menu: .View })
+
+            // Transport Cluster
+            v.row("transport", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                draw_transport_play_btn(mut v, s.core.playing, .TogglePlay)
+                draw_transport_stop_btn(mut v, .StopRewind)
+                draw_transport_loop_btn(mut v, s.core.project.loop_enabled, .ToggleLoop)
+            }
+
+            // Bars & BPM Steppers
+            let bars_n = std.f64.round(s.core.project.loop_end_beat / 4.0).to_u64()
+            v.row("bars_grp", ui.Box { w: .Hug, align: .Center, gap: 4.0, style: lcd_st }) { mut v =>
+                v.button_styled("bars_m", "-", step_st, .AdjustBars { delta: -4.0 })
+                v.text("bars_v", "${bars_n} bars", mono_st)
+                v.button_styled("bars_p", "+", step_st, .AdjustBars { delta: 4.0 })
+            }
+
+            v.row("bpm_grp", ui.Box { w: .Hug, align: .Center, gap: 4.0, style: lcd_st }) { mut v =>
+                v.text("bpm_l", "BPM", dim_st)
+                v.button_styled("bpm_m", "-", step_st, .AdjustBpm { delta: -1.0 })
+                v.text("bpm_v", fmt_f1(s.core.project.bpm.to_f32()), mono_st)
+                v.button_styled("bpm_p", "+", step_st, .AdjustBpm { delta: 1.0 })
+            }
+
+            // Hardware Position LCD + Mini Master VU
+            v.row("lcd_box", ui.Box { w: .Hug, align: .Center, gap: 10.0, style: lcd_st }) { mut v =>
+                v.text("lcd_time", fmt_lcd(s.core.playhead_beat), lcd_txt_st)
+                draw_mini_vu_h(mut v, "hdr_vu", 66.0, 12.0, s.core.master_peak_l, s.core.master_peak_r)
+            }
+
+            // Song / Pattern Mode
+            let mode_lbl = if s.core.pattern_mode { "PAT" } else { "SONG" }
+            draw_pill(mut v, "mode_tog", mode_lbl, s.core.pattern_mode, c_amber(), .TogglePatternMode)
+        }
+
+        // Right: Follow & Panel Toggles
+        v.row("hdr_right", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+            draw_pill(mut v, "tog_follow", "Follow", s.follow_playhead, c_crimson(), .ToggleFollow)
+            draw_pill(mut v, "tog_rack", "Synth Rack", s.show_synth_rack, c_crimson(), .ToggleSynthRack)
+            draw_pill(mut v, "tog_mix", "Mixer", s.show_mixer, c_crimson(), .ToggleMixer)
+            draw_pill(mut v, "tog_pl", "Playlist", s.show_playlist, c_crimson(), .TogglePlaylist)
+            draw_pill(mut v, "tog_br", "Browser", s.show_browser, c_crimson(), .ToggleBrowser)
+            draw_pill(mut v, "tog_insp", "Inspector", s.show_inspector, c_crimson(), .ToggleInspector)
+        }
+    }
+}
+
+/// Dropdown Menu Strip (rendered right under header when File / Add / View is active).
+pub fn draw_open_menu(s: DawState, mut v: ui.View<Msg>) {
+    if s.open_menu == .None {
+        return
+    }
+    let strip_st = v.style(ui.Style {
+        bg: .Some(c_panel()),
+        border: .Some(c_crimson_dim()),
+        border_w: 1.0,
+        pad: ui.Insets { left: 16.0, top: 5.0, right: 16.0, bottom: 5.0 },
+    })
+    v.row("menu_strip", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, gap: 6.0, style: strip_st }) { mut v =>
+        match s.open_menu {
+            .File => {
+                draw_pill(mut v, "f_new", "New Project", false, c_crimson(), .NewProject)
+                draw_pill(mut v, "f_open", "Open Project / FLP / MIDI...", false, c_crimson(), .OpenFile)
+                draw_pill(mut v, "f_save", "Save Project (.requiem.json)...", false, c_crimson(), .SaveProject)
+                draw_pill(mut v, "f_flp", "Import FL Studio (.flp)...", false, c_crimson(), .ImportFlp)
+                draw_pill(mut v, "f_mid", "Export MIDI (.mid)...", false, c_crimson(), .ExportMidi)
+                draw_pill(mut v, "f_wav", "Export Stereo WAV (.wav)...", true, c_crimson(), .ExportWav)
+                draw_pill(mut v, "f_cyber", "Load Cyberspace Demo", false, c_crimson(), .LoadCyberspace)
+                draw_pill(mut v, "f_close", "Close", false, c_crimson(), .SetMenu { menu: .None })
+            }
+            .Add => {
+                draw_pill(mut v, "a_synth", "+ RequiemSynth Track", false, c_crimson(), .AddSynthTrack { preset_idx: 0u64 })
+                draw_pill(mut v, "a_bass", "+ Cyber Bass Track", false, c_crimson(), .AddSynthTrack { preset_idx: 1u64 })
+                draw_pill(mut v, "a_pad", "+ Nocturne Pad Track", false, c_crimson(), .AddSynthTrack { preset_idx: 5u64 })
+                draw_pill(mut v, "a_bell", "+ Cathedral Bell Track", false, c_crimson(), .AddSynthTrack { preset_idx: 7u64 })
+                draw_pill(mut v, "a_kick", "+ Dance Kick", false, c_crimson(), .AddDrumTrack { drum: .DanceKick })
+                draw_pill(mut v, "a_snare", "+ Punch Snare", false, c_crimson(), .AddDrumTrack { drum: .PunchSnare })
+                draw_pill(mut v, "a_hat", "+ Closed Hat", false, c_crimson(), .AddDrumTrack { drum: .ClosedHat })
+                draw_pill(mut v, "a_vst", "+ VST2/VST3 Track", false, c_crimson(), .AddVstTrack)
+            }
+            .View => {
+                draw_pill(mut v, "v_br", "Toggle Browser", s.show_browser, c_crimson(), .ToggleBrowser)
+                draw_pill(mut v, "v_pl", "Toggle Playlist", s.show_playlist, c_crimson(), .TogglePlaylist)
+                draw_pill(mut v, "v_mx", "Toggle Mixer", s.show_mixer, c_crimson(), .ToggleMixer)
+                draw_pill(mut v, "v_in", "Toggle Inspector", s.show_inspector, c_crimson(), .ToggleInspector)
+                draw_pill(mut v, "v_rk", "Toggle Synth Rack", s.show_synth_rack, c_crimson(), .ToggleSynthRack)
+            }
+            .None => {}
+        }
+    }
+}
+
+// ============================================================================
+// 2. TRACKS COLUMN (Spacious Cards, Color Stripe, Working GUI / M / S / X)
+// ============================================================================
+
+pub fn draw_tracks_column(s: DawState, mut v: ui.View<Msg>) {
+    let col_st = v.style(ui.Style {
+        bg: .Some(c_base()),
+        border: .Some(c_border()),
+        border_w: 1.0,
+        pad: ui.Insets { left: 8.0, top: 8.0, right: 8.0, bottom: 8.0 },
+        clip_children: true,
+    })
+    let hdr_st = v.style(ui.Style { color: .Some(c_text_sec()), font: f_heading() })
+    let sub_st = v.style(ui.Style { color: .Some(c_text_dim()), font: f_micro() })
+    let pan_st = v.style(ui.Style { color: .Some(c_text_sec()), font: f_micro_mono() })
+
+    v.col("tracks_col", ui.Box { w: .Fixed { pt: 224.0 }, h: .Fill, gap: 6.0, style: col_st }) { mut v =>
+        v.row("tr_hdr", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("tr_ttl", "TRACKS", hdr_st)
+            v.row("tr_adds", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
+                draw_pill(mut v, "add_sy", "+Synth", false, c_crimson(), .AddSynthTrack { preset_idx: 0u64 })
+                draw_pill(mut v, "add_dr", "+Drum", false, c_crimson(), .AddDrumTrack { drum: .DanceKick })
+                draw_pill(mut v, "add_vs", "+VST", false, c_crimson(), .AddVstTrack)
+            }
+        }
+
+        v.scroll("tr_scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+            for ti in 0..s.core.project.tracks.len() {
+                let tr = s.core.project.tracks[ti]
+                let is_sel = ti == s.selected_track
+                let card_st = v.style(ui.Style {
+                    bg: .Some(if is_sel { c_card_sel() } else { c_card() }),
+                    hover_bg: .Some(c_raised()),
+                    border: .Some(if is_sel { c_crimson() } else { c_border() }),
+                    border_w: 1.0,
+                    radius: 5.0,
+                    pad: ui.Insets { left: 8.0, top: 7.0, right: 8.0, bottom: 7.0 },
+                })
+                let name_st = v.style(ui.Style {
+                    color: .Some(if tr.mute { c_text_dim() } else { c_text_pri() }),
+                    font: f_body(),
+                })
+                let m_st = v.style(ui.Style {
+                    bg: .Some(if tr.mute { c_crimson() } else { c_raised() }),
+                    hover_bg: .Some(c_hover()),
+                    border: .Some(if tr.mute { c_crimson_hi() } else { c_border() }),
+                    border_w: 1.0,
+                    color: .Some(if tr.mute { c_text_pri() } else { c_text_sec() }),
+                    font: f_micro(),
+                    pad: ui.Insets { left: 5.0, top: 2.0, right: 5.0, bottom: 2.0 },
+                    radius: 3.0,
+                })
+                let s_st = v.style(ui.Style {
+                    bg: .Some(if tr.solo { c_amber() } else { c_raised() }),
+                    hover_bg: .Some(c_hover()),
+                    border: .Some(if tr.solo { c_amber() } else { c_border() }),
+                    border_w: 1.0,
+                    color: .Some(if tr.solo { c_well() } else { c_text_sec() }),
+                    font: f_micro(),
+                    pad: ui.Insets { left: 5.0, top: 2.0, right: 5.0, bottom: 2.0 },
+                    radius: 3.0,
+                })
+                let gui_st = v.style(ui.Style {
+                    bg: .Some(c_crimson_bg()),
+                    hover_bg: .Some(c_crimson_dim()),
+                    border: .Some(c_crimson()),
+                    border_w: 1.0,
+                    color: .Some(c_text_pri()),
+                    font: f_micro(),
+                    pad: ui.Insets { left: 5.0, top: 2.0, right: 5.0, bottom: 2.0 },
+                    radius: 3.0,
+                })
+                let x_st = v.style(ui.Style {
+                    bg: .Some(c_panel()),
+                    hover_bg: .Some(c_crimson_bg()),
+                    color: .Some(c_text_dim()),
+                    hover_color: .Some(c_text_pri()),
+                    font: f_micro(),
+                    pad: ui.Insets { left: 4.0, top: 2.0, right: 4.0, bottom: 2.0 },
+                    radius: 3.0,
+                })
+
+                v.col_ix(ti, ui.Box { gap: 5.0, style: card_st }) { mut v =>
+                    // Top row: Color Swatch + Track Name + GUI / M / S / X
+                    v.row("tr_r1", ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
+                        v.row("tr_id", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                            let sw_st = v.style(ui.Style { bg: .Some(rgb_color(tr.color, 1.0)), radius: 2.0 })
+                            v.rect("sw", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fixed { pt: 16.0 }, style: sw_st })
+                            v.text("nm", tr.name, name_st)
+                            v.on_click(.SelectTrack { idx: ti })
+                        }
+                        v.row("tr_btns", ui.Box { w: .Hug, align: .Center, gap: 3.0 }) { mut v =>
+                            let has_gui = match tr.instrument {
+                                .Synth { .. } => true
+                                .Vst { .. } => true
+                                .Sampler { .. } => false
+                            }
+                            if has_gui {
+                                v.button_styled("gui", "GUI", gui_st, .OpenTrackGui { idx: ti })
+                            }
+                            v.button_styled("m", "M", m_st, .ToggleMute { idx: ti })
+                            v.button_styled("s", "S", s_st, .ToggleSolo { idx: ti })
+                            v.button_styled("x", "x", x_st, .DeleteTrack { idx: ti })
+                        }
+                    }
+
+                    // Bottom row: Instrument Label + Volume Slider + Pan Readout
+                    v.row("tr_r2", ui.Box { align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
+                        v.text("inst", tr.instrument.short_label(), sub_st)
+                        draw_h_slider(mut v, "vol", 76.0, tr.volume / 1.25, rgb_color(tr.color, 0.92)) { v_norm =>
+                            Msg.SetTrackVolume { idx: ti, norm: v_norm }
+                        }
+                        v.text("pan", fmt_f2(tr.pan), pan_st)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 3. RIGHT INSPECTOR PANEL (Synth Quick Rack / Sampler Drums / VST Host)
+// ============================================================================
+
+priv fn draw_param_row(mut v: ui.View<Msg>, key: str, label: str, val_str: str, norm: f32, accent: ui.Color, param: SynthParamId) {
+    let lbl_st = v.style(ui.Style { color: .Some(c_text_sec()), font: f_micro() })
+    let val_st = v.style(ui.Style { color: .Some(c_text_dim()), font: f_micro_mono() })
+    v.row(key, ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
+        v.text("l", label, lbl_st)
+        v.row("r", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+            draw_h_slider(mut v, "sl", 96.0, norm, accent) { vn => Msg.SetSynthParam { param, norm: vn } }
+            v.text("v", val_str, val_st)
+        }
+    }
+}
+
+pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
+    let col_st = v.style(ui.Style {
+        bg: .Some(c_base()),
+        border: .Some(c_border()),
+        border_w: 1.0,
+        pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0 },
+        clip_children: true,
+    })
+    let hdr_st = v.style(ui.Style { color: .Some(c_text_pri()), font: f_heading() })
+    let sec_st = v.style(ui.Style { color: .Some(c_crimson_hi()), font: f_micro() })
+    let dim_st = v.style(ui.Style { color: .Some(c_text_dim()), font: f_micro() })
+
+    v.col("inspector", ui.Box { w: .Fixed { pt: 268.0 }, h: .Fill, gap: 8.0, style: col_st }) { mut v =>
+        if s.selected_track >= s.core.project.tracks.len() {
+            v.text("no_tr", "No track selected", dim_st)
+        } else {
+            let tr = s.core.project.tracks[s.selected_track]
+            v.text("insp_tr", tr.name, hdr_st)
+
+            v.scroll("insp_scroll", ui.Box { w: .Fill, h: .Fill, gap: 7.0 }) { mut v =>
+                match tr.instrument {
+                    .Synth { params } => {
+                        v.text("sy_tag", "REQUIEM SYNTH  -  64-PARTIAL ADDITIVE", sec_st)
+                        draw_pill(mut v, "open_rack_btn", "Open Synth Rack (Knobs & Levers)", true, c_crimson(), .ToggleSynthRack)
+
+                        let spec = requiem_dsp.compute_preview_spectrum(params, s.phaser_ui_phase)
+                        draw_spectrum_graph(mut v, "insp_spec", 244.0, 56.0, spec.view_of())
+
+                        v.row("pr_btns", ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
+                            v.text("pr_cur", params.preset_name, dim_st)
+                            draw_pill(mut v, "save_pr", "Save Preset", false, c_crimson(), .SaveCurrentPreset)
+                        }
+
+                        v.text("s_timbre", "TIMBRE & RESYNTHESIS", sec_st)
+                        draw_param_row(mut v, "p_tm", "Saw -> Sqr", fmt_f2(params.timbre_morph), params.timbre_morph, c_crimson_hi(), .TimbreMorph)
+                        draw_param_row(mut v, "p_eo", "Even / Odd", fmt_f2(params.even_odd), (params.even_odd + 1.0) * 0.5, c_amber(), .EvenOdd)
+                        draw_param_row(mut v, "p_sl", "Slope", fmt_f2(params.harmonic_slope), (params.harmonic_slope - 0.4) / 2.2, c_amber(), .HarmonicSlope)
+                        draw_pill(mut v, "wav_resynth", "Load WAV Resynth...", false, c_crimson(), .LoadWavResynth)
+
+                        v.text("s_shapers", "SPECTRAL SHAPERS", sec_st)
+                        draw_param_row(mut v, "p_pr", "Prism", fmt_f2(params.prism), (params.prism + 1.0) * 0.5, c_crimson_hi(), .Prism)
+                        draw_param_row(mut v, "p_hm", "Harmonizer", fmt_f2(params.harmonizer), params.harmonizer, c_crimson_hi(), .Harmonizer)
+                        draw_param_row(mut v, "p_pl", "Pluck", fmt_f2(params.pluck), params.pluck, c_amber(), .Pluck)
+
+                        v.text("s_filt", "SPECTRAL FILTER", sec_st)
+                        let cut_norm = std.f32.clamp(std.f32.log2(std.f32.max(params.filter_cutoff, 80.0) / 80.0) / 7.8, 0.0, 1.0)
+                        draw_param_row(mut v, "p_fc", "Cutoff Hz", "${params.filter_cutoff.to_u64()}", cut_norm, c_emerald(), .FilterCutoff)
+                        draw_param_row(mut v, "p_fr", "Resonance", fmt_f2(params.filter_resonance), params.filter_resonance, c_emerald(), .FilterResonance)
+                        draw_param_row(mut v, "p_fe", "Env Amt", fmt_f1(params.filter_env_amt), (params.filter_env_amt + 4.0) / 10.0, c_emerald(), .FilterEnvAmt)
+
+                        v.text("s_uni", "PHASER & UNISON", sec_st)
+                        draw_param_row(mut v, "p_pm", "Phaser Mix", fmt_f2(params.phaser_mix), params.phaser_mix, c_amber(), .PhaserMix)
+                        v.row("uni_row", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("ul", "Unison Voices: ${params.unison_voices}", dim_st)
+                            v.row("ub", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+                                draw_pill(mut v, "u_m", "-", false, c_crimson(), .StepUnisonVoices { delta: -1 })
+                                draw_pill(mut v, "u_p", "+", false, c_crimson(), .StepUnisonVoices { delta: 1 })
+                            }
+                        }
+                        draw_param_row(mut v, "p_ud", "Detune (ct)", fmt_f1(params.unison_detune), params.unison_detune / 60.0, c_crimson_hi(), .UnisonDetune)
+                        draw_param_row(mut v, "p_up", "Stereo Pan", fmt_f2(params.unison_pan), params.unison_pan, c_crimson_hi(), .UnisonPan)
+
+                        v.text("s_adsr", "AMP ADSR & FX", sec_st)
+                        draw_param_row(mut v, "p_at", "Attack", fmt_f2(params.attack), std.f32.sqrt(std.f32.clamp(params.attack / 1.2, 0.0, 1.0)), c_text_pri(), .Attack)
+                        draw_param_row(mut v, "p_dc", "Decay", fmt_f2(params.decay), (params.decay - 0.02) / 1.98, c_text_pri(), .Decay)
+                        draw_param_row(mut v, "p_su", "Sustain", fmt_f2(params.sustain), params.sustain, c_text_pri(), .Sustain)
+                        draw_param_row(mut v, "p_rl", "Release", fmt_f2(params.release), std.f32.sqrt(std.f32.clamp(params.release / 2.0, 0.0, 1.0)), c_text_pri(), .Release)
+                        draw_param_row(mut v, "p_dv", "Drive", fmt_f2(params.drive), params.drive, c_crimson_hi(), .Drive)
+                        draw_param_row(mut v, "p_ch", "Chorus", fmt_f2(params.chorus_mix), params.chorus_mix, c_amber(), .ChorusMix)
+                        draw_param_row(mut v, "p_rv", "Reverb", fmt_f2(params.reverb_mix), params.reverb_mix, c_emerald(), .ReverbMix)
+                    }
+                    .Sampler { params } => {
+                        v.text("sm_tag", "SAMPLER / DRUM SYNTH", sec_st)
+                        draw_pill(mut v, "load_wav_btn", "Load WAV Sample...", true, c_crimson(), .LoadTrackWav)
+                        draw_pill(mut v, "os_tog", if params.one_shot { "One-Shot Mode: ON" } else { "One-Shot Mode: OFF" }, params.one_shot, c_emerald(), .ToggleSamplerOneShot)
+
+                        v.text("dr_sec", "BUILT-IN DRUM VOICES", sec_st)
+                        let drums = requiem_core.BuiltinDrum.all()
+                        for di in 0..drums.len() {
+                            let d = drums[di]
+                            let act = params.sample_path.is_none() && params.builtin_drum == d
+                            draw_pill(mut v, "dm_${di}", d.label(), act, c_crimson(), .SetSamplerDrum { drum: d })
+                        }
+
+                        v.row("sm_g", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("l", "Gain", dim_st)
+                            draw_h_slider(mut v, "s", 130.0, params.gain / 2.0, c_crimson_hi()) { vn => .SetSamplerParam { param: .Gain, norm: vn } }
+                        }
+                        v.row("sm_p", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("l", "Pitch (${fmt_f1(params.pitch_semitones)} st)", dim_st)
+                            draw_h_slider(mut v, "s", 110.0, (params.pitch_semitones + 12.0) / 24.0, c_amber()) { vn => .SetSamplerParam { param: .Pitch, norm: vn } }
+                        }
+                        v.row("sm_d", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("l", "Decay", dim_st)
+                            draw_h_slider(mut v, "s", 130.0, (params.decay - 0.05) / 1.45, c_emerald()) { vn => .SetSamplerParam { param: .Decay, norm: vn } }
+                        }
+                    }
+                    .Vst { params } => {
+                        v.text("vst_tag", "NATIVE VST2 / VST3 HOST", sec_st)
+                        v.text("vst_nm", "Plugin: ${params.plugin_name}", hdr_st)
+                        let pdisp = if params.plugin_path.is_empty() { "(no binary selected)" } else { requiem_core.file_basename(params.plugin_path) }
+                        v.text("vst_pt", pdisp, dim_st)
+                        draw_pill(mut v, "vst_browse", "Browse VST2 / VST3...", false, c_crimson(), .BrowseTrackVst)
+                        draw_pill(mut v, "vst_gui", "Open Native Plugin GUI (STA)", true, c_crimson(), .OpenNativeVstGui)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 4. BOTTOM MIXER CONSOLE (Vertical Faders, Rotary Pan, Segmented LED VUs)
+// ============================================================================
+
+pub fn draw_mixer(s: DawState, mut v: ui.View<Msg>) {
+    let mix_st = v.style(ui.Style {
+        bg: .Some(c_base()),
+        border: .Some(c_border()),
+        border_w: 1.0,
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0 },
+    })
+    let hdr_st = v.style(ui.Style { color: .Some(c_text_sec()), font: f_heading() })
+    let dim_st = v.style(ui.Style { color: .Some(c_text_dim()), font: f_micro() })
+    let db_st = v.style(ui.Style { color: .Some(c_text_sec()), font: f_micro_mono() })
+
+    v.col("mixer", ui.Box { w: .Fill, h: .Fixed { pt: 174.0 }, gap: 5.0, style: mix_st }) { mut v =>
+        v.row("mx_hdr", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            v.text("mx_ttl", "MIXER CONSOLE", hdr_st)
+            v.text("mx_hint", "Drag vertical faders & rotary pan dials  |  Click strip to focus", dim_st)
+        }
+
+        v.row("mx_strips", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+            // Per-track strips
+            for ti in 0..s.core.project.tracks.len() {
+                let tr = s.core.project.tracks[ti]
+                let is_sel = ti == s.selected_track
+                let strip_st = v.style(ui.Style {
+                    bg: .Some(if is_sel { c_card_sel() } else { c_panel() }),
+                    border: .Some(if is_sel { c_crimson() } else { c_border() }),
+                    border_w: 1.0,
+                    radius: 5.0,
+                    pad: ui.Insets { left: 6.0, top: 5.0, right: 6.0, bottom: 5.0 },
+                })
+                let nm_st = v.style(ui.Style { color: .Some(c_text_pri()), font: f_micro() })
+                let pk_l = if ti < s.core.track_peaks_l.len() { s.core.track_peaks_l[ti] } else { 0.0 }
+                let pk_r = if ti < s.core.track_peaks_r.len() { s.core.track_peaks_r[ti] } else { 0.0 }
+
+                v.col_ix(ti, ui.Box { w: .Fixed { pt: 88.0 }, h: .Fill, align: .Center, justify: .SpaceBetween, style: strip_st }) { mut v =>
+                    let cap_st = v.style(ui.Style { bg: .Some(rgb_color(tr.color, 0.95)), radius: 1.5 })
+                    v.rect("cap", ui.Box { w: .Fill, h: .Fixed { pt: 3.0 }, style: cap_st })
+                    v.text("nm", tr.name, nm_st)
+
+                    v.row("mid", ui.Box { align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+                        draw_v_fader(mut v, "fad", 22.0, 68.0, tr.volume / 1.25, rgb_color(tr.color, 0.95)) { vn =>
+                            .SetTrackVolume { idx: ti, norm: vn }
+                        }
+                        draw_vu_meter(mut v, "vu", 12.0, 68.0, pk_l, pk_r)
+                        draw_rotary_knob(mut v, "pan", "", 22.0, (tr.pan + 1.0) * 0.5, rgb_color(tr.color, 0.90)) { vn =>
+                            .SetTrackPan { idx: ti, norm: vn }
+                        }
+                    }
+
+                    v.text("db", fmt_db(tr.volume), db_st)
+
+                    v.row("ms", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+                        let m_st = v.style(ui.Style {
+                            bg: .Some(if tr.mute { c_crimson() } else { c_raised() }),
+                            color: .Some(if tr.mute { c_text_pri() } else { c_text_sec() }),
+                            font: f_micro(),
+                            pad: ui.Insets { left: 6.0, top: 1.5, right: 6.0, bottom: 1.5 },
+                            radius: 3.0,
+                        })
+                        let s_st = v.style(ui.Style {
+                            bg: .Some(if tr.solo { c_amber() } else { c_raised() }),
+                            color: .Some(if tr.solo { c_well() } else { c_text_sec() }),
+                            font: f_micro(),
+                            pad: ui.Insets { left: 6.0, top: 1.5, right: 6.0, bottom: 1.5 },
+                            radius: 3.0,
+                        })
+                        v.button_styled("m", "M", m_st, .ToggleMute { idx: ti })
+                        v.button_styled("s", "S", s_st, .ToggleSolo { idx: ti })
+                    }
+                    v.on_click(.SelectTrack { idx: ti })
+                }
+            }
+
+            // Dedicated MASTER Bus Strip
+            let master_st = v.style(ui.Style {
+                bg: .Some(c_rack_bg()),
+                border: .Some(c_crimson()),
+                border_w: 1.0,
+                radius: 5.0,
+                pad: ui.Insets { left: 8.0, top: 5.0, right: 8.0, bottom: 5.0 },
+            })
+            let m_ttl_st = v.style(ui.Style { color: .Some(c_crimson_hi()), font: f_micro() })
+            let lim_st = v.style(ui.Style { color: .Some(c_emerald()), font: f_micro_mono() })
+            v.col("mx_master", ui.Box { w: .Fixed { pt: 88.0 }, h: .Fill, align: .Center, justify: .SpaceBetween, style: master_st }) { mut v =>
+                let mcap = v.style(ui.Style { bg: .Some(c_crimson()), radius: 1.5 })
+                v.rect("mcap", ui.Box { w: .Fill, h: .Fixed { pt: 3.0 }, style: mcap })
+                v.text("m_ttl", "MASTER", m_ttl_st)
+                v.row("m_mid", ui.Box { align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+                    draw_v_fader(mut v, "mfad", 24.0, 68.0, s.core.project.master_volume / 1.25, c_crimson_hi()) { vn =>
+                        .SetMasterVolume { norm: vn }
+                    }
+                    draw_vu_meter(mut v, "mvu", 16.0, 68.0, s.core.master_peak_l, s.core.master_peak_r)
+                }
+                v.text("mdb", fmt_db(s.core.project.master_volume), db_st)
+                v.text("mlim", "* LIMIT", lim_st)
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 5. HARMOR-INSPIRED REQUIEM SYNTH RACK OVERLAY (Knobs, Levers, 3-Octave Keys)
+// ============================================================================
+
+pub fn draw_synth_rack_overlay(s: DawState, mut v: ui.View<Msg>) {
+    if !s.show_synth_rack || s.selected_track >= s.core.project.tracks.len() {
+        return
+    }
+    let tr = s.core.project.tracks[s.selected_track]
+    let .Synth { params } = tr.instrument else {
+        return
+    }
+
+    let backdrop_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(6u8, 7u8, 10u8, 0.78)),
+    })
+    let chassis_st = v.style(ui.Style {
+        bg: .Some(c_rack_bg()),
+        border: .Some(c_crimson()),
+        border_w: 1.5,
+        radius: 8.0,
+        pad: ui.Insets.all(14.0),
+    })
+    let module_st = v.style(ui.Style {
+        bg: .Some(c_rack_panel()),
+        border: .Some(ui.Color.srgb(76u8, 42u8, 52u8, 1.0)),
+        border_w: 1.0,
+        radius: 6.0,
+        pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0 },
+    })
+    let sec_st = v.style(ui.Style { color: .Some(c_crimson_hi()), font: f_micro() })
+    let dim_st = v.style(ui.Style { color: .Some(c_text_sec()), font: f_micro() })
+    let ttl_st = v.style(ui.Style { color: .Some(c_text_pri()), font: f_brand() })
+
+    v.col("synth_rack_bg", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        v.col("synth_rack_card", ui.Box { w: .Fixed { pt: 860.0 }, h: .Hug, gap: 10.0, style: chassis_st }) { mut v =>
+            // Rack Header
+            v.row("rk_hdr", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.row("rk_l", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                    v.text("rk_t", "REQUIEM SYNTH  -  ${tr.name} (${params.preset_name})", ttl_st)
+                    v.text("rk_sub", "64-Partial Additive & Spectral Engine", dim_st)
+                }
+                v.row("rk_r", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    draw_pill(mut v, "rk_wav", "Load WAV Resynth...", false, c_crimson(), .LoadWavResynth)
+                    draw_pill(mut v, "rk_save", "Save Preset", false, c_crimson(), .SaveCurrentPreset)
+                    draw_pill(mut v, "rk_close", "Close", true, c_crimson(), .ToggleSynthRack)
+                }
+            }
+
+            // Row 1: Timbre + Spectral Filter
+            v.row("rk_row1", ui.Box { gap: 10.0 }) { mut v =>
+                v.col("mod_timbre", ui.Box { w: .Fill, gap: 8.0, style: module_st }) { mut v =>
+                    v.text("t1", "TIMBRE & ADDITIVE SHAPING", sec_st)
+                    v.row("k1", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+                        draw_rotary_knob(mut v, "k_mix", "SAW/SQR", 42.0, params.timbre_morph, c_crimson_hi()) { vn => .SetSynthParam { param: .TimbreMorph, norm: vn } }
+                        draw_rotary_knob(mut v, "k_eo", "EVEN/ODD", 42.0, (params.even_odd + 1.0) * 0.5, c_amber()) { vn => .SetSynthParam { param: .EvenOdd, norm: vn } }
+                        draw_rotary_knob(mut v, "k_sl", "SLOPE", 42.0, (params.harmonic_slope - 0.4) / 2.2, c_amber()) { vn => .SetSynthParam { param: .HarmonicSlope, norm: vn } }
+                        draw_rotary_knob(mut v, "k_pr", "PRISM", 42.0, (params.prism + 1.0) * 0.5, c_crimson_hi()) { vn => .SetSynthParam { param: .Prism, norm: vn } }
+                        draw_rotary_knob(mut v, "k_hm", "HARM", 42.0, params.harmonizer, c_crimson_hi()) { vn => .SetSynthParam { param: .Harmonizer, norm: vn } }
+                        draw_rotary_knob(mut v, "k_pl", "PLUCK", 42.0, params.pluck, c_amber()) { vn => .SetSynthParam { param: .Pluck, norm: vn } }
+                    }
+                }
+                v.col("mod_filt", ui.Box { w: .Fixed { pt: 310.0 }, gap: 8.0, style: module_st }) { mut v =>
+                    v.text("t2", "SPECTRAL LOWPASS FILTER", sec_st)
+                    let cut_n = std.f32.clamp(std.f32.log2(std.f32.max(params.filter_cutoff, 80.0) / 80.0) / 7.8, 0.0, 1.0)
+                    v.row("k2", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                        draw_rotary_knob(mut v, "k_fc", "FREQ", 42.0, cut_n, c_emerald()) { vn => .SetSynthParam { param: .FilterCutoff, norm: vn } }
+                        draw_rotary_knob(mut v, "k_fr", "RES", 42.0, params.filter_resonance, c_crimson_hi()) { vn => .SetSynthParam { param: .FilterResonance, norm: vn } }
+                        draw_rotary_knob(mut v, "k_fe", "ENV", 42.0, (params.filter_env_amt + 4.0) / 10.0, c_emerald()) { vn => .SetSynthParam { param: .FilterEnvAmt, norm: vn } }
+                        draw_rotary_knob(mut v, "k_fd", "DECAY", 42.0, (params.filter_decay - 0.02) / 1.98, c_emerald()) { vn => .SetSynthParam { param: .FilterDecay, norm: vn } }
+                    }
+                }
+            }
+
+            // Row 2: Unison + Phaser + Live 64-Partial Spectrum
+            v.row("rk_row2", ui.Box { gap: 10.0 }) { mut v =>
+                v.col("mod_uni", ui.Box { w: .Fixed { pt: 210.0 }, gap: 8.0, style: module_st }) { mut v =>
+                    v.text("t3", "UNISON (${params.unison_voices}x)", sec_st)
+                    v.row("u_body", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                        v.col("u_ord", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                            draw_pill(mut v, "rk_up", "+", false, c_crimson(), .StepUnisonVoices { delta: 1 })
+                            v.text("rk_uv", "${params.unison_voices}", ttl_st)
+                            draw_pill(mut v, "rk_um", "-", false, c_crimson(), .StepUnisonVoices { delta: -1 })
+                        }
+                        v.col("u_pan", ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
+                            draw_v_fader(mut v, "uf_pan", 22.0, 58.0, params.unison_pan, c_amber()) { vn => .SetSynthParam { param: .UnisonPan, norm: vn } }
+                            v.text("up_l", "PAN", dim_st)
+                        }
+                        v.col("u_det", ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
+                            draw_v_fader(mut v, "uf_det", 22.0, 58.0, params.unison_detune / 60.0, c_crimson_hi()) { vn => .SetSynthParam { param: .UnisonDetune, norm: vn } }
+                            v.text("ud_l", "DET", dim_st)
+                        }
+                    }
+                }
+                v.col("mod_ph", ui.Box { w: .Fixed { pt: 240.0 }, gap: 8.0, style: module_st }) { mut v =>
+                    v.text("t4", "SPECTRAL PHASER", sec_st)
+                    v.row("ph_k", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                        draw_rotary_knob(mut v, "k_pm", "MIX", 40.0, params.phaser_mix, c_emerald()) { vn => .SetSynthParam { param: .PhaserMix, norm: vn } }
+                        draw_rotary_knob(mut v, "k_pw", "WIDTH", 40.0, (params.phaser_width - 0.5) / 5.5, c_amber()) { vn => .SetSynthParam { param: .PhaserWidth, norm: vn } }
+                        draw_rotary_knob(mut v, "k_ps", "SPEED", 40.0, (params.phaser_rate - 0.05) / 4.95, c_crimson_hi()) { vn => .SetSynthParam { param: .PhaserRate, norm: vn } }
+                    }
+                }
+                v.col("mod_spec", ui.Box { w: .Fill, gap: 6.0, style: module_st }) { mut v =>
+                    v.text("t5", "64-PARTIAL SPECTRUM", sec_st)
+                    let spec = requiem_dsp.compute_preview_spectrum(params, s.phaser_ui_phase)
+                    draw_spectrum_graph(mut v, "rk_spec", 336.0, 74.0, spec.view_of())
+                }
+            }
+
+            // Row 3: Amp ADSR Levers + FX Levers + Presets
+            v.row("rk_row3", ui.Box { gap: 10.0 }) { mut v =>
+                v.col("mod_adsr", ui.Box { w: .Fixed { pt: 230.0 }, gap: 6.0, style: module_st }) { mut v =>
+                    v.text("t6", "AMP ENVELOPE (ADSR)", sec_st)
+                    v.row("adsr_f", ui.Box { gap: 18.0, align: .Center }) { mut v =>
+                        v.col("fa", ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
+                            draw_v_fader(mut v, "f_a", 22.0, 56.0, std.f32.sqrt(std.f32.clamp(params.attack / 1.2, 0.0, 1.0)), c_crimson_hi()) { vn => .SetSynthParam { param: .Attack, norm: vn } }
+                            v.text("la", "ATK", dim_st)
+                        }
+                        v.col("fd", ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
+                            draw_v_fader(mut v, "f_d", 22.0, 56.0, (params.decay - 0.02) / 1.98, c_crimson_hi()) { vn => .SetSynthParam { param: .Decay, norm: vn } }
+                            v.text("ld", "DEC", dim_st)
+                        }
+                        v.col("fs", ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
+                            draw_v_fader(mut v, "f_s", 22.0, 56.0, params.sustain, c_crimson_hi()) { vn => .SetSynthParam { param: .Sustain, norm: vn } }
+                            v.text("ls", "SUS", dim_st)
+                        }
+                        v.col("fr", ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
+                            draw_v_fader(mut v, "f_r", 22.0, 56.0, std.f32.sqrt(std.f32.clamp(params.release / 2.0, 0.0, 1.0)), c_crimson_hi()) { vn => .SetSynthParam { param: .Release, norm: vn } }
+                            v.text("lr", "REL", dim_st)
+                        }
+                    }
+                }
+                v.col("mod_fx", ui.Box { w: .Fixed { pt: 190.0 }, gap: 6.0, style: module_st }) { mut v =>
+                    v.text("t7", "FX RACK", sec_st)
+                    v.row("fx_f", ui.Box { gap: 18.0, align: .Center }) { mut v =>
+                        v.col("fdv", ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
+                            draw_v_fader(mut v, "f_dv", 22.0, 56.0, params.drive, c_amber()) { vn => .SetSynthParam { param: .Drive, norm: vn } }
+                            v.text("ldv", "DRV", dim_st)
+                        }
+                        v.col("fch", ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
+                            draw_v_fader(mut v, "f_ch", 22.0, 56.0, params.chorus_mix, c_amber()) { vn => .SetSynthParam { param: .ChorusMix, norm: vn } }
+                            v.text("lch", "CHR", dim_st)
+                        }
+                        v.col("frv", ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
+                            draw_v_fader(mut v, "f_rv", 22.0, 56.0, params.reverb_mix, c_emerald()) { vn => .SetSynthParam { param: .ReverbMix, norm: vn } }
+                            v.text("lrv", "REV", dim_st)
+                        }
+                    }
+                }
+                v.col("mod_pr", ui.Box { w: .Fill, gap: 6.0, style: module_st }) { mut v =>
+                    v.text("t8", "QUICK FACTORY PRESETS", sec_st)
+                    let presets = requiem_core.SynthParams.presets()
+                    v.row("pr_r1", ui.Box { gap: 5.0 }) { mut v =>
+                        for i in 0..4u64 {
+                            draw_pill(mut v, "rkp_${i}", presets[i].preset_name, params.preset_name == presets[i].preset_name, c_crimson(), .ApplySynthPreset { preset_idx: i })
+                        }
+                    }
+                    v.row("pr_r2", ui.Box { gap: 5.0 }) { mut v =>
+                        for i in 4..8u64 {
+                            draw_pill(mut v, "rkp_${i}", presets[i].preset_name, params.preset_name == presets[i].preset_name, c_crimson(), .ApplySynthPreset { preset_idx: i })
+                        }
+                    }
+                    v.text("rk_read", "Cutoff: ${params.filter_cutoff.to_u64()} Hz  |  Unison: ${params.unison_voices}x (${fmt_f1(params.unison_detune)} ct)  |  Click keys below to audition", dim_st)
+                }
+            }
+
+            // 3-Octave Interactive Audition Keyboard (C3 = 48 .. C6 = 84)
+            let kb_st = v.style(ui.Style { bg: .Some(c_well()), border: .Some(c_border()), border_w: 1.0, radius: 4.0 })
+            v.row("rk_keys", ui.Box { w: .Fill, h: .Fixed { pt: 64.0 }, style: kb_st }) { mut v =>
+                let white_pitches = [
+                    48u8, 50u8, 52u8, 53u8, 55u8, 57u8, 59u8,
+                    60u8, 62u8, 64u8, 65u8, 67u8, 69u8, 71u8,
+                    72u8, 74u8, 76u8, 77u8, 79u8, 81u8, 83u8, 84u8,
+                ]
+                let kw: f32 = 830.0 / 22.0
+                for wi in 0..white_pitches.len() {
+                    let wp = white_pitches[wi]
+                    let is_a = if s.audition_pitch is .Some(ap) { ap == wp } else { false }
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect { x: wi.to_f32() * kw + 1.0, y: 1.0, w: kw - 2.0, h: 61.0 },
+                        fill: if is_a { c_crimson_hi() } else { ui.Color.srgb(232u8, 234u8, 242u8, 1.0) },
+                        radius: 2.0,
+                        border_w: 1.0,
+                        border_color: c_well(),
+                    })
+                }
+                // Black keys overlay
+                let bk_offsets: [(f32, u8)] = [
+                    (0.65, 49u8), (1.65, 51u8), (3.65, 54u8), (4.65, 56u8), (5.65, 58u8),
+                    (7.65, 61u8), (8.65, 63u8), (10.65, 66u8), (11.65, 68u8), (12.65, 70u8),
+                    (14.65, 73u8), (15.65, 75u8), (17.65, 78u8), (18.65, 80u8), (19.65, 82u8),
+                ]
+                for bk in bk_offsets {
+                    let is_a = if s.audition_pitch is .Some(ap) { ap == bk.1 } else { false }
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect { x: bk.0 * kw, y: 1.0, w: kw * 0.68, h: 38.0 },
+                        fill: if is_a { c_crimson() } else { ui.Color.srgb(20u8, 22u8, 28u8, 1.0) },
+                        radius: 2.0,
+                        border_w: 1.0,
+                        border_color: c_well(),
+                    })
+                }
+                v.on_input { move ev =>
+                    match ev.kind {
+                        .Down { button: .Left, .. } => {
+                            let idx = std.num.clamp(std.f32.floor(ev.x / kw).to_u64(), 0u64, 21u64)
+                            let p = white_pitches[idx]
+                            .Send(.AuditionPitch { pitch: p })
+                        }
+                        .Up { .. } => .Send(.AuditionStop)
+                        _ => .Pass
+                    }
+                }
+            }
+        }
+    }
+}

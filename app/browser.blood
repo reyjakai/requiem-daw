@@ -1,0 +1,155 @@
+namespace requiem_app
+
+priv fn filter_match(text: str, query: str) -> bool {
+    if query.is_empty() {
+        return true
+    }
+    let lb = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        lb.push_byte(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+    }
+    let qb = std.bytes.Bytes.with_capacity(query.len())
+    for i in 0..query.len() {
+        let c = query.byte(i)
+        qb.push_byte(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+    }
+    let ls = lb.to_str() catch { _ => "" }
+    let qs = qb.to_str() catch { _ => "" }
+    ls.contains(qs)
+}
+
+/// FL-Studio-inspired Left Browser Sidebar (Example Songs, Drums, Synth Presets, FL Studio Projects).
+pub fn draw_browser(s: DawState, mut v: ui.View<Msg>) {
+    let panel_st = v.style(ui.Style {
+        bg: .Some(c_base()),
+        border: .Some(c_border()),
+        border_w: 1.0,
+        pad: ui.Insets { left: 8.0, top: 8.0, right: 8.0, bottom: 8.0 },
+        clip_children: true,
+    })
+    let hdr_st = v.style(ui.Style { color: .Some(c_text_sec()), font: f_heading() })
+    let sec_st = v.style(ui.Style {
+        bg: .Some(c_base()),
+        hover_bg: .Some(c_panel()),
+        color: .Some(c_text_pri()),
+        font: f_small(),
+        pad: ui.Insets { left: 4.0, top: 4.0, right: 4.0, bottom: 4.0 },
+        radius: 3.0,
+    })
+    let item_st = v.style(ui.Style {
+        bg: .Some(c_base()),
+        hover_bg: .Some(c_raised()),
+        pressed_bg: .Some(c_crimson_bg()),
+        color: .Some(c_text_sec()),
+        hover_color: .Some(c_text_pri()),
+        font: f_small(),
+        pad: ui.Insets { left: 8.0, top: 3.5, right: 6.0, bottom: 3.5 },
+        radius: 3.0,
+    })
+    let add_st = v.style(ui.Style {
+        bg: .Some(c_panel()),
+        hover_bg: .Some(c_crimson_bg()),
+        border: .Some(c_border()),
+        border_w: 1.0,
+        color: .Some(c_text_sec()),
+        hover_color: .Some(c_text_pri()),
+        font: f_micro(),
+        pad: ui.Insets { left: 5.0, top: 2.0, right: 5.0, bottom: 2.0 },
+        radius: 3.0,
+    })
+    let search_st = v.style(ui.Style {
+        bg: .Some(c_well()),
+        border: .Some(c_border()),
+        border_w: 1.0,
+        radius: 4.0,
+        color: .Some(c_text_pri()),
+        font: f_small(),
+        pad: ui.Insets { left: 7.0, top: 4.0, right: 7.0, bottom: 4.0 },
+    })
+
+    v.col("browser", ui.Box { w: .Fixed { pt: 224.0 }, h: .Fill, gap: 6.0, style: panel_st }) { mut v =>
+        v.row("br_top", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("br_title", "BROWSER", hdr_st)
+            draw_pill(mut v, "br_ref", "Refresh", false, c_crimson(), .RefreshBrowser)
+        }
+        v.field("br_search", "Filter", s.browser_filter, ui.FieldSpec { h: .Fixed { pt: 26.0 }, style: search_st }) { move txt =>
+            Msg.SetBrowserFilter { text: move txt }
+        }
+
+        v.scroll("br_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+            // 1. Example Songs
+            let ex_lbl = if s.sec_examples { "v  Example Songs" } else { ">  Example Songs" }
+            v.button_styled("sec_ex", ex_lbl, sec_st, .ToggleBrowserSec { sec: 0u8 })
+            if s.sec_examples {
+                if filter_match("Cyberspace (DP3Softworks)", s.browser_filter) {
+                    v.button_styled("ex_cyber", "Cyberspace (DP3Softworks)", item_st, .LoadCyberspace)
+                }
+                if filter_match("Nocturne Starter Beat", s.browser_filter) {
+                    v.button_styled("ex_noct", "Nocturne Starter Beat", item_st, .LoadStarterBeat)
+                }
+            }
+
+            // 2. Built-in Drums (click name to audition, Use to replace active, + to add track)
+            let dr_lbl = if s.sec_drums { "v  Built-in Drums" } else { ">  Built-in Drums" }
+            v.button_styled("sec_dr", dr_lbl, sec_st, .ToggleBrowserSec { sec: 1u8 })
+            if s.sec_drums {
+                let drums = requiem_core.BuiltinDrum.all()
+                for di in 0..drums.len() {
+                    let d = drums[di]
+                    let name = d.label()
+                    if filter_match(name, s.browser_filter) {
+                        v.row_ix(di, ui.Box { align: .Center, justify: .SpaceBetween, gap: 3.0 }) { mut v =>
+                            v.button_box("dr_aud", name, .Fill, .Hug, item_st, .PreviewDrum { drum: d })
+                            v.button_styled("dr_use", "Use", add_st, .ApplyDrumToSelected { drum: d })
+                            v.button_styled("dr_add", "+", add_st, .AddDrumTrack { drum: d })
+                        }
+                    }
+                }
+            }
+
+            // 3. Synth Presets (8 built-in + user saved)
+            let pr_lbl = if s.sec_presets { "v  Synth Presets" } else { ">  Synth Presets" }
+            v.button_styled("sec_pr", pr_lbl, sec_st, .ToggleBrowserSec { sec: 2u8 })
+            if s.sec_presets {
+                let presets = requiem_core.SynthParams.presets()
+                for pi in 0..presets.len() {
+                    let pname = presets[pi].preset_name
+                    if filter_match(pname, s.browser_filter) {
+                        v.row_ix(100u64 + pi, ui.Box { align: .Center, justify: .SpaceBetween, gap: 3.0 }) { mut v =>
+                            v.button_box("pr_apply", pname, .Fill, .Hug, item_st, .ApplySynthPreset { preset_idx: pi })
+                            v.button_styled("pr_add", "+", add_st, .AddSynthTrack { preset_idx: pi })
+                        }
+                    }
+                }
+                for ui_idx in 0..s.user_presets.len() {
+                    let up = s.user_presets[ui_idx]
+                    if filter_match(up.name, s.browser_filter) {
+                        v.row_ix(200u64 + ui_idx, ui.Box { align: .Center, gap: 3.0 }) { mut v =>
+                            v.button_box("up_apply", "* ${up.name}", .Fill, .Hug, item_st, .ApplyUserPreset { path: up.path.clone() })
+                        }
+                    }
+                }
+            }
+
+            // 4. FL Studio Projects (.flp)
+            let fl_lbl = if s.sec_projects { "v  FL Studio Projects (${s.flp_projects.len()})" } else { ">  FL Studio Projects (${s.flp_projects.len()})" }
+            v.button_styled("sec_fl", fl_lbl, sec_st, .ToggleBrowserSec { sec: 3u8 })
+            if s.sec_projects {
+                if s.flp_projects.is_empty() {
+                    let empty_st = v.style(ui.Style { color: .Some(c_text_dim()), font: f_micro(), pad: ui.Insets { left: 10.0, top: 2.0, right: 4.0, bottom: 2.0 } })
+                    v.text("fl_empty", "Use File -> Import .FLP", empty_st)
+                } else {
+                    for fi in 0..s.flp_projects.len() {
+                        let item = s.flp_projects[fi]
+                        if filter_match(item.name, s.browser_filter) {
+                            v.row_ix(400u64 + fi, ui.Box { align: .Center }) { mut v =>
+                                v.button_box("fl_open", item.name, .Fill, .Hug, item_st, .LoadBrowserFlp { path: item.path.clone() })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
