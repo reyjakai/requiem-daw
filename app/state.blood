@@ -26,6 +26,20 @@ pub enum HeaderMenu {
 }
 
 @derive(Copy, Eq)
+pub enum InspectorTab {
+    Instrument
+    FxRack
+}
+
+@derive(Copy, Eq)
+pub enum NoteDragMode {
+    None
+    Move
+    Resize
+    Marquee
+}
+
+@derive(Copy, Eq)
 pub enum SynthParamId {
     TimbreMorph
     EvenOdd
@@ -58,27 +72,81 @@ pub enum SamplerParamId {
     Decay
 }
 
+@derive(Copy, Eq)
+pub enum FxParamId {
+    AmpGain
+    AmpBass
+    AmpMid
+    AmpTreble
+    AmpGate
+    CrushBits
+    CrushDownsample
+    CrushMix
+    DrumPunch
+    DrumSmash
+    DrumRoom
+    EqLow
+    EqMid
+    EqHigh
+    DelayMix
+    DelayFeedback
+    ReverbMix
+    ReverbSize
+}
+
+@derive(Copy, Eq)
+pub enum FxToggleId {
+    Amp
+    AmpCab
+    Crush
+    DrumFx
+    DelayDivCycle
+}
+
+@derive(Copy, Eq)
+pub enum FxPresetKind {
+    MetalRhythm
+    LeadShred
+    BitCrusher8
+    MetalDrumBus
+    BypassAll
+}
+
 pub enum Msg {
     Noop
     AudioTick
     TogglePlay
     StopRewind
     ToggleLoop
+    ToggleRecord
+    ToggleTypingPiano
     TogglePatternMode
     ToggleFollow
     AdjustBpm { delta: f64 }
     AdjustBars { delta: f64 }
 
+    // Undo / Redo & Shortcuts
+    Undo
+    Redo
+    SelectAllNotes
+    DuplicateSelectedNotes
+    TransposeSelected { semitones: i32 }
+    NudgeSelected { beats: f64 }
+    TypingKey { pitch: u8 }
+
     // Header menus & panel toggles
     SetMenu { menu: HeaderMenu }
     ToggleBrowser
     TogglePlaylist
+    ToggleAutomation
     ToggleMixer
     ToggleInspector
     ToggleSynthRack
+    SetInspectorTab { tab: InspectorTab }
 
     // File actions
     NewProject
+    LoadBossMetal
     LoadCyberspace
     LoadStarterBeat
     OpenFile
@@ -87,7 +155,9 @@ pub enum Msg {
     ImportMidi
     ExportMidi
     ExportWav
+    ExportStems
     LoadBrowserFlp { path: str }
+    LoadKitPath { path: str }
 
     // Track actions
     SelectTrack { idx: u64 }
@@ -101,6 +171,18 @@ pub enum Msg {
     SetTrackPan { idx: u64, norm: f32 }
     SetMasterVolume { norm: f32 }
     OpenTrackGui { idx: u64 }
+    OpenTrackFx { idx: u64 }
+
+    // Homemade FX Rack editing
+    ToggleFx { which: FxToggleId }
+    SetFxParam { param: FxParamId, norm: f32 }
+    ApplyFxPreset { kind: FxPresetKind }
+
+    // Automation editing
+    ToggleTrackAuto
+    CycleAutoTarget
+    SetAutoPoint { beat: f64, value: f32 }
+    ClearAutoLane
 
     // Synth & Sampler editing
     ApplySynthPreset { preset_idx: u64 }
@@ -115,6 +197,7 @@ pub enum Msg {
     SetSamplerParam { param: SamplerParamId, norm: f32 }
     LoadTrackWav
     BrowseTrackVst
+    LoadTrackKitDialog
     OpenNativeVstGui
 
     // Browser
@@ -155,7 +238,7 @@ pub enum Msg {
 }
 
 pub struct BrowserCtxTarget {
-    pub kind: u8      // 0 = Example Cyberspace, 1 = Example Starter, 2 = FLP file
+    pub kind: u8   // 0=Cyberspace, 1=Starter, 2=FLP, 3=BossMetal, 4=Kit
     pub name: str
     pub path: str
 }
@@ -168,40 +251,57 @@ pub struct BrowserFileItem {
 pub struct DawState {
     pub core: requiem_dsp.RenderCore
     pub audio_active: bool = false
+    pub midi_in_active: bool = false
     pub audio_buf_l: Vec<f32>
     pub audio_buf_r: Vec<f32>
 
     pub selected_track: u64 = 0u64
+    pub inspector_tab: InspectorTab = InspectorTab.Instrument
     pub open_menu: HeaderMenu = HeaderMenu.None
     pub show_browser: bool = true
     pub show_playlist: bool = true
+    pub show_automation: bool = false
     pub show_mixer: bool = true
     pub show_inspector: bool = true
     pub show_synth_rack: bool = false
     pub follow_playhead: bool = true
+    pub recording: bool = false
+    pub typing_piano: bool = false
 
-    // Playlist viewport
-    pub playlist_zoom: f32 = 22.0   // px per beat
+    // Undo / Redo snapshot stacks (up to 24 steps)
+    pub undo_stack: Vec<requiem_core.Project> = []
+    pub redo_stack: Vec<requiem_core.Project> = []
+
+    // Playlist & Mixer viewports
+    pub playlist_zoom: f32 = 22.0
     pub playlist_scroll_x: f32 = 0.0
     pub playlist_scroll_y: f32 = 0.0
     pub mixer_scroll_idx: u64 = 0u64
 
-    // Per-track async loading status (shown on left Tracks panel!)
+    // Per-track async loading status
     pub track_states: Vec<TrackLoadState> = []
     pub load_anim_tick: u64 = 0u64
+    pub config_maximize_applied: bool = false
+    pub want_maximized: bool = false
 
     // Piano Roll state
     pub piano_tool: PianoTool = PianoTool.Draw
-    pub snap_div: u64 = 16u64       // 4=1/4, 8=1/8, 16=1/16, 32=1/32
+    pub snap_div: u64 = 16u64
     pub show_ghost: bool = true
     pub show_vel: bool = true
-    pub scale_root: u8 = 9u8        // A
+    pub scale_root: u8 = 4u8        // E (classic Metal / VGM root!)
     pub scale_kind: requiem_core.ScaleKind = requiem_core.ScaleKind.NaturalMinor
-    pub pr_zoom_x: f32 = 64.0       // px per beat
+    pub pr_zoom_x: f32 = 64.0
     pub pr_scroll_x: f32 = 0.0
-    pub pr_scroll_y: f32 = 520.0    // scrolls vertically across pitches (top = C8 = 108)
+    pub pr_scroll_y: f32 = 520.0
     pub pr_row_h: f32 = 15.0
     pub selected_notes: Vec<u64> = []
+    pub drag_mode: NoteDragMode = NoteDragMode.None
+    pub drag_note_id: u64 = 0u64
+    pub drag_start_beat: f64 = 0.0
+    pub drag_start_pitch: u8 = 60u8
+    pub drag_last_beat: f64 = 0.0
+    pub drag_last_pitch: u8 = 60u8
     pub marquee_active: bool = false
     pub marquee_b0: f64 = 0.0
     pub marquee_p0: u8 = 60u8
@@ -214,9 +314,11 @@ pub struct DawState {
     pub sec_examples: bool = true
     pub sec_drums: bool = true
     pub sec_presets: bool = true
+    pub sec_kits: bool = true
     pub sec_projects: bool = true
     pub flp_projects: Vec<BrowserFileItem> = []
     pub user_presets: Vec<BrowserFileItem> = []
+    pub portable_kits: Vec<BrowserFileItem> = []
     pub hovered_browser: Option<BrowserCtxTarget> = Option.None
     pub ctx_menu: Option<BrowserCtxTarget> = Option.None
 
@@ -238,18 +340,14 @@ pub fn load_cyberspace_project() -> requiem_core.Project needs { std.sys.Fs } {
             }
         }
     }
-    requiem_core.Project.default_starter_beat()
+    requiem_core.Project.boss_battle_metal()
 }
 
 pub fn scan_flp_projects(base: str, depth: u64, mut out: Vec<BrowserFileItem>) needs { std.sys.Fs } {
-    if depth == 0u64 || out.len() >= 48u64 {
-        return
-    }
+    if depth == 0u64 || out.len() >= 48u64 { return }
     let entries = std.sys.Fs.list(base) catch { _ => [] }
     for e in entries {
-        if out.len() >= 48u64 {
-            break
-        }
+        if out.len() >= 48u64 { break }
         let full = std.path.join(base, e.name)
         if e.name.ends_with(".flp") || e.name.ends_with(".FLP") {
             out.push(BrowserFileItem { name: e.name.clone(), path: move full })
@@ -259,45 +357,99 @@ pub fn scan_flp_projects(base: str, depth: u64, mut out: Vec<BrowserFileItem>) n
     }
 }
 
-pub fn scan_user_presets(dir: str, mut out: Vec<BrowserFileItem>) needs { std.sys.Fs } {
+pub fn scan_ext_files(dir: str, ext: str, mut out: Vec<BrowserFileItem>) needs { std.sys.Fs } {
     let entries = std.sys.Fs.list(dir) catch { _ => [] }
     for e in entries {
-        if e.name.ends_with(".json") {
+        if e.name.ends_with(ext) {
             let full = std.path.join(dir, e.name)
             out.push(BrowserFileItem { name: e.name.clone(), path: move full })
         }
     }
 }
 
+pub fn load_saved_maximized() -> bool needs { std.sys.Fs, requiem_native.NativeSys } {
+    if requiem_native.env_appdata() is .Some(ad) {
+        let cfg = std.path.join(ad, "RequiemDAW/config.json")
+        let txt = std.sys.Fs.read_text(cfg) catch { _ => "" }
+        if txt.contains("\"maximized\":true") || txt.contains("\"maximized\": true") {
+            return true
+        }
+    }
+    false
+}
+
+pub fn save_window_config(maximized: bool) needs { std.sys.Fs, requiem_native.NativeSys } {
+    if requiem_native.env_appdata() is .Some(ad) {
+        let dir = std.path.join(ad, "RequiemDAW")
+        let _ = std.sys.Fs.make_dir_all(dir) catch { _ => () }
+        let cfg = std.path.join(dir, "config.json")
+        let body = if maximized { "{\"maximized\":true}\n" } else { "{\"maximized\":false}\n" }
+        let _ = std.sys.write_text(cfg, body) catch { _ => () }
+    }
+}
+
 pub fn DawState.init() -> DawState needs { std.sys.Fs, requiem_native.NativeSys } {
     let proj = load_cyberspace_project()
     let started = requiem_native.audio_start(44100u32)
+    let midi_ok = requiem_native.midi_start()
     let flps: Vec<BrowserFileItem> = []
     if requiem_native.env_userprofile() is .Some(up) {
-        let fl_dir = std.path.join(up, "Documents/Image-Line/FL Studio/Projects")
-        scan_flp_projects(fl_dir, 2u64, mut flps)
+        scan_flp_projects(std.path.join(up, "Documents/Image-Line/FL Studio/Projects"), 2u64, mut flps)
     }
     let upresets: Vec<BrowserFileItem> = []
+    let kits: Vec<BrowserFileItem> = []
     if requiem_native.env_appdata() is .Some(ad) {
-        let pdir = std.path.join(ad, "RequiemDAW/presets")
-        scan_user_presets(pdir, mut upresets)
+        scan_ext_files(std.path.join(ad, "RequiemDAW/presets"), ".json", mut upresets)
+        scan_ext_files(std.path.join(ad, "RequiemDAW/kits"), ".prismkit", mut kits)
+        scan_ext_files(std.path.join(ad, "PrismDAW/kits"), ".prismkit", mut kits)
     }
+    let want_max = load_saved_maximized()
+    let midi_tag = if midi_ok { " | MIDI In Active" } else { "" }
     let status = if started {
-        "${proj.name} (${fmt_f1(proj.bpm.to_f32())} BPM) — Direct3D 12 + 44.1 kHz Audio Ready | Space to Play"
+        "${proj.name} (${fmt_f1(proj.bpm.to_f32())} BPM) — D3D12 + 44.1 kHz Audio${midi_tag} | Space to Play"
     } else {
         "${proj.name} (${fmt_f1(proj.bpm.to_f32())} BPM) — Headless/Offline Mode"
     }
     let st = DawState {
         core: requiem_dsp.RenderCore.new(44100.0, move proj),
         audio_active: started,
+        midi_in_active: midi_ok,
         audio_buf_l: Vec.filled(512u64, 0.0f32),
         audio_buf_r: Vec.filled(512u64, 0.0f32),
+        want_maximized: want_max,
         flp_projects: move flps,
         user_presets: move upresets,
+        portable_kits: move kits,
         status_msg: move status,
     }
     st.queue_track_loads()
+    st.auto_focus_roll_pitch()
     st
+}
+
+pub fn DawState.auto_focus_roll_pitch(mut s: DawState) {
+    if s.active_pattern_index() is .Some(pix) {
+        let notes = s.core.project.patterns[pix].notes
+        if !notes.is_empty() {
+            let sum: u64 = 0u64
+            for n in notes { sum += n.pitch.to_u64() }
+            let avg_p = (sum / notes.len()).to_f32()
+            let target_y = (108.0 - avg_p) * s.pr_row_h - 150.0
+            s.pr_scroll_y = std.f32.clamp(target_y, 0.0, 1250.0)
+        }
+    }
+}
+
+pub fn DawState.push_undo(mut s: DawState) {
+    s.undo_stack.push(s.core.project.clone())
+    if s.undo_stack.len() > 24u64 {
+        let trimmed: Vec<requiem_core.Project> = []
+        for i in 1..s.undo_stack.len() {
+            trimmed.push(s.undo_stack[i].clone())
+        }
+        s.undo_stack = move trimmed
+    }
+    s.redo_stack.clear()
 }
 
 pub fn DawState.queue_track_loads(mut s: DawState) {
@@ -306,11 +458,7 @@ pub fn DawState.queue_track_loads(mut s: DawState) {
         let state = match tr.instrument {
             .Synth { .. } => TrackLoadState.Ready
             .Sampler { params } => {
-                if params.sample_path is .Some(sp) && !sp.is_empty() {
-                    TrackLoadState.Loading
-                } else {
-                    TrackLoadState.Ready
-                }
+                if params.sample_path is .Some(sp) && !sp.is_empty() { TrackLoadState.Loading } else { TrackLoadState.Ready }
             }
             .Vst { .. } => TrackLoadState.Loading
         }
@@ -322,35 +470,23 @@ pub fn DawState.queue_track_loads(mut s: DawState) {
 
 pub fn DawState.pending_load_count(s: DawState) -> u64 {
     let n: u64 = 0u64
-    for st in s.track_states {
-        if st == .Loading {
-            n += 1u64
-        }
-    }
+    for st in s.track_states { if st == .Loading { n += 1u64 } }
     n
 }
 
 pub fn DawState.step_track_loader(mut s: DawState) needs { std.sys.Fs, requiem_native.NativeSys } {
-    // Sync length if tracks were added/removed
     while s.track_states.len() < s.core.project.tracks.len() {
         s.track_states.push(.Ready)
     }
     let next_ix: Option<u64> = .None
     for i in 0..s.core.project.tracks.len() {
-        if s.track_states[i] == .Loading {
-            next_ix = .Some(i)
-            break
-        }
+        if s.track_states[i] == .Loading { next_ix = .Some(i); break }
     }
-    let .Some(idx) = next_ix else {
-        return
-    }
+    let .Some(idx) = next_ix else { return }
     let tr_id = s.core.project.tracks[idx].id
     let tr_name = s.core.project.tracks[idx].name.clone()
     match s.core.project.tracks[idx].instrument {
-        .Synth { .. } => {
-            s.track_states[idx] = .Ready
-        }
+        .Synth { .. } => s.track_states[idx] = .Ready
         .Sampler { params } => {
             if params.sample_path is .Some(sp) && !sp.is_empty() {
                 let loaded: Option<requiem_dsp.LoadedSample> = try requiem_dsp.load_wav_file(sp)
@@ -365,17 +501,21 @@ pub fn DawState.step_track_loader(mut s: DawState) needs { std.sys.Fs, requiem_n
             }
         }
         .Vst { params } => {
+            if params.kit_path is .Some(kp) && !kp.is_empty() {
+                let kopt: Option<requiem_core.RequiemKit> = try requiem_core.load_kit_file(kp)
+                if move kopt is .Some(kit) {
+                    s.core.set_track_kit(tr_id, .Some(move kit))
+                    s.track_states[idx] = .Ready
+                    return
+                }
+            }
             if params.plugin_path.is_empty() {
                 s.track_states[idx] = .Missing
             } else {
                 let probe = requiem_native.vst_probe(params.plugin_path)
-                if probe == 1 {
-                    s.track_states[idx] = .Ready
-                } else if probe == 2 {
-                    s.track_states[idx] = .Fallback
-                } else {
-                    s.track_states[idx] = .Broken
-                }
+                if probe == 1 { s.track_states[idx] = .Ready }
+                else if probe == 2 { s.track_states[idx] = .Fallback }
+                else { s.track_states[idx] = .Broken }
             }
         }
     }
@@ -393,14 +533,10 @@ pub fn DawState.snap_beat(s: DawState, b: f64) -> f64 {
     std.f64.max(std.f64.floor(b / step) * step, 0.0)
 }
 
-pub fn DawState.snap_step(s: DawState) -> f64 {
-    4.0 / s.snap_div.to_f64()
-}
+pub fn DawState.snap_step(s: DawState) -> f64 { 4.0 / s.snap_div.to_f64() }
 
 pub fn DawState.active_pattern_index(s: DawState) -> Option<u64> {
-    if s.selected_track >= s.core.project.tracks.len() {
-        return .None
-    }
+    if s.selected_track >= s.core.project.tracks.len() { return .None }
     if s.core.project.first_pattern_for_track(s.selected_track) is .Some(pid) {
         return s.core.project.pattern_index(pid)
     }
@@ -408,11 +544,7 @@ pub fn DawState.active_pattern_index(s: DawState) -> Option<u64> {
 }
 
 pub fn DawState.pump_audio(mut s: DawState) needs { requiem_native.NativeSys } {
-    if !s.audio_active {
-        return
-    }
-    // Keep ~116 ms (5120 frames) buffered in the lock-free C waveOut ring buffer.
-    // Cap to 2 blocks (1024 samples) per 10 ms tick so the UI never hitches!
+    if !s.audio_active { return }
     let blocks: u64 = 0u64
     let target: u32 = if s.core.playing { 5120u32 } else { 2048u32 }
     while requiem_native.audio_queued_frames() < target && blocks < 2u64 {
@@ -425,17 +557,58 @@ pub fn DawState.pump_audio(mut s: DawState) needs { requiem_native.NativeSys } {
     }
 }
 
+priv fn DawState.record_live_note(mut s: DawState, pitch: u8, vel: f32) {
+    if !s.recording || !s.core.playing { return }
+    if s.active_pattern_index() is .Some(pix) {
+        let sb = s.snap_beat(s.core.playhead_beat)
+        let dur = std.f64.max(s.snap_step(), 0.25)
+        let nid = s.core.project.alloc_id()
+        s.core.project.patterns[pix].notes.push(requiem_core.Note {
+            id: nid,
+            pitch,
+            start_beat: sb,
+            duration_beats: dur,
+            velocity: std.f32.clamp(vel, 0.15, 1.0),
+        })
+    }
+}
+
 pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs { std.sys.Fs, requiem_native.NativeSys } {
     match move msg {
         .Noop => {}
         .AudioTick => {
+            if !s.config_maximize_applied && s.want_maximized && s.load_anim_tick >= 4u64 {
+                s.config_maximize_applied = true
+                requiem_native.maximize_window()
+            }
             s.pump_audio()
             s.load_anim_tick += 1u64
             s.step_track_loader()
-            // Native Windows right-click support (pkg/ui v0.0.22 Win32 shell only forwards WM_LBUTTONDOWN)
+
+            // Poll live hardware USB MIDI keyboard input!
+            if s.midi_in_active && s.selected_track < s.core.project.tracks.len() {
+                let tid = s.core.project.tracks[s.selected_track].id
+                for _ in 0..16u64 {
+                    let ev = requiem_native.midi_poll()
+                    if ev == 0u32 { break }
+                    let st_byte = (ev & 0xF0u32).to_u8()
+                    let pitch = ((ev >> 8u32) & 0x7Fu32).to_u8()
+                    let vel = ((ev >> 16u32) & 0x7Fu32).to_u8()
+                    if st_byte == 0x90u8 && vel > 0u8 {
+                        let vf = vel.to_f32() / 127.0
+                        s.core.preview_note_on(tid, pitch, vf)
+                        s.audition_pitch = .Some(pitch)
+                        s.record_live_note(pitch, vf)
+                    } else if st_byte == 0x80u8 || (st_byte == 0x90u8 && vel == 0u8) {
+                        s.core.preview_note_off(tid, pitch)
+                        s.audition_pitch = .None
+                    }
+                }
+            }
+
+            // Native Windows right-click support for Browser context menu
             if requiem_native.poll_right_click() is .Some(rc) {
-                let rx = rc.0
-                if s.show_browser && rx <= 228.0 {
+                if s.show_browser && rc.0 <= 228.0 {
                     if s.hovered_browser is .Some(hb) {
                         s.ctx_menu = .Some(hb.clone())
                     }
@@ -443,8 +616,26 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                     s.ctx_menu = .None
                 }
             }
-            s.phaser_ui_phase = std.f32.rem_euclid(s.phaser_ui_phase + 0.06, std.f32.TAU)
-            // Follow playhead smoothly when enabled & playing
+
+            // Smooth middle-mouse drag panning across Piano Roll & Playlist!
+            if requiem_native.poll_middle_drag() is .Some(md) {
+                let my = md.1
+                let dx = md.2
+                let dy = md.3
+                s.follow_playhead = false
+                if s.show_playlist && my < 260.0 {
+                    s.playlist_scroll_x = std.f32.max(s.playlist_scroll_x - dx, 0.0)
+                    let max_py = std.f32.max((s.core.project.tracks.len().to_f32() * 22.0) - 120.0, 0.0)
+                    s.playlist_scroll_y = std.f32.clamp(s.playlist_scroll_y - dy, 0.0, max_py)
+                } else {
+                    s.pr_scroll_x = std.f32.max(s.pr_scroll_x - dx, 0.0)
+                    s.pr_scroll_y = std.f32.clamp(s.pr_scroll_y - dy, 0.0, 1120.0)
+                }
+            }
+
+            if s.core.playing || s.show_synth_rack {
+                s.phaser_ui_phase = std.f32.rem_euclid(s.phaser_ui_phase + 0.05, std.f32.TAU)
+            }
             if s.core.playing && s.follow_playhead {
                 let px_pr = s.core.playhead_beat.to_f32() * s.pr_zoom_x
                 if px_pr > s.pr_scroll_x + 560.0 || px_pr < s.pr_scroll_x {
@@ -458,13 +649,14 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
         }
         .TogglePlay => {
             s.core.playing = !s.core.playing
-            if !s.core.playing {
-                s.core.release_all_seq_notes()
-            }
-            s.status_msg = if s.core.playing { "Playing..." } else { "Paused" }
+            if !s.core.playing { s.core.release_all_seq_notes() }
+            s.status_msg = if s.core.playing {
+                if s.recording { "RECORDING live into active track..." } else { "Playing..." }
+            } else { "Paused" }
         }
         .StopRewind => {
             s.core.playing = false
+            s.recording = false
             s.core.panic()
             s.core.seek_beat(0.0)
             requiem_native.audio_flush()
@@ -472,48 +664,133 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             s.playlist_scroll_x = 0.0
             s.status_msg = "Stopped — rewound to bar 1"
         }
-        .ToggleLoop => {
-            s.core.project.loop_enabled = !s.core.project.loop_enabled
+        .ToggleLoop => s.core.project.loop_enabled = !s.core.project.loop_enabled
+        .ToggleRecord => {
+            s.recording = !s.recording
+            s.status_msg = if s.recording { "Record ARMED — press Space + play MIDI or Keys!" } else { "Record disarmed" }
+        }
+        .ToggleTypingPiano => {
+            s.typing_piano = !s.typing_piano
+            s.status_msg = if s.typing_piano { "Typing Piano ON (Z..M = C4..B4, Q..U = C5..B5)" } else { "Typing Piano OFF" }
+        }
+        .TypingKey { pitch } => {
+            if s.typing_piano && s.selected_track < s.core.project.tracks.len() {
+                let tid = s.core.project.tracks[s.selected_track].id
+                if s.audition_pitch is .Some(prev) { s.core.preview_note_off(tid, prev) }
+                s.core.preview_note_on(tid, pitch, 0.90)
+                s.audition_pitch = .Some(pitch)
+                s.record_live_note(pitch, 0.90)
+            }
         }
         .TogglePatternMode => {
             s.core.pattern_mode = !s.core.pattern_mode
             s.core.active_track_ix = s.selected_track
             s.status_msg = if s.core.pattern_mode { "Pattern Mode (solo active track)" } else { "Song Mode (full arrangement)" }
         }
-        .ToggleFollow => {
-            s.follow_playhead = !s.follow_playhead
+        .ToggleFollow => s.follow_playhead = !s.follow_playhead
+        .AdjustBpm { delta } => s.core.project.bpm = std.f64.clamp(s.core.project.bpm + delta, 30.0, 300.0)
+        .AdjustBars { delta } => s.core.project.loop_end_beat = std.f64.clamp(s.core.project.loop_end_beat + delta * 4.0, 4.0, 1024.0)
+
+        .Undo => {
+            if !s.undo_stack.is_empty() {
+                let prev = s.undo_stack.pop() catch { _ => return }
+                s.redo_stack.push(s.core.project.clone())
+                s.core.set_project(move prev)
+                if s.selected_track >= s.core.project.tracks.len() { s.selected_track = 0u64 }
+                s.status_msg = "Undo (${s.undo_stack.len()} left)"
+            }
         }
-        .AdjustBpm { delta } => {
-            s.core.project.bpm = std.f64.clamp(s.core.project.bpm + delta, 30.0, 300.0)
+        .Redo => {
+            if !s.redo_stack.is_empty() {
+                let next = s.redo_stack.pop() catch { _ => return }
+                s.undo_stack.push(s.core.project.clone())
+                s.core.set_project(move next)
+                s.status_msg = "Redo"
+            }
         }
-        .AdjustBars { delta } => {
-            s.core.project.loop_end_beat = std.f64.clamp(s.core.project.loop_end_beat + delta * 4.0, 4.0, 1024.0)
+        .SelectAllNotes => {
+            if s.active_pattern_index() is .Some(pix) {
+                s.selected_notes.clear()
+                for n in s.core.project.patterns[pix].notes { s.selected_notes.push(n.id) }
+                s.status_msg = "Selected ${s.selected_notes.len()} notes"
+            }
         }
-        .SetMenu { menu } => {
-            s.open_menu = if s.open_menu == menu { .None } else { menu }
+        .DuplicateSelectedNotes => {
+            if s.active_pattern_index() is .Some(pix) {
+                s.push_undo()
+                if s.selected_notes.is_empty() {
+                    let len = s.core.project.patterns[pix].length_beats
+                    let orig_n = s.core.project.patterns[pix].notes.len()
+                    for i in 0..orig_n {
+                        let n = s.core.project.patterns[pix].notes[i]
+                        let nid = s.core.project.alloc_id()
+                        s.core.project.patterns[pix].notes.push(requiem_core.Note { id: nid, pitch: n.pitch, start_beat: n.start_beat + len, duration_beats: n.duration_beats, velocity: n.velocity })
+                    }
+                    s.core.project.patterns[pix].length_beats = len * 2.0
+                } else {
+                    let max_end: f64 = 0.0
+                    let min_start: f64 = 999999.0
+                    for n in s.core.project.patterns[pix].notes {
+                        if s.selected_notes.contains(n.id) {
+                            if n.start_beat < min_start { min_start = n.start_beat }
+                            if n.start_beat + n.duration_beats > max_end { max_end = n.start_beat + n.duration_beats }
+                        }
+                    }
+                    let shift = std.f64.max(max_end - min_start, s.snap_step())
+                    let added: Vec<u64> = []
+                    let orig_n = s.core.project.patterns[pix].notes.len()
+                    for i in 0..orig_n {
+                        let n = s.core.project.patterns[pix].notes[i]
+                        if s.selected_notes.contains(n.id) {
+                            let nid = s.core.project.alloc_id()
+                            s.core.project.patterns[pix].notes.push(requiem_core.Note { id: nid, pitch: n.pitch, start_beat: n.start_beat + shift, duration_beats: n.duration_beats, velocity: n.velocity })
+                            added.push(nid)
+                        }
+                    }
+                    s.selected_notes = move added
+                }
+                s.status_msg = "Duplicated notes"
+            }
         }
-        .ToggleBrowser => {
-            s.show_browser = !s.show_browser
-            s.open_menu = .None
+        .TransposeSelected { semitones } => {
+            if !s.selected_notes.is_empty() {
+                if s.active_pattern_index() is .Some(pix) {
+                    s.push_undo()
+                    for ni in 0..s.core.project.patterns[pix].notes.len() {
+                        if s.selected_notes.contains(s.core.project.patterns[pix].notes[ni].id) {
+                            let p = s.core.project.patterns[pix].notes[ni].pitch.to_i32() + semitones
+                            s.core.project.patterns[pix].notes[ni].pitch = std.num.clamp(p, 12, 108).to_u8()
+                        }
+                    }
+                    s.status_msg = "Transposed ${semitones} st"
+                }
+            }
         }
-        .TogglePlaylist => {
-            s.show_playlist = !s.show_playlist
-            s.open_menu = .None
+        .NudgeSelected { beats } => {
+            if !s.selected_notes.is_empty() {
+                if s.active_pattern_index() is .Some(pix) {
+                    s.push_undo()
+                    for ni in 0..s.core.project.patterns[pix].notes.len() {
+                        if s.selected_notes.contains(s.core.project.patterns[pix].notes[ni].id) {
+                            s.core.project.patterns[pix].notes[ni].start_beat = std.f64.max(s.core.project.patterns[pix].notes[ni].start_beat + beats, 0.0)
+                        }
+                    }
+                }
+            }
         }
-        .ToggleMixer => {
-            s.show_mixer = !s.show_mixer
-            s.open_menu = .None
-        }
-        .ToggleInspector => {
-            s.show_inspector = !s.show_inspector
-            s.open_menu = .None
-        }
-        .ToggleSynthRack => {
-            s.show_synth_rack = !s.show_synth_rack
-            s.open_menu = .None
-        }
+
+        .SetMenu { menu } => s.open_menu = if s.open_menu == menu { .None } else { menu }
+        .ToggleBrowser => { s.show_browser = !s.show_browser; s.open_menu = .None }
+        .TogglePlaylist => { s.show_playlist = !s.show_playlist; s.open_menu = .None }
+        .ToggleAutomation => { s.show_automation = !s.show_automation; s.open_menu = .None }
+        .ToggleMixer => { s.show_mixer = !s.show_mixer; s.open_menu = .None }
+        .ToggleInspector => { s.show_inspector = !s.show_inspector; s.open_menu = .None }
+        .ToggleSynthRack => { s.show_synth_rack = !s.show_synth_rack; s.open_menu = .None }
+        .SetInspectorTab { tab } => { s.inspector_tab = tab; s.show_inspector = true }
+
         .NewProject => {
             s.open_menu = .None
+            s.push_undo()
             s.core.playing = false
             s.core.panic()
             s.core.set_project(requiem_core.Project.new_empty())
@@ -523,8 +800,25 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             s.selected_notes.clear()
             s.status_msg = "Created new Requiem project"
         }
+        .LoadBossMetal => {
+            s.open_menu = .None
+            s.ctx_menu = .None
+            s.core.playing = false
+            s.core.panic()
+            s.core.set_project(requiem_core.Project.boss_battle_metal())
+            s.queue_track_loads()
+            s.core.seek_beat(0.0)
+            s.selected_track = 0u64
+            s.scale_root = 4u8
+            s.scale_kind = .Phrygian
+            s.show_automation = true
+            s.selected_notes.clear()
+            s.auto_focus_roll_pitch()
+            s.status_msg = "Loaded Crimson Citadel Boss (180 BPM — CryptAmp + VGM Crusher + Metal Kit)"
+        }
         .LoadCyberspace => {
             s.open_menu = .None
+            s.ctx_menu = .None
             s.core.playing = false
             s.core.panic()
             let p = load_cyberspace_project()
@@ -534,10 +828,12 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             s.core.seek_beat(0.0)
             s.selected_track = 0u64
             s.selected_notes.clear()
+            s.auto_focus_roll_pitch()
             s.status_msg = "Loaded ${nm}"
         }
         .LoadStarterBeat => {
             s.open_menu = .None
+            s.ctx_menu = .None
             s.core.playing = false
             s.core.panic()
             s.core.set_project(requiem_core.Project.default_starter_beat())
@@ -545,64 +841,79 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             s.core.seek_beat(0.0)
             s.selected_track = 0u64
             s.selected_notes.clear()
+            s.auto_focus_roll_pitch()
             s.status_msg = "Loaded Nocturne Starter Beat (136 BPM)"
         }
         .OpenFile => {
             s.open_menu = .None
-            if requiem_native.open_file_dialog(0) is .Some(path) {
-                s.load_any_path(path)
-            }
+            if requiem_native.open_file_dialog(0) is .Some(path) { s.load_any_path(path) }
         }
         .ImportFlp => {
             s.open_menu = .None
-            if requiem_native.open_file_dialog(0) is .Some(path) {
-                s.load_any_path(path)
-            }
+            if requiem_native.open_file_dialog(0) is .Some(path) { s.load_any_path(path) }
         }
         .ImportMidi => {
             s.open_menu = .None
-            if requiem_native.open_file_dialog(0) is .Some(path) {
-                s.load_any_path(path)
-            }
+            if requiem_native.open_file_dialog(0) is .Some(path) { s.load_any_path(path) }
         }
         .LoadBrowserFlp { path } => {
             s.ctx_menu = .None
             s.load_any_path(path)
         }
+        .LoadKitPath { path } => {
+            s.ctx_menu = .None
+            s.load_kit_onto_selected(path)
+        }
         .SaveProject => {
             s.open_menu = .None
             if requiem_native.save_file_dialog(3) is .Some(path) {
                 let json = requiem_core.encode_project_json(s.core.project)
-                let ok = std.sys.write_text(path, json) catch { _ => () }
-                let _ = ok
+                let _ = std.sys.write_text(path, json) catch { _ => () }
                 s.status_msg = "Saved project to ${requiem_core.file_basename(path)}"
             }
         }
         .ExportMidi => {
             s.open_menu = .None
             if requiem_native.save_file_dialog(5) is .Some(path) {
-                let res = requiem_core.export_midi_file(s.core.project, path) catch { _ => () }
-                let _ = res
+                let _ = requiem_core.export_midi_file(s.core.project, path) catch { _ => () }
                 s.status_msg = "Exported MIDI to ${requiem_core.file_basename(path)}"
             }
         }
         .ExportWav => {
             s.open_menu = .None
             if requiem_native.save_file_dialog(4) is .Some(path) {
-                let res = requiem_dsp.render_project_to_wav(s.core.project, 44100u32, 180.0, path) catch { _ => () }
-                let _ = res
+                let _ = requiem_dsp.render_project_to_wav(s.core.project, 44100u32, 180.0, path) catch { _ => () }
                 s.status_msg = "Exported stereo WAV to ${requiem_core.file_basename(path)}"
             }
         }
+        .ExportStems => {
+            s.open_menu = .None
+            if requiem_native.save_file_dialog(4) is .Some(path) {
+                let stem_dir = "${path}_stems"
+                let cnt = requiem_dsp.export_project_stems(s.core.project, 44100u32, 180.0, stem_dir) catch { _ => 0u64 }
+                s.status_msg = "Exported ${cnt} WAV stems into ${requiem_core.file_basename(stem_dir)}"
+            }
+        }
+
         .SelectTrack { idx } => {
             if idx < s.core.project.tracks.len() {
                 s.selected_track = idx
                 s.core.active_track_ix = idx
                 s.selected_notes.clear()
+                s.auto_focus_roll_pitch()
+            }
+        }
+        .OpenTrackFx { idx } => {
+            if idx < s.core.project.tracks.len() {
+                s.selected_track = idx
+                s.core.active_track_ix = idx
+                s.inspector_tab = .FxRack
+                s.show_inspector = true
             }
         }
         .AddSynthTrack { preset_idx } => {
             s.open_menu = .None
+            s.push_undo()
             let presets = requiem_core.SynthParams.presets()
             let pr = presets[preset_idx % presets.len()].clone()
             let tname = pr.preset_name.clone()
@@ -621,11 +932,13 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 clips: [requiem_core.PlaylistClip { id: clip_id, pattern_id: pat_id, start_beat: 0.0, length_beats: len_b }],
             })
             s.core.sync_slots()
+            s.track_states.push(.Ready)
             s.selected_track = s.core.project.tracks.len() - 1u64
             s.status_msg = "Added synth track"
         }
         .AddDrumTrack { drum } => {
             s.open_menu = .None
+            s.push_undo()
             let tname = drum.label()
             let pat_id = s.core.project.alloc_id()
             let clip_id = s.core.project.alloc_id()
@@ -642,12 +955,14 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 clips: [requiem_core.PlaylistClip { id: clip_id, pattern_id: pat_id, start_beat: 0.0, length_beats: len_b }],
             })
             s.core.sync_slots()
+            s.track_states.push(.Ready)
             s.selected_track = s.core.project.tracks.len() - 1u64
             s.core.preview_drum(drum)
             s.status_msg = "Added drum track: ${drum.label()}"
         }
         .AddVstTrack => {
             s.open_menu = .None
+            s.push_undo()
             let pat_id = s.core.project.alloc_id()
             let clip_id = s.core.project.alloc_id()
             let tr_id = s.core.project.alloc_id()
@@ -656,54 +971,39 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             let col = requiem_core.track_palette(s.core.project.tracks.len())
             s.core.project.tracks.push(requiem_core.Track {
                 id: tr_id,
-                name: "VST Instrument",
+                name: "VST / Kit",
                 color: col,
-                instrument: .Vst { params: requiem_core.VstPluginParams { plugin_name: "VST Instrument" } },
+                instrument: .Vst { params: requiem_core.VstPluginParams { plugin_name: "VST / Portable Kit" } },
                 volume: 0.82,
                 clips: [requiem_core.PlaylistClip { id: clip_id, pattern_id: pat_id, start_beat: 0.0, length_beats: len_b }],
             })
             s.core.sync_slots()
+            s.track_states.push(.Missing)
             s.selected_track = s.core.project.tracks.len() - 1u64
-            s.status_msg = "Added VST track — click Browse in Inspector to load .dll/.vst3"
+            s.status_msg = "Added VST/Kit track — Browse .dll/.vst3 or Load .prismkit in Inspector"
         }
         .DeleteTrack { idx } => {
             if s.core.project.tracks.len() > 1u64 && idx < s.core.project.tracks.len() {
+                s.push_undo()
                 let keep: Vec<requiem_core.Track> = []
+                let keep_st: Vec<TrackLoadState> = []
                 for i in 0..s.core.project.tracks.len() {
                     if i != idx {
                         keep.push(s.core.project.tracks[i].clone())
+                        keep_st.push(if i < s.track_states.len() { s.track_states[i] } else { .Ready })
                     }
                 }
                 s.core.project.tracks = move keep
-                if s.selected_track >= s.core.project.tracks.len() {
-                    s.selected_track = s.core.project.tracks.len() - 1u64
-                }
+                s.track_states = move keep_st
+                if s.selected_track >= s.core.project.tracks.len() { s.selected_track = s.core.project.tracks.len() - 1u64 }
                 s.status_msg = "Removed track"
             }
         }
-        .ToggleMute { idx } => {
-            if idx < s.core.project.tracks.len() {
-                s.core.project.tracks[idx].mute = !s.core.project.tracks[idx].mute
-            }
-        }
-        .ToggleSolo { idx } => {
-            if idx < s.core.project.tracks.len() {
-                s.core.project.tracks[idx].solo = !s.core.project.tracks[idx].solo
-            }
-        }
-        .SetTrackVolume { idx, norm } => {
-            if idx < s.core.project.tracks.len() {
-                s.core.project.tracks[idx].volume = std.f32.clamp(norm * 1.25, 0.0, 1.25)
-            }
-        }
-        .SetTrackPan { idx, norm } => {
-            if idx < s.core.project.tracks.len() {
-                s.core.project.tracks[idx].pan = std.f32.clamp(norm * 2.0 - 1.0, -1.0, 1.0)
-            }
-        }
-        .SetMasterVolume { norm } => {
-            s.core.project.master_volume = std.f32.clamp(norm * 1.25, 0.0, 1.25)
-        }
+        .ToggleMute { idx } => { if idx < s.core.project.tracks.len() { s.core.project.tracks[idx].mute = !s.core.project.tracks[idx].mute } }
+        .ToggleSolo { idx } => { if idx < s.core.project.tracks.len() { s.core.project.tracks[idx].solo = !s.core.project.tracks[idx].solo } }
+        .SetTrackVolume { idx, norm } => { if idx < s.core.project.tracks.len() { s.core.project.tracks[idx].volume = std.f32.clamp(norm * 1.25, 0.0, 1.25) } }
+        .SetTrackPan { idx, norm } => { if idx < s.core.project.tracks.len() { s.core.project.tracks[idx].pan = std.f32.clamp(norm * 2.0 - 1.0, -1.0, 1.0) } }
+        .SetMasterVolume { norm } => { s.core.project.master_volume = std.f32.clamp(norm * 1.25, 0.0, 1.25) }
         .OpenTrackGui { idx } => {
             if idx < s.core.project.tracks.len() {
                 s.selected_track = idx
@@ -713,28 +1013,99 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                         let probe = if params.plugin_path.is_empty() { 0 } else { requiem_native.vst_probe(params.plugin_path) }
                         if probe == 1 {
                             let ok = requiem_native.open_vst_editor(params.plugin_path, params.plugin_name)
-                            if ok {
-                                s.status_msg = "Opened native VST2 GUI: ${params.plugin_name}"
-                            } else {
+                            if ok { s.status_msg = "Opened native VST2 GUI: ${params.plugin_name}" }
+                            else {
                                 if idx < s.track_states.len() { s.track_states[idx] = .Broken }
                                 s.status_msg = "Native GUI failed to open for ${params.plugin_name}"
                             }
                         } else if probe == 2 {
                             if idx < s.track_states.len() { s.track_states[idx] = .Fallback }
                             s.show_inspector = true
-                            s.status_msg = "${params.plugin_name} is VST3 (using synth fallback — VST3 GUI bridge pending)"
+                            s.status_msg = "${params.plugin_name} is VST3 — load a .prismkit or browse VST2 .dll"
                         } else {
                             if idx < s.track_states.len() { s.track_states[idx] = .Broken }
                             s.show_inspector = true
-                            s.status_msg = "Plugin binary missing or broken: ${params.plugin_name} (Browse in Inspector)"
+                            s.status_msg = "Plugin binary missing or broken: ${params.plugin_name}"
                         }
                     }
-                    .Sampler { .. } => {
-                        s.show_inspector = true
-                    }
+                    .Sampler { .. } => s.show_inspector = true
                 }
             }
         }
+
+        // Homemade FX Rack controls
+        .ToggleFx { which } => {
+            if s.selected_track < s.core.project.tracks.len() {
+                match which {
+                    .Amp => s.core.project.tracks[s.selected_track].fx.amp_enabled = !s.core.project.tracks[s.selected_track].fx.amp_enabled
+                    .AmpCab => s.core.project.tracks[s.selected_track].fx.amp_cab = !s.core.project.tracks[s.selected_track].fx.amp_cab
+                    .Crush => s.core.project.tracks[s.selected_track].fx.crush_enabled = !s.core.project.tracks[s.selected_track].fx.crush_enabled
+                    .DrumFx => s.core.project.tracks[s.selected_track].fx.drum_fx_enabled = !s.core.project.tracks[s.selected_track].fx.drum_fx_enabled
+                    .DelayDivCycle => s.core.project.tracks[s.selected_track].fx.delay_div = (s.core.project.tracks[s.selected_track].fx.delay_div + 1u8) % 4u8
+                }
+            }
+        }
+        .SetFxParam { param, norm } => {
+            if s.selected_track < s.core.project.tracks.len() {
+                let v = std.f32.clamp(norm, 0.0, 1.0)
+                match param {
+                    .AmpGain => s.core.project.tracks[s.selected_track].fx.amp_gain = v
+                    .AmpBass => s.core.project.tracks[s.selected_track].fx.amp_bass = v * 2.0 - 1.0
+                    .AmpMid => s.core.project.tracks[s.selected_track].fx.amp_mid = v * 2.0 - 1.0
+                    .AmpTreble => s.core.project.tracks[s.selected_track].fx.amp_treble = v * 2.0 - 1.0
+                    .AmpGate => s.core.project.tracks[s.selected_track].fx.amp_gate = v
+                    .CrushBits => s.core.project.tracks[s.selected_track].fx.crush_bits = 3.0 + v * 13.0
+                    .CrushDownsample => s.core.project.tracks[s.selected_track].fx.crush_downsample = 1.0 + v * 23.0
+                    .CrushMix => s.core.project.tracks[s.selected_track].fx.crush_mix = v
+                    .DrumPunch => s.core.project.tracks[s.selected_track].fx.drum_punch = v
+                    .DrumSmash => s.core.project.tracks[s.selected_track].fx.drum_smash = v
+                    .DrumRoom => s.core.project.tracks[s.selected_track].fx.drum_room = v
+                    .EqLow => s.core.project.tracks[s.selected_track].fx.eq_low_db = v * 24.0 - 12.0
+                    .EqMid => s.core.project.tracks[s.selected_track].fx.eq_mid_db = v * 24.0 - 12.0
+                    .EqHigh => s.core.project.tracks[s.selected_track].fx.eq_high_db = v * 24.0 - 12.0
+                    .DelayMix => s.core.project.tracks[s.selected_track].fx.delay_mix = v
+                    .DelayFeedback => s.core.project.tracks[s.selected_track].fx.delay_feedback = v * 0.84
+                    .ReverbMix => s.core.project.tracks[s.selected_track].fx.reverb_mix = v
+                    .ReverbSize => s.core.project.tracks[s.selected_track].fx.reverb_size = 0.2 + v * 0.8
+                }
+            }
+        }
+        .ApplyFxPreset { kind } => {
+            if s.selected_track < s.core.project.tracks.len() {
+                s.core.project.tracks[s.selected_track].fx = match kind {
+                    .MetalRhythm => requiem_core.TrackFxParams { amp_enabled: true, amp_gain: 0.80, amp_bass: 0.22, amp_mid: -0.30, amp_treble: 0.36, amp_gate: 0.16, amp_cab: true, eq_high_db: 2.0 }
+                    .LeadShred => requiem_core.TrackFxParams { amp_enabled: true, amp_gain: 0.72, amp_bass: 0.05, amp_mid: 0.25, amp_treble: 0.35, amp_gate: 0.10, amp_cab: true, delay_mix: 0.28, delay_div: 1u8, delay_feedback: 0.42, reverb_mix: 0.22, reverb_size: 0.78 }
+                    .BitCrusher8 => requiem_core.TrackFxParams { crush_enabled: true, crush_bits: 6.0, crush_downsample: 4.5, crush_mix: 0.80, delay_mix: 0.15, delay_div: 0u8, delay_feedback: 0.28 }
+                    .MetalDrumBus => requiem_core.TrackFxParams { drum_fx_enabled: true, drum_punch: 0.72, drum_smash: 0.55, drum_room: 0.24, eq_low_db: 2.5, eq_high_db: 3.0 }
+                    .BypassAll => requiem_core.TrackFxParams {}
+                }
+                s.status_msg = "Applied FX Rack preset to active track"
+            }
+        }
+
+        // Automation controls
+        .ToggleTrackAuto => {
+            if s.selected_track < s.core.project.tracks.len() {
+                s.core.project.tracks[s.selected_track].auto_lane.enabled = !s.core.project.tracks[s.selected_track].auto_lane.enabled
+            }
+        }
+        .CycleAutoTarget => {
+            if s.selected_track < s.core.project.tracks.len() {
+                s.core.project.tracks[s.selected_track].auto_lane.target = s.core.project.tracks[s.selected_track].auto_lane.target.next()
+            }
+        }
+        .SetAutoPoint { beat, value } => {
+            if s.selected_track < s.core.project.tracks.len() {
+                s.core.project.tracks[s.selected_track].auto_lane.set_point(beat, value)
+            }
+        }
+        .ClearAutoLane => {
+            if s.selected_track < s.core.project.tracks.len() {
+                s.core.project.tracks[s.selected_track].auto_lane.points.clear()
+                s.core.project.tracks[s.selected_track].auto_lane.enabled = false
+            }
+        }
+
         .ApplySynthPreset { preset_idx } => {
             if s.selected_track < s.core.project.tracks.len() {
                 let presets = requiem_core.SynthParams.presets()
@@ -767,21 +1138,18 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                         let json = requiem_core.encode_synth_json(params)
                         let _ = std.sys.write_text(full, json) catch { _ => () }
                         s.user_presets.clear()
-                        scan_user_presets(pdir, mut s.user_presets)
+                        scan_ext_files(pdir, ".json", mut s.user_presets)
                         s.status_msg = "Saved preset to ${fname}"
                     }
                 }
             }
         }
-        .SetSynthParam { param, norm } => {
-            s.set_synth_param(param, std.f32.clamp(norm, 0.0, 1.0))
-        }
+        .SetSynthParam { param, norm } => s.set_synth_param(param, std.f32.clamp(norm, 0.0, 1.0))
         .StepUnisonVoices { delta } => {
             if s.selected_track < s.core.project.tracks.len() {
                 if s.core.project.tracks[s.selected_track].instrument is .Synth { params } {
                     let next = params.clone()
-                    let cur = next.unison_voices.to_i32() + delta
-                    next.unison_voices = std.num.clamp(cur, 1, 7).to_u8()
+                    next.unison_voices = std.num.clamp(next.unison_voices.to_i32() + delta, 1, 7).to_u8()
                     s.core.project.tracks[s.selected_track].instrument = .Synth { params: move next }
                 }
             }
@@ -818,9 +1186,7 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
         }
         .ApplyDrumToSelected { drum } => {
             if s.selected_track < s.core.project.tracks.len() {
-                s.core.project.tracks[s.selected_track].instrument = .Sampler {
-                    params: requiem_core.SamplerParams.drum(drum, .None),
-                }
+                s.core.project.tracks[s.selected_track].instrument = .Sampler { params: requiem_core.SamplerParams.drum(drum, .None) }
                 s.core.set_track_sample(s.core.project.tracks[s.selected_track].id, .None)
                 s.core.preview_drum(drum)
                 s.status_msg = "Assigned ${drum.label()} to active track"
@@ -855,14 +1221,13 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                     let loaded_opt: Option<requiem_dsp.LoadedSample> = try requiem_dsp.load_wav_file(path)
                     if move loaded_opt is .Some(sample) {
                         let tid = s.core.project.tracks[s.selected_track].id
-                        let sp = requiem_core.SamplerParams {
-                            sample_path: .Some(path.clone()),
-                            builtin_drum: .DanceKick,
+                        s.core.project.tracks[s.selected_track].instrument = .Sampler {
+                            params: requiem_core.SamplerParams { sample_path: .Some(path.clone()), builtin_drum: .MetalKick },
                         }
-                        s.core.project.tracks[s.selected_track].instrument = .Sampler { params: move sp }
                         s.core.preview_sample(sample.clone())
                         s.core.set_track_sample(tid, .Some(move sample))
-                        s.status_msg = "Loaded WAV sample: ${requiem_core.file_basename(path)}"
+                        if s.selected_track < s.track_states.len() { s.track_states[s.selected_track] = .Ready }
+                        s.status_msg = "Loaded WAV: ${requiem_core.file_basename(path)}"
                     }
                 }
             }
@@ -873,16 +1238,18 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                     let nm = requiem_core.file_basename(path)
                     let probe = requiem_native.vst_probe(path)
                     s.core.project.tracks[s.selected_track].instrument = .Vst {
-                        params: requiem_core.VstPluginParams {
-                            plugin_name: nm.clone(),
-                            plugin_path: path.clone(),
-                        },
+                        params: requiem_core.VstPluginParams { plugin_name: nm.clone(), plugin_path: path.clone() },
                     }
                     if s.selected_track < s.track_states.len() {
                         s.track_states[s.selected_track] = if probe == 1 { .Ready } else if probe == 2 { .Fallback } else { .Broken }
                     }
-                    s.status_msg = if probe == 1 { "Loaded native VST2: ${nm}" } else if probe == 2 { "Selected VST3 (synth fallback): ${nm}" } else { "Could not load VST binary: ${nm}" }
+                    s.status_msg = if probe == 1 { "Loaded native VST2: ${nm}" } else if probe == 2 { "Selected VST3 (fallback): ${nm}" } else { "Broken VST binary: ${nm}" }
                 }
+            }
+        }
+        .LoadTrackKitDialog => {
+            if requiem_native.open_file_dialog(6) is .Some(path) {
+                s.load_kit_onto_selected(path)
             }
         }
         .OpenNativeVstGui => {
@@ -891,86 +1258,68 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                     let probe = if params.plugin_path.is_empty() { 0 } else { requiem_native.vst_probe(params.plugin_path) }
                     if probe == 1 {
                         let ok = requiem_native.open_vst_editor(params.plugin_path, params.plugin_name)
-                        if !ok && s.selected_track < s.track_states.len() {
-                            s.track_states[s.selected_track] = .Broken
-                        }
-                        s.status_msg = if ok { "Opened native VST GUI window" } else { "Native VST GUI failed to open" }
+                        if !ok && s.selected_track < s.track_states.len() { s.track_states[s.selected_track] = .Broken }
+                        s.status_msg = if ok { "Opened native VST2 GUI window" } else { "Native VST2 GUI failed to open" }
                     } else {
-                        if s.selected_track < s.track_states.len() {
-                            s.track_states[s.selected_track] = if probe == 2 { .Fallback } else { .Broken }
-                        }
-                        s.status_msg = "Native VST2 GUI unavailable — plugin missing or unsupported format"
+                        if s.selected_track < s.track_states.len() { s.track_states[s.selected_track] = if probe == 2 { .Fallback } else { .Broken } }
+                        s.status_msg = "Native VST2 GUI unavailable — load a .prismkit or browse VST2 .dll"
                     }
                 }
             }
         }
-        .SetBrowserFilter { text } => {
-            s.browser_filter = move text
-        }
+
+        .SetBrowserFilter { text } => s.browser_filter = move text
         .ToggleBrowserSec { sec } => {
             if sec == 0u8 { s.sec_examples = !s.sec_examples }
             else if sec == 1u8 { s.sec_drums = !s.sec_drums }
             else if sec == 2u8 { s.sec_presets = !s.sec_presets }
             else if sec == 3u8 { s.sec_projects = !s.sec_projects }
+            else if sec == 4u8 { s.sec_kits = !s.sec_kits }
         }
-        .PreviewDrum { drum } => {
-            s.core.preview_drum(drum)
-            s.status_msg = "Preview: ${drum.label()}"
-        }
+        .PreviewDrum { drum } => { s.core.preview_drum(drum); s.status_msg = "Preview: ${drum.label()}" }
         .RefreshBrowser => {
             s.flp_projects.clear()
             if requiem_native.env_userprofile() is .Some(up) {
                 scan_flp_projects(std.path.join(up, "Documents/Image-Line/FL Studio/Projects"), 2u64, mut s.flp_projects)
             }
             s.user_presets.clear()
+            s.portable_kits.clear()
             if requiem_native.env_appdata() is .Some(ad) {
-                scan_user_presets(std.path.join(ad, "RequiemDAW/presets"), mut s.user_presets)
+                scan_ext_files(std.path.join(ad, "RequiemDAW/presets"), ".json", mut s.user_presets)
+                scan_ext_files(std.path.join(ad, "RequiemDAW/kits"), ".prismkit", mut s.portable_kits)
+                scan_ext_files(std.path.join(ad, "PrismDAW/kits"), ".prismkit", mut s.portable_kits)
             }
-            s.status_msg = "Refreshed Browser (${s.flp_projects.len()} FLPs, ${s.user_presets.len()} presets)"
+            s.status_msg = "Refreshed Browser (${s.flp_projects.len()} FLPs, ${s.portable_kits.len()} kits)"
         }
-        .HoverBrowserItem { kind, name, path } => {
-            s.hovered_browser = .Some(BrowserCtxTarget { kind, name: move name, path: move path })
-        }
-        .OpenBrowserCtx { kind, name, path } => {
-            s.ctx_menu = .Some(BrowserCtxTarget { kind, name: move name, path: move path })
-        }
-        .CloseBrowserCtx => {
-            s.ctx_menu = .None
-        }
+        .HoverBrowserItem { kind, name, path } => s.hovered_browser = .Some(BrowserCtxTarget { kind, name: move name, path: move path })
+        .OpenBrowserCtx { kind, name, path } => s.ctx_menu = .Some(BrowserCtxTarget { kind, name: move name, path: move path })
+        .CloseBrowserCtx => s.ctx_menu = .None
         .RevealInExplorer { path } => {
             s.ctx_menu = .None
-            let ok = requiem_native.reveal_in_explorer(path)
-            s.status_msg = if ok { "Revealed in Explorer" } else { "Could not open Explorer for path" }
+            let _ = requiem_native.reveal_in_explorer(path)
+            s.status_msg = "Revealed in Explorer"
         }
-        .SeekBeat { beat } => {
-            s.core.seek_beat(beat)
-            requiem_native.audio_flush()
-        }
+
+        .SeekBeat { beat } => { s.core.seek_beat(beat); requiem_native.audio_flush() }
         .PlaylistScroll { dx, dy } => {
-            if std.f32.abs(dx) > 0.1 {
-                s.follow_playhead = false
-            }
+            if std.f32.abs(dx) > 0.1 { s.follow_playhead = false }
             s.playlist_scroll_x = std.f32.max(s.playlist_scroll_x + dx, 0.0)
             let max_y = std.f32.max((s.core.project.tracks.len().to_f32() * 22.0) - 120.0, 0.0)
             s.playlist_scroll_y = std.f32.clamp(s.playlist_scroll_y + dy, 0.0, max_y)
         }
         .MixerScroll { delta } => {
             let max_idx = if s.core.project.tracks.len() > 1u64 { s.core.project.tracks.len() - 1u64 } else { 0u64 }
-            let next = s.mixer_scroll_idx.to_i64() + delta
-            s.mixer_scroll_idx = std.num.clamp(next, 0, max_idx.to_i64()).to_u64()
+            s.mixer_scroll_idx = std.num.clamp(s.mixer_scroll_idx.to_i64() + delta, 0, max_idx.to_i64()).to_u64()
         }
-        .PlaylistZoom { factor } => {
-            s.playlist_zoom = std.f32.clamp(s.playlist_zoom * factor, 4.0, 96.0)
-        }
+        .PlaylistZoom { factor } => s.playlist_zoom = std.f32.clamp(s.playlist_zoom * factor, 4.0, 96.0)
         .PlaylistClick { track_idx, beat, right_click } => {
             if track_idx < s.core.project.tracks.len() {
                 s.selected_track = track_idx
                 if right_click {
+                    s.push_undo()
                     let keep: Vec<requiem_core.PlaylistClip> = []
                     for cl in s.core.project.tracks[track_idx].clips {
-                        if !(beat >= cl.start_beat && beat <= cl.start_beat + cl.length_beats) {
-                            keep.push(cl)
-                        }
+                        if !(beat >= cl.start_beat && beat <= cl.start_beat + cl.length_beats) { keep.push(cl) }
                     }
                     s.core.project.tracks[track_idx].clips = move keep
                 } else {
@@ -979,36 +1328,22 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 }
             }
         }
-        .SetPianoTool { tool } => {
-            s.piano_tool = tool
-            s.marquee_active = false
-        }
-        .CycleSnap => {
-            s.snap_div = match s.snap_div {
-                4u64 => 8u64
-                8u64 => 16u64
-                16u64 => 32u64
-                _ => 4u64
-            }
-        }
-        .ToggleGhost => { s.show_ghost = !s.show_ghost }
-        .ToggleVel => { s.show_vel = !s.show_vel }
-        .CycleScaleRoot => { s.scale_root = (s.scale_root + 1u8) % 12u8 }
-        .CycleScaleKind => { s.scale_kind = s.scale_kind.next() }
+
+        .SetPianoTool { tool } => { s.piano_tool = tool; s.marquee_active = false; s.drag_mode = .None }
+        .CycleSnap => { s.snap_div = match s.snap_div { 4u64 => 8u64, 8u64 => 16u64, 16u64 => 32u64, _ => 4u64 } }
+        .ToggleGhost => s.show_ghost = !s.show_ghost
+        .ToggleVel => s.show_vel = !s.show_vel
+        .CycleScaleRoot => s.scale_root = (s.scale_root + 1u8) % 12u8
+        .CycleScaleKind => s.scale_kind = s.scale_kind.next()
         .DuplicatePattern => {
             if s.active_pattern_index() is .Some(pix) {
+                s.push_undo()
                 let len = s.core.project.patterns[pix].length_beats
                 let orig_n = s.core.project.patterns[pix].notes.len()
                 for i in 0..orig_n {
                     let n = s.core.project.patterns[pix].notes[i]
                     let nid = s.core.project.alloc_id()
-                    s.core.project.patterns[pix].notes.push(requiem_core.Note {
-                        id: nid,
-                        pitch: n.pitch,
-                        start_beat: n.start_beat + len,
-                        duration_beats: n.duration_beats,
-                        velocity: n.velocity,
-                    })
+                    s.core.project.patterns[pix].notes.push(requiem_core.Note { id: nid, pitch: n.pitch, start_beat: n.start_beat + len, duration_beats: n.duration_beats, velocity: n.velocity })
                 }
                 s.core.project.patterns[pix].length_beats = len * 2.0
                 if s.core.project.tracks[s.selected_track].clips.len() > 0u64 {
@@ -1019,26 +1354,20 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
         }
         .ClearPattern => {
             if s.active_pattern_index() is .Some(pix) {
+                s.push_undo()
                 s.core.project.patterns[pix].notes.clear()
                 s.selected_notes.clear()
                 s.status_msg = "Cleared active pattern"
             }
         }
-        .PrZoomX { factor } => {
-            s.pr_zoom_x = std.f32.clamp(s.pr_zoom_x * factor, 18.0, 220.0)
-        }
+        .PrZoomX { factor } => s.pr_zoom_x = std.f32.clamp(s.pr_zoom_x * factor, 18.0, 220.0)
         .PrScroll { dx, dy } => {
-            if std.f32.abs(dx) > 0.1 {
-                s.follow_playhead = false
-            }
+            if std.f32.abs(dx) > 0.1 { s.follow_playhead = false }
             s.pr_scroll_x = std.f32.max(s.pr_scroll_x + dx, 0.0)
             s.pr_scroll_y = std.f32.clamp(s.pr_scroll_y + dy, 0.0, 1120.0)
         }
         .PrPointerDown { beat, pitch, right_click, shift } => {
-            let .Some(pix) = s.active_pattern_index() else {
-                return
-            }
-            // Hit-test existing note
+            let .Some(pix) = s.active_pattern_index() else { return }
             let hit: Option<u64> = .None
             for ni in 0..s.core.project.patterns[pix].notes.len() {
                 let n = s.core.project.patterns[pix].notes[ni]
@@ -1050,11 +1379,10 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
 
             if right_click || s.piano_tool == .Erase {
                 if hit is .Some(hi) {
+                    s.push_undo()
                     let keep: Vec<requiem_core.Note> = []
                     for ni in 0..s.core.project.patterns[pix].notes.len() {
-                        if ni != hi {
-                            keep.push(s.core.project.patterns[pix].notes[ni])
-                        }
+                        if ni != hi { keep.push(s.core.project.patterns[pix].notes[ni]) }
                     }
                     s.core.project.patterns[pix].notes = move keep
                 }
@@ -1063,23 +1391,32 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
 
             match s.piano_tool {
                 .Draw => {
+                    s.push_undo()
                     if hit is .Some(hi) {
-                        let nid = s.core.project.patterns[pix].notes[hi].id
-                        if !shift { s.selected_notes.clear() }
-                        s.selected_notes.push(nid)
+                        let n = s.core.project.patterns[pix].notes[hi]
+                        let edge_beats = (10.0 / std.f32.max(s.pr_zoom_x, 12.0)).to_f64()
+                        if !s.selected_notes.contains(n.id) {
+                            if !shift { s.selected_notes.clear() }
+                            s.selected_notes.push(n.id)
+                        }
+                        s.drag_note_id = n.id
+                        s.drag_start_beat = beat
+                        s.drag_start_pitch = pitch
+                        s.drag_last_beat = s.snap_beat(beat)
+                        s.drag_last_pitch = pitch
+                        s.drag_mode = if beat >= (n.start_beat + n.duration_beats) - edge_beats { .Resize } else { .Move }
                     } else {
                         let sb = s.snap_beat(beat)
                         let dur = std.f64.max(s.snap_step(), 0.25)
                         let nid = s.core.project.alloc_id()
-                        s.core.project.patterns[pix].notes.push(requiem_core.Note {
-                            id: nid,
-                            pitch,
-                            start_beat: sb,
-                            duration_beats: dur,
-                            velocity: 0.86,
-                        })
+                        s.core.project.patterns[pix].notes.push(requiem_core.Note { id: nid, pitch, start_beat: sb, duration_beats: dur, velocity: 0.88 })
                         s.selected_notes.clear()
                         s.selected_notes.push(nid)
+                        s.drag_note_id = nid
+                        s.drag_mode = .Resize
+                        s.drag_start_beat = sb
+                        s.drag_last_beat = sb
+                        s.drag_last_pitch = pitch
                     }
                     if s.selected_track < s.core.project.tracks.len() {
                         s.core.preview_note_on(s.core.project.tracks[s.selected_track].id, pitch, 0.85)
@@ -1087,16 +1424,25 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                     }
                 }
                 .Select => {
-                    s.marquee_active = true
-                    s.marquee_b0 = beat
-                    s.marquee_p0 = pitch
-                    s.marquee_b1 = beat
-                    s.marquee_p1 = pitch
-                    if !shift {
-                        s.selected_notes.clear()
-                    }
                     if hit is .Some(hi) {
-                        s.selected_notes.push(s.core.project.patterns[pix].notes[hi].id)
+                        let n = s.core.project.patterns[pix].notes[hi]
+                        if !s.selected_notes.contains(n.id) {
+                            if !shift { s.selected_notes.clear() }
+                            s.selected_notes.push(n.id)
+                        }
+                        s.push_undo()
+                        s.drag_note_id = n.id
+                        s.drag_mode = .Move
+                        s.drag_last_beat = s.snap_beat(beat)
+                        s.drag_last_pitch = pitch
+                    } else {
+                        s.marquee_active = true
+                        s.drag_mode = .Marquee
+                        s.marquee_b0 = beat
+                        s.marquee_p0 = pitch
+                        s.marquee_b1 = beat
+                        s.marquee_p1 = pitch
+                        if !shift { s.selected_notes.clear() }
                     }
                 }
                 .Slice => {
@@ -1104,16 +1450,11 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                         let n = s.core.project.patterns[pix].notes[hi]
                         let cut = s.snap_beat(beat)
                         if cut > n.start_beat + 0.0625 && cut < n.start_beat + n.duration_beats - 0.0625 {
+                            s.push_undo()
                             let right_dur = (n.start_beat + n.duration_beats) - cut
                             s.core.project.patterns[pix].notes[hi].duration_beats = cut - n.start_beat
                             let nid = s.core.project.alloc_id()
-                            s.core.project.patterns[pix].notes.push(requiem_core.Note {
-                                id: nid,
-                                pitch: n.pitch,
-                                start_beat: cut,
-                                duration_beats: right_dur,
-                                velocity: n.velocity,
-                            })
+                            s.core.project.patterns[pix].notes.push(requiem_core.Note { id: nid, pitch: n.pitch, start_beat: cut, duration_beats: right_dur, velocity: n.velocity })
                         }
                     }
                 }
@@ -1121,26 +1462,57 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             }
         }
         .PrPointerDrag { beat, pitch } => {
-            if s.marquee_active {
-                s.marquee_b1 = beat
-                s.marquee_p1 = pitch
-                if s.active_pattern_index() is .Some(pix) {
-                    let b_lo = std.f64.min(s.marquee_b0, s.marquee_b1)
-                    let b_hi = std.f64.max(s.marquee_b0, s.marquee_b1)
-                    let p_lo = std.num.min(s.marquee_p0, s.marquee_p1)
-                    let p_hi = std.num.max(s.marquee_p0, s.marquee_p1)
-                    s.selected_notes.clear()
-                    for n in s.core.project.patterns[pix].notes {
-                        let n_end = n.start_beat + n.duration_beats
-                        if n.pitch >= p_lo && n.pitch <= p_hi && n_end >= b_lo && n.start_beat <= b_hi {
-                            s.selected_notes.push(n.id)
+            let .Some(pix) = s.active_pattern_index() else { return }
+            match s.drag_mode {
+                .Marquee => {
+                    if s.marquee_active {
+                        s.marquee_b1 = beat
+                        s.marquee_p1 = pitch
+                        let b_lo = std.f64.min(s.marquee_b0, s.marquee_b1)
+                        let b_hi = std.f64.max(s.marquee_b0, s.marquee_b1)
+                        let p_lo = std.num.min(s.marquee_p0, s.marquee_p1)
+                        let p_hi = std.num.max(s.marquee_p0, s.marquee_p1)
+                        s.selected_notes.clear()
+                        for n in s.core.project.patterns[pix].notes {
+                            if n.pitch >= p_lo && n.pitch <= p_hi && n.start_beat + n.duration_beats >= b_lo && n.start_beat <= b_hi {
+                                s.selected_notes.push(n.id)
+                            }
                         }
                     }
                 }
+                .Move => {
+                    let sb = s.snap_beat(beat)
+                    let db = sb - s.drag_last_beat
+                    let dp = pitch.to_i32() - s.drag_last_pitch.to_i32()
+                    if std.f64.abs(db) > 0.001 || dp != 0 {
+                        s.drag_last_beat = sb
+                        s.drag_last_pitch = pitch
+                        for ni in 0..s.core.project.patterns[pix].notes.len() {
+                            if s.selected_notes.contains(s.core.project.patterns[pix].notes[ni].id) {
+                                s.core.project.patterns[pix].notes[ni].start_beat = std.f64.max(s.core.project.patterns[pix].notes[ni].start_beat + db, 0.0)
+                                let np = s.core.project.patterns[pix].notes[ni].pitch.to_i32() + dp
+                                s.core.project.patterns[pix].notes[ni].pitch = std.num.clamp(np, 12, 108).to_u8()
+                            }
+                        }
+                    }
+                }
+                .Resize => {
+                    let sb = s.snap_beat(beat + s.snap_step() * 0.5)
+                    for ni in 0..s.core.project.patterns[pix].notes.len() {
+                        if s.core.project.patterns[pix].notes[ni].id == s.drag_note_id {
+                            let st = s.core.project.patterns[pix].notes[ni].start_beat
+                            let min_d = std.f64.max(s.snap_step(), 0.125)
+                            s.core.project.patterns[pix].notes[ni].duration_beats = std.f64.max(sb - st, min_d)
+                            break
+                        }
+                    }
+                }
+                .None => {}
             }
         }
         .PrPointerUp => {
             s.marquee_active = false
+            s.drag_mode = .None
             if s.audition_pitch is .Some(ap) {
                 if s.selected_track < s.core.project.tracks.len() {
                     s.core.preview_note_off(s.core.project.tracks[s.selected_track].id, ap)
@@ -1151,11 +1523,10 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
         .DeleteSelectedNotes => {
             if !s.selected_notes.is_empty() {
                 if s.active_pattern_index() is .Some(pix) {
+                    s.push_undo()
                     let keep: Vec<requiem_core.Note> = []
                     for n in s.core.project.patterns[pix].notes {
-                        if !s.selected_notes.contains(n.id) {
-                            keep.push(n)
-                        }
+                        if !s.selected_notes.contains(n.id) { keep.push(n) }
                     }
                     s.core.project.patterns[pix].notes = move keep
                     s.selected_notes.clear()
@@ -1168,10 +1539,7 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 let best_d: f64 = 0.5
                 for ni in 0..s.core.project.patterns[pix].notes.len() {
                     let d = std.f64.abs(s.core.project.patterns[pix].notes[ni].start_beat - beat)
-                    if d < best_d {
-                        best_d = d
-                        best_i = .Some(ni)
-                    }
+                    if d < best_d { best_d = d; best_i = .Some(ni) }
                 }
                 if best_i is .Some(bi) {
                     s.core.project.patterns[pix].notes[bi].velocity = std.f32.clamp(vel, 0.08, 1.0)
@@ -1180,10 +1548,9 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
         }
         .AuditionPitch { pitch } => {
             if s.selected_track < s.core.project.tracks.len() {
-                if s.audition_pitch is .Some(prev) {
-                    s.core.preview_note_off(s.core.project.tracks[s.selected_track].id, prev)
-                }
-                s.core.preview_note_on(s.core.project.tracks[s.selected_track].id, pitch, 0.88)
+                let tid = s.core.project.tracks[s.selected_track].id
+                if s.audition_pitch is .Some(prev) { s.core.preview_note_off(tid, prev) }
+                s.core.preview_note_on(tid, pitch, 0.88)
                 s.audition_pitch = .Some(pitch)
             }
         }
@@ -1195,6 +1562,30 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 s.audition_pitch = .None
             }
         }
+    }
+}
+
+priv fn DawState.load_kit_onto_selected(mut s: DawState, path: str) needs { std.sys.Fs } {
+    if s.selected_track >= s.core.project.tracks.len() { return }
+    let kopt: Option<requiem_core.RequiemKit> = try requiem_core.load_kit_file(path)
+    if move kopt is .Some(kit) {
+        let kn = kit.name.clone()
+        let is_dr = kit.is_drum_kit
+        let tid = s.core.project.tracks[s.selected_track].id
+        s.core.project.tracks[s.selected_track].instrument = .Vst {
+            params: requiem_core.VstPluginParams {
+                plugin_name: kn.clone(),
+                plugin_path: "",
+                kit_path: .Some(path.clone()),
+                backend_mode: .PortableKit,
+                is_drum_kit: is_dr,
+            },
+        }
+        s.core.set_track_kit(tid, .Some(move kit))
+        if s.selected_track < s.track_states.len() { s.track_states[s.selected_track] = .Ready }
+        s.status_msg = "Loaded portable kit: ${kn}"
+    } else {
+        s.status_msg = "Failed to load .prismkit file"
     }
 }
 
@@ -1235,6 +1626,7 @@ priv fn DawState.load_any_path(mut s: DawState, path: str) needs { std.sys.Fs } 
                 s.core.playing = false
                 s.core.panic()
                 s.core.set_project(move proj)
+                s.queue_track_loads()
                 s.core.seek_beat(0.0)
                 s.selected_track = 0u64
                 s.status_msg = "Opened project: ${nm}"
@@ -1246,9 +1638,7 @@ priv fn DawState.load_any_path(mut s: DawState, path: str) needs { std.sys.Fs } 
 }
 
 priv fn DawState.set_synth_param(mut s: DawState, param: SynthParamId, v: f32) {
-    if s.selected_track >= s.core.project.tracks.len() {
-        return
-    }
+    if s.selected_track >= s.core.project.tracks.len() { return }
     if s.core.project.tracks[s.selected_track].instrument is .Synth { params } {
         let next = params.clone()
         match param {

@@ -42,6 +42,7 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
                 v.text("pl_hint", "Click ruler/lane to seek  |  R-Click clip to delete  |  Ctrl+Wheel zoom", dim_st)
             }
             v.row("pl_hdr_r", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                draw_pill(mut v, "pl_auto_tog", "Auto", s.show_automation, c_crimson(), .ToggleAutomation)
                 draw_pill(mut v, "pl_zm_out", "-", false, c_crimson(), .PlaylistZoom { factor: 0.80 })
                 v.text("pl_zm_lbl", "Zoom", dim_st)
                 draw_pill(mut v, "pl_zm_in", "+", false, c_crimson(), .PlaylistZoom { factor: 1.25 })
@@ -242,6 +243,90 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
                         }
                     }
                     _ => .Pass
+                }
+            }
+        }
+    }
+
+    // Optional Interactive Automation Curve Lane right below Playlist
+    if s.show_automation && s.selected_track < s.core.project.tracks.len() {
+        let tr = s.core.project.tracks[s.selected_track]
+        let lane = tr.auto_lane
+        let auto_h: f32 = 64.0
+        let zoom = s.playlist_zoom
+        let scroll = s.playlist_scroll_x
+        let ab_st = v.style(ui.Style { bg: .Some(c_base()), border: .Some(c_crimson_dim()), border_w: 1.0 })
+        v.col("auto_panel", ui.Box { w: .Fill, h: .Fixed { pt: auto_h + 24.0 }, style: ab_st }) { mut v =>
+            let ah_st = v.style(ui.Style { bg: .Some(c_panel()), pad: ui.Insets { left: 10.0, top: 2.0, right: 10.0, bottom: 2.0 } })
+            v.row("auto_hdr", ui.Box { h: .Fixed { pt: 24.0 }, align: .Center, justify: .SpaceBetween, style: ah_st }) { mut v =>
+                v.row("ah_l", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    v.text("ah_t", "AUTOMATION  -  ${tr.name}", hdr_st)
+                    draw_pill(mut v, "au_en", if lane.enabled { "ON" } else { "OFF" }, lane.enabled, c_emerald(), .ToggleTrackAuto)
+                    draw_pill(mut v, "au_tgt", lane.target.label(), false, c_crimson(), .CycleAutoTarget)
+                    draw_pill(mut v, "au_clr", "Clear", false, c_crimson(), .ClearAutoLane)
+                }
+                v.text("ah_hint", "Click or drag along curve to automate live", dim_st)
+            }
+            let as_st = v.style(ui.Style { bg: .Some(c_well()), clip_children: true })
+            v.row("auto_surf", ui.Box { w: .Fill, h: .Fixed { pt: auto_h }, style: as_st }) { mut v =>
+                // Horizontal 25/50/75% guide lines
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: auto_h * 0.5, w: view_w, h: 1.0 }, fill: c_border() })
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: auto_h * 0.25, w: view_w, h: 1.0 }, fill: ui.Color.srgb(24u8, 27u8, 36u8, 1.0) })
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: auto_h * 0.75, w: view_w, h: 1.0 }, fill: ui.Color.srgb(24u8, 27u8, 36u8, 1.0) })
+
+                // Draw sampled automation curve fill & top stroke + control nodes
+                if lane.enabled && !lane.points.is_empty() {
+                    let segs: u64 = 120u64
+                    let step_px = view_w / segs.to_f32()
+                    for si in 0..segs {
+                        let sx = si.to_f32() * step_px
+                        let b = std.f64.max(((sx + scroll) / std.f32.max(zoom, 1.0)).to_f64(), 0.0)
+                        if lane.eval(b) is .Some(av) {
+                            let sy = (1.0 - av) * (auto_h - 8.0) + 4.0
+                            let _ = v.paint_rect(ui.PaintRect {
+                                at: ui.Rect { x: sx, y: sy, w: step_px + 0.5, h: auto_h - sy },
+                                fill: ui.Color.srgb(210u8, 44u8, 64u8, 0.20),
+                            })
+                            let _ = v.paint_rect(ui.PaintRect {
+                                at: ui.Rect { x: sx, y: sy - 1.0, w: step_px + 0.5, h: 2.0 },
+                                fill: c_crimson_hi(),
+                            })
+                        }
+                    }
+                    for pt in lane.points {
+                        let px = pt.beat.to_f32() * zoom - scroll
+                        if px < -8.0 || px > view_w + 8.0 { continue }
+                        let py = (1.0 - pt.value) * (auto_h - 8.0) + 4.0
+                        let _ = v.paint_rect(ui.PaintRect {
+                            at: ui.Rect { x: px - 4.0, y: py - 4.0, w: 8.0, h: 8.0 },
+                            fill: c_text_pri(),
+                            radius: 4.0,
+                            border_w: 1.5,
+                            border_color: c_crimson(),
+                        })
+                    }
+                }
+
+                // Playhead line across automation lane
+                let ph_x = std.f32.round(s.core.playhead_beat.to_f32() * zoom - scroll)
+                if ph_x >= 0.0 && ph_x <= view_w {
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: ph_x, y: 0.0, w: 1.5, h: auto_h }, fill: c_emerald() })
+                }
+
+                v.on_input { move ev =>
+                    match ev.kind {
+                        .Down { button: .Left, .. } => {
+                            let b = std.f64.max(((ev.x + scroll) / std.f32.max(zoom, 1.0)).to_f64(), 0.0)
+                            let val = std.f32.clamp(1.0 - (ev.y - 4.0) / std.f32.max(auto_h - 8.0, 1.0), 0.0, 1.0)
+                            .Send(.SetAutoPoint { beat: b, value: val })
+                        }
+                        _ => .Pass
+                    }
+                }
+                v.on_drag { ev =>
+                    let b = std.f64.max(((ev.x + scroll) / std.f32.max(zoom, 1.0)).to_f64(), 0.0)
+                    let val = std.f32.clamp(1.0 - (ev.y - 4.0) / std.f32.max(auto_h - 8.0, 1.0), 0.0, 1.0)
+                    .Some(.SetAutoPoint { beat: b, value: val })
                 }
             }
         }

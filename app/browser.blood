@@ -1,9 +1,7 @@
 namespace requiem_app
 
 priv fn filter_match(text: str, query: str) -> bool {
-    if query.is_empty() {
-        return true
-    }
+    if query.is_empty() { return true }
     let lb = std.bytes.Bytes.with_capacity(text.len())
     for i in 0..text.len() {
         let c = text.byte(i)
@@ -19,7 +17,7 @@ priv fn filter_match(text: str, query: str) -> bool {
     ls.contains(qs)
 }
 
-/// FL-Studio-inspired Left Browser Sidebar (Example Songs, Drums, Synth Presets, FL Studio Projects).
+/// FL-Studio-inspired Left Browser Sidebar (Example Songs, 20 Metal/VGM Drums & SFX, 14 Synth Presets, Portable Kits, FL Projects).
 pub fn draw_browser(s: DawState, mut v: ui.View<Msg>) {
     let panel_st = v.style(ui.Style {
         bg: .Some(c_base()),
@@ -78,10 +76,23 @@ pub fn draw_browser(s: DawState, mut v: ui.View<Msg>) {
         }
 
         v.scroll("br_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
-            // 1. Example Songs (right-click or click '...' for context menu)
-            let ex_lbl = if s.sec_examples { "v  Example Songs" } else { ">  Example Songs" }
+            // 1. Example Songs (right-click or '...' for Load menu)
+            let ex_lbl = if s.sec_examples { "v  Example Songs (3)" } else { ">  Example Songs (3)" }
             v.button_styled("sec_ex", ex_lbl, sec_st, .ToggleBrowserSec { sec: 0u8 })
             if s.sec_examples {
+                if filter_match("Crimson Citadel Boss (180 BPM)", s.browser_filter) {
+                    let already_hov = if s.hovered_browser is .Some(hb) { hb.kind == 3u8 } else { false }
+                    v.row("ex_boss_r", ui.Box { align: .Center, justify: .SpaceBetween, gap: 3.0 }) { mut v =>
+                        v.button_box("ex_boss", "Crimson Citadel", .Fill, .Hug, item_st, .LoadBossMetal)
+                        v.button_styled("ex_boss_m", "...", add_st, .OpenBrowserCtx { kind: 3u8, name: "Crimson Citadel Boss (180 BPM)", path: "" })
+                        v.on_input { move ev =>
+                            match ev.kind {
+                                .Move if !already_hov => .Send(.HoverBrowserItem { kind: 3u8, name: "Crimson Citadel Boss (180 BPM)", path: "" })
+                                _ => .Pass
+                            }
+                        }
+                    }
+                }
                 if filter_match("Cyberspace (DP3Softworks)", s.browser_filter) {
                     let already_hov = if s.hovered_browser is .Some(hb) { hb.kind == 0u8 } else { false }
                     v.row("ex_cyber_r", ui.Box { align: .Center, justify: .SpaceBetween, gap: 3.0 }) { mut v =>
@@ -110,8 +121,8 @@ pub fn draw_browser(s: DawState, mut v: ui.View<Msg>) {
                 }
             }
 
-            // 2. Built-in Drums (click name to audition, Use to replace active, + to add track)
-            let dr_lbl = if s.sec_drums { "v  Built-in Drums" } else { ">  Built-in Drums" }
+            // 2. Metal & VGM Drums / SFX (20 procedural voices)
+            let dr_lbl = if s.sec_drums { "v  Metal & VGM Drums (20)" } else { ">  Metal & VGM Drums (20)" }
             v.button_styled("sec_dr", dr_lbl, sec_st, .ToggleBrowserSec { sec: 1u8 })
             if s.sec_drums {
                 let drums = requiem_core.BuiltinDrum.all()
@@ -128,8 +139,8 @@ pub fn draw_browser(s: DawState, mut v: ui.View<Msg>) {
                 }
             }
 
-            // 3. Synth Presets (8 built-in + user saved)
-            let pr_lbl = if s.sec_presets { "v  Synth Presets" } else { ">  Synth Presets" }
+            // 3. Synth Presets (14 Metal & VGM factory + user saved)
+            let pr_lbl = if s.sec_presets { "v  Synth Presets (${14u64 + s.user_presets.len()})" } else { ">  Synth Presets (${14u64 + s.user_presets.len()})" }
             v.button_styled("sec_pr", pr_lbl, sec_st, .ToggleBrowserSec { sec: 2u8 })
             if s.sec_presets {
                 let presets = requiem_core.SynthParams.presets()
@@ -152,7 +163,31 @@ pub fn draw_browser(s: DawState, mut v: ui.View<Msg>) {
                 }
             }
 
-            // 4. FL Studio Projects (.flp) — supports Right-Click & '...' context menu!
+            // 4. Captured Portable Kits (.prismkit)
+            if !s.portable_kits.is_empty() {
+                let kt_lbl = if s.sec_kits { "v  Captured Kits (${s.portable_kits.len()})" } else { ">  Captured Kits (${s.portable_kits.len()})" }
+                v.button_styled("sec_kt", kt_lbl, sec_st, .ToggleBrowserSec { sec: 4u8 })
+                if s.sec_kits {
+                    for ki in 0..s.portable_kits.len() {
+                        let kit = s.portable_kits[ki]
+                        if filter_match(kit.name, s.browser_filter) {
+                            let already_hov = if s.hovered_browser is .Some(hb) { hb.path == kit.path } else { false }
+                            v.row_ix(300u64 + ki, ui.Box { align: .Center, justify: .SpaceBetween, gap: 3.0 }) { mut v =>
+                                v.button_box("kt_ld", kit.name, .Fill, .Hug, item_st, .LoadKitPath { path: kit.path.clone() })
+                                v.button_styled("kt_m", "...", add_st, .OpenBrowserCtx { kind: 4u8, name: kit.name.clone(), path: kit.path.clone() })
+                                v.on_input { move ev =>
+                                    match ev.kind {
+                                        .Move if !already_hov => .Send(.HoverBrowserItem { kind: 4u8, name: kit.name.clone(), path: kit.path.clone() })
+                                        _ => .Pass
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 5. FL Studio Projects (.flp)
             let fl_lbl = if s.sec_projects { "v  FL Studio Projects (${s.flp_projects.len()})" } else { ">  FL Studio Projects (${s.flp_projects.len()})" }
             v.button_styled("sec_fl", fl_lbl, sec_st, .ToggleBrowserSec { sec: 3u8 })
             if s.sec_projects {
@@ -197,6 +232,11 @@ pub fn draw_browser(s: DawState, mut v: ui.View<Msg>) {
                         draw_pill(mut v, "ctx_ld", "Load", true, c_crimson(), .LoadCyberspace)
                     } else if ctx.kind == 1u8 {
                         draw_pill(mut v, "ctx_ld", "Load", true, c_crimson(), .LoadStarterBeat)
+                    } else if ctx.kind == 3u8 {
+                        draw_pill(mut v, "ctx_ld", "Load", true, c_crimson(), .LoadBossMetal)
+                    } else if ctx.kind == 4u8 {
+                        draw_pill(mut v, "ctx_ld", "Assign Kit", true, c_crimson(), .LoadKitPath { path: ctx.path.clone() })
+                        draw_pill(mut v, "ctx_rev", "Folder", false, c_crimson(), .RevealInExplorer { path: ctx.path.clone() })
                     } else {
                         draw_pill(mut v, "ctx_ld", "Load", true, c_crimson(), .LoadBrowserFlp { path: ctx.path.clone() })
                         draw_pill(mut v, "ctx_rev", "Folder", false, c_crimson(), .RevealInExplorer { path: ctx.path.clone() })

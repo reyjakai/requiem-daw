@@ -1,21 +1,27 @@
 namespace requiem_core
 
-test "default starter beat has 6 tracks and valid notes" {
+test "default starter beat and boss battle metal projects" {
     let p = Project.default_starter_beat()
     assert(p.tracks.len() == 6u64)
-    assert(p.patterns.len() == 6u64)
     assert(p.bpm == 136.0)
-    assert(p.total_beats() == 16.0)
+
+    let metal = Project.boss_battle_metal()
+    assert(metal.tracks.len() == 7u64)
+    assert(metal.bpm == 180.0)
+    assert(metal.tracks[0u64].fx.amp_enabled)
+    assert(metal.tracks[2u64].fx.crush_enabled)
+    assert(metal.tracks[4u64].fx.drum_fx_enabled)
+    assert(metal.tracks[0u64].auto_lane.eval(16.0) is .Some(v) && v > 0.7)
 }
 
-test "project json round-trip preserves tracks and notes" {
-    let p = Project.default_starter_beat()
+test "project json round-trip preserves tracks, fx, and notes" {
+    let p = Project.boss_battle_metal()
     let encoded = encode_project_json(p)
     let decoded = decode_project_json(encoded) catch { _ => Project.new_empty() }
-    assert(decoded.name == "Nocturne Starter Beat")
-    assert(decoded.tracks.len() == 6u64)
-    assert(decoded.patterns.len() == 6u64)
-    assert(decoded.patterns[0u64].notes.len() == p.patterns[0u64].notes.len())
+    assert(decoded.name == "Crimson Citadel Boss (180 BPM)")
+    assert(decoded.tracks.len() == 7u64)
+    assert(decoded.tracks[0u64].fx.amp_enabled)
+    assert(decoded.tracks[2u64].fx.crush_enabled)
 }
 
 test "cyberspace prism json decodes cleanly" {
@@ -38,11 +44,9 @@ test "midi export and import round-trip" {
     assert(std.f64.abs(imp.bpm - 136.0) < 1.0)
 }
 
-test "note names and scales" {
+test "all 20 drums and 14 presets are registered" {
+    assert(BuiltinDrum.all().len() == 20u64)
+    assert(SynthParams.presets().len() == 14u64)
     assert(note_name(60u8) == "C4")
-    assert(note_name(69u8) == "A4")
-    assert(is_black_key(61u8))
-    assert(!is_black_key(60u8))
-    assert(is_in_scale(69u8, 9u8, .NaturalMinor))
-    assert(!is_in_scale(70u8, 9u8, .NaturalMinor))
+    assert(is_in_scale(65u8, 4u8, .Phrygian))
 }

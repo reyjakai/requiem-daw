@@ -41,3 +41,12 @@ int32_t req_poll_right_click(float *out_xy, size_t out_len) {
     (void)out_xy; (void)out_len;
     return 0;
 }
+int32_t req_midi_start(void) { return 0; }
+void req_midi_stop(void) {}
+uint32_t req_midi_poll(void) { return 0; }
+int32_t req_poll_middle_drag(float *out_vals, size_t out_len) {
+    (void)out_vals; (void)out_len;
+    return 0;
+}
+void req_maximize_window(void) {}
+int32_t req_is_maximized(void) { return 0; }

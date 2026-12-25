@@ -27,9 +27,7 @@ priv fn tag_eq(b: [u8], o: u64, c0: u8, c1: u8, c2: u8, c3: u8) -> bool {
 
 /// Pure-Blood PCM & IEEE-float WAV decoder (8/16/24/32-bit PCM & 32-bit float, mono/stereo).
 pub fn decode_wav_bytes(data: [u8], path: str) -> LoadedSample fails { WavError } {
-    if data.len() < 44u64 {
-        fail .InvalidWav
-    }
+    if data.len() < 44u64 { fail .InvalidWav }
     if !tag_eq(data, 0u64, 82u8, 73u8, 70u8, 70u8) || !tag_eq(data, 8u64, 87u8, 65u8, 86u8, 69u8) {
         fail .InvalidWav
     }
@@ -64,9 +62,7 @@ pub fn decode_wav_bytes(data: [u8], path: str) -> LoadedSample fails { WavError 
     }
 
     let bps = (bits / 8u16).to_u64()
-    if bps == 0u64 {
-        fail .UnsupportedFormat
-    }
+    if bps == 0u64 { fail .UnsupportedFormat }
     let ch_u64 = channels.to_u64()
     let frame_bytes = bps * ch_u64
     let num_frames = data_len / frame_bytes
@@ -76,11 +72,7 @@ pub fn decode_wav_bytes(data: [u8], path: str) -> LoadedSample fails { WavError 
     for f in 0..num_frames {
         let base = data_start + f * frame_bytes
         let l: f32 = decode_sample_val(data, base, fmt_tag, bits)
-        let r: f32 = if ch_u64 > 1u64 {
-            decode_sample_val(data, base + bps, fmt_tag, bits)
-        } else {
-            l
-        }
+        let r: f32 = if ch_u64 > 1u64 { decode_sample_val(data, base + bps, fmt_tag, bits) } else { l }
         left.push(l)
         right.push(r)
     }
@@ -94,25 +86,15 @@ pub fn decode_wav_bytes(data: [u8], path: str) -> LoadedSample fails { WavError 
 }
 
 priv fn decode_sample_val(data: [u8], off: u64, fmt_tag: u16, bits: u16) -> f32 {
-    if fmt_tag == 3u16 && bits == 32u16 {
-        return std.f32.from_bits(rd_u32(data, off))
-    }
-    if bits == 8u16 {
-        return (data[off].to_f32() - 128.0) / 128.0
-    }
-    if bits == 16u16 {
-        let v = rd_u16(data, off).to_i16()
-        return v.to_f32() / 32768.0
-    }
+    if fmt_tag == 3u16 && bits == 32u16 { return std.f32.from_bits(rd_u32(data, off)) }
+    if bits == 8u16 { return (data[off].to_f32() - 128.0) / 128.0 }
+    if bits == 16u16 { return rd_u16(data, off).to_i16().to_f32() / 32768.0 }
     if bits == 24u16 {
         let raw = data[off].to_u32() | (data[off + 1u64].to_u32() << 8u32) | (data[off + 2u64].to_u32() << 16u32)
         let signed = if (raw & 0x00800000u32) != 0u32 { (raw | 0xFF000000u32).to_i32() } else { raw.to_i32() }
         return signed.to_f32() / 8388608.0
     }
-    if bits == 32u16 {
-        let v = rd_u32(data, off).to_i32()
-        return v.to_f32() / 2147483648.0
-    }
+    if bits == 32u16 { return rd_u32(data, off).to_i32().to_f32() / 2147483648.0 }
     0.0
 }
 
@@ -124,24 +106,16 @@ pub fn load_wav_file(path: str) -> LoadedSample needs { std.sys.Fs } fails { std
 /// Harmor-style WAV spectral resynthesis: extracts 64 harmonic partial magnitudes via Hann-windowed DFT.
 pub fn analyze_sample_for_resynthesis(sample: LoadedSample) -> Vec<f32> {
     let profile = Vec.filled(NUM_PARTIALS, 0.0f32)
-    if sample.left.is_empty() {
-        return profile
-    }
+    if sample.left.is_empty() { return profile }
     let n: u64 = 1024u64
     let start: u64 = if sample.left.len() > n * 2u64 { sample.left.len() / 5u64 } else { 0u64 }
     let win_sig = Vec.filled(n, 0.0f32)
     for i in 0..n {
         let idx = start + i
-        let s: f32 = if idx < sample.left.len() {
-            (sample.left[idx] + sample.right[idx]) * 0.5
-        } else {
-            0.0
-        }
+        let s: f32 = if idx < sample.left.len() { (sample.left[idx] + sample.right[idx]) * 0.5 } else { 0.0 }
         let w = 0.5 * (1.0 - std.f32.cos(std.f32.TAU * i.to_f32() / n.to_f32()))
         win_sig[i] = s * w
     }
-
-    // Coarse fundamental estimate (65..880 Hz)
     let bin_hz = sample.sample_rate / n.to_f32()
     let min_bin = std.num.max((65.0 / bin_hz).to_u64(), 1u64)
     let max_bin = std.num.min((880.0 / bin_hz).to_u64(), n / 2u64 - 1u64)
@@ -157,18 +131,13 @@ pub fn analyze_sample_for_resynthesis(sample: LoadedSample) -> Vec<f32> {
             im -= win_sig[i] * std.f32.sin(ang)
         }
         let mag = std.f32.sqrt(re * re + im * im)
-        if mag > best_mag {
-            best_mag = mag
-            best_bin = b
-        }
+        if mag > best_mag { best_mag = mag; best_bin = b }
     }
     let f0 = std.f32.max(best_bin.to_f32() * bin_hz, 55.0)
     let peak: f32 = 0.0001
     for k in 1..=NUM_PARTIALS {
         let target_hz = f0 * k.to_f32()
-        if target_hz >= sample.sample_rate * 0.45 {
-            break
-        }
+        if target_hz >= sample.sample_rate * 0.45 { break }
         let step = std.f32.TAU * target_hz / sample.sample_rate
         let re: f32 = 0.0
         let im: f32 = 0.0
@@ -179,9 +148,7 @@ pub fn analyze_sample_for_resynthesis(sample: LoadedSample) -> Vec<f32> {
         }
         let mag = std.f32.sqrt(re * re + im * im)
         profile[k - 1u64] = mag
-        if mag > peak {
-            peak = mag
-        }
+        if mag > peak { peak = mag }
     }
     for i in 0..NUM_PARTIALS {
         profile[i] = std.f32.clamp(profile[i] / peak, 0.0, 1.0)
@@ -202,6 +169,8 @@ priv struct SamplerVoice {
     noise_state: u32 = 0xDEADBEEFu32
     noise_prev: f32 = 0.0
     drum_phase: f32 = 0.0
+    chip_hold: f32 = 0.0
+    chip_cnt: u32 = 0u32
 }
 
 priv fn SamplerVoice.next_noise(mut v: SamplerVoice) -> f32 {
@@ -223,6 +192,7 @@ priv fn catmull(ym1: f32, y0: f32, y1: f32, y2: f32, t: f32) -> f32 {
     ((a0 * t + a1) * t + a2) * t + y0
 }
 
+/// 12-Voice Polyphonic WAV Sampler + 20 Procedural Metal & VGM Drum/SFX Voices.
 pub struct SamplerInstrument {
     sample_rate: f32
     loaded: Option<LoadedSample> = Option.None
@@ -231,9 +201,7 @@ pub struct SamplerInstrument {
 
 pub fn SamplerInstrument.new(sample_rate: f32) -> SamplerInstrument {
     let voices: Vec<SamplerVoice> = Vec.with_capacity(12u64)
-    for _ in 0..12u64 {
-        voices.push(SamplerVoice {})
-    }
+    for _ in 0..12u64 { voices.push(SamplerVoice {}) }
     SamplerInstrument { sample_rate, voices: move voices }
 }
 
@@ -244,10 +212,7 @@ pub fn SamplerInstrument.set_sample(mut s: SamplerInstrument, move sample: Optio
 pub fn SamplerInstrument.note_on(mut s: SamplerInstrument, pitch: u8, velocity: f32, params: requiem_core.SamplerParams) {
     let idx: u64 = 0u64
     for i in 0..s.voices.len() {
-        if !s.voices[i].active {
-            idx = i
-            break
-        }
+        if !s.voices[i].active { idx = i; break }
     }
     s.voices[idx].active = true
     s.voices[idx].pitch = pitch
@@ -257,6 +222,7 @@ pub fn SamplerInstrument.note_on(mut s: SamplerInstrument, pitch: u8, velocity: 
     s.voices[idx].releasing = false
     s.voices[idx].env = 1.0
     s.voices[idx].drum_phase = 0.0
+    s.voices[idx].chip_cnt = 0u32
 
     let semi: f32 = if params.one_shot && s.loaded.is_none() {
         params.pitch_semitones
@@ -273,20 +239,14 @@ pub fn SamplerInstrument.note_on(mut s: SamplerInstrument, pitch: u8, velocity: 
 }
 
 pub fn SamplerInstrument.note_off(mut s: SamplerInstrument, pitch: u8, params: requiem_core.SamplerParams) {
-    if params.one_shot {
-        return
-    }
+    if params.one_shot { return }
     for v in mut s.voices {
-        if v.active && v.pitch == pitch {
-            v.releasing = true
-        }
+        if v.active && v.pitch == pitch { v.releasing = true }
     }
 }
 
 pub fn SamplerInstrument.panic(mut s: SamplerInstrument) {
-    for v in mut s.voices {
-        v.active = false
-    }
+    for v in mut s.voices { v.active = false }
 }
 
 pub fn SamplerInstrument.render_block(
@@ -308,9 +268,7 @@ pub fn SamplerInstrument.render_block(
         let sum_r: f32 = 0.0
 
         for vi in 0..s.voices.len() {
-            if !s.voices[vi].active {
-                continue
-            }
+            if !s.voices[vi].active { continue }
             if s.voices[vi].releasing {
                 s.voices[vi].env -= rel_step
                 if s.voices[vi].env <= 0.001 {
@@ -339,12 +297,9 @@ pub fn SamplerInstrument.render_block(
             } else {
                 let t = s.voices[vi].age
                 s.voices[vi].age += inv_sr
-                let sample_v: f32 = match params.builtin_drum {
+                let sv: f32 = match params.builtin_drum {
                     .DanceKick => {
-                        if t > 0.36 {
-                            s.voices[vi].active = false
-                            0.0
-                        } else {
+                        if t > 0.36 { s.voices[vi].active = false; 0.0 } else {
                             let freq = 50.0 + 160.0 * std.f32.exp(-t * 42.0)
                             s.voices[vi].drum_phase = std.f32.rem_euclid(s.voices[vi].drum_phase + freq * inv_sr, 1.0)
                             let click = std.f32.sin(t * 2800.0 * std.f32.TAU) * std.f32.exp(-t * 260.0) * 0.32
@@ -353,10 +308,7 @@ pub fn SamplerInstrument.render_block(
                         }
                     }
                     .Sub808Kick => {
-                        if t > 0.72 {
-                            s.voices[vi].active = false
-                            0.0
-                        } else {
+                        if t > 0.72 { s.voices[vi].active = false; 0.0 } else {
                             let freq = 40.0 + 95.0 * std.f32.exp(-t * 28.0)
                             s.voices[vi].drum_phase = std.f32.rem_euclid(s.voices[vi].drum_phase + freq * inv_sr, 1.0)
                             let click = std.f32.exp(-t * 320.0) * 0.22
@@ -365,10 +317,7 @@ pub fn SamplerInstrument.render_block(
                         }
                     }
                     .AcousticKick => {
-                        if t > 0.28 {
-                            s.voices[vi].active = false
-                            0.0
-                        } else {
+                        if t > 0.28 { s.voices[vi].active = false; 0.0 } else {
                             let freq = 62.0 + 115.0 * std.f32.exp(-t * 48.0)
                             s.voices[vi].drum_phase = std.f32.rem_euclid(s.voices[vi].drum_phase + freq * inv_sr, 1.0)
                             let beater = s.voices[vi].next_noise() * std.f32.exp(-t * 160.0) * 0.28
@@ -377,10 +326,7 @@ pub fn SamplerInstrument.render_block(
                         }
                     }
                     .PunchSnare => {
-                        if t > 0.24 {
-                            s.voices[vi].active = false
-                            0.0
-                        } else {
+                        if t > 0.24 { s.voices[vi].active = false; 0.0 } else {
                             let freq = 185.0 + 75.0 * std.f32.exp(-t * 46.0)
                             s.voices[vi].drum_phase = std.f32.rem_euclid(s.voices[vi].drum_phase + freq * inv_sr, 1.0)
                             let tone = std.f32.sin(s.voices[vi].drum_phase * std.f32.TAU) * std.f32.exp(-t * 24.0) * 0.56
@@ -389,10 +335,7 @@ pub fn SamplerInstrument.render_block(
                         }
                     }
                     .ElectroSnare => {
-                        if t > 0.16 {
-                            s.voices[vi].active = false
-                            0.0
-                        } else {
+                        if t > 0.16 { s.voices[vi].active = false; 0.0 } else {
                             let freq = 215.0 + 90.0 * std.f32.exp(-t * 60.0)
                             s.voices[vi].drum_phase = std.f32.rem_euclid(s.voices[vi].drum_phase + freq * inv_sr, 1.0)
                             let tone = std.f32.sin(s.voices[vi].drum_phase * std.f32.TAU) * std.f32.exp(-t * 34.0) * 0.52
@@ -401,45 +344,303 @@ pub fn SamplerInstrument.render_block(
                         }
                     }
                     .Clap909 => {
-                        if t > 0.22 {
-                            s.voices[vi].active = false
-                            0.0
-                        } else {
-                            let burst1 = if t < 0.012 { 1.0 } else { 0.0 }
-                            let burst2 = if t >= 0.012 && t < 0.024 { 0.92 } else { 0.0 }
-                            let burst3 = if t >= 0.024 && t < 0.036 { 0.85 } else { 0.0 }
+                        if t > 0.22 { s.voices[vi].active = false; 0.0 } else {
+                            let b1 = if t < 0.012 { 1.0 } else { 0.0 }
+                            let b2 = if t >= 0.012 && t < 0.024 { 0.92 } else { 0.0 }
+                            let b3 = if t >= 0.024 && t < 0.036 { 0.85 } else { 0.0 }
                             let tail = if t >= 0.036 { std.f32.exp(-(t - 0.036) * 22.0) * 0.78 } else { 0.0 }
-                            let env = burst1 + burst2 + burst3 + tail
-                            std.f32.tanh(s.voices[vi].next_crisp_noise() * env * 1.35) * 0.84
+                            std.f32.tanh(s.voices[vi].next_crisp_noise() * (b1 + b2 + b3 + tail) * 1.35) * 0.84
                         }
                     }
                     .ClosedHat => {
-                        if t > 0.075 {
-                            s.voices[vi].active = false
-                            0.0
-                        } else {
+                        if t > 0.075 { s.voices[vi].active = false; 0.0 } else {
                             let n = s.voices[vi].next_crisp_noise()
                             let metal = std.f32.sin(t * 7800.0 * std.f32.TAU) * 0.18 + std.f32.sin(t * 10400.0 * std.f32.TAU) * 0.14
                             (n * 0.82 + metal) * std.f32.exp(-t * 68.0) * 0.62
                         }
                     }
                     .OpenHat => {
-                        if t > 0.34 {
-                            s.voices[vi].active = false
-                            0.0
-                        } else {
+                        if t > 0.34 { s.voices[vi].active = false; 0.0 } else {
                             let n = s.voices[vi].next_crisp_noise()
                             let metal = std.f32.sin(t * 7600.0 * std.f32.TAU) * 0.22 + std.f32.sin(t * 9800.0 * std.f32.TAU) * 0.16
                             (n * 0.78 + metal) * std.f32.exp(-t * 11.5) * 0.64
                         }
                     }
+                    // ======================== METAL DRUM KIT ========================
+                    .MetalKick => {
+                        // Ultra-tight triggered double-bass metal kick: 4.5 kHz plastic beater click + scooped punchy sub!
+                        if t > 0.24 { s.voices[vi].active = false; 0.0 } else {
+                            let freq = 54.0 + 210.0 * std.f32.exp(-t * 72.0)
+                            s.voices[vi].drum_phase = std.f32.rem_euclid(s.voices[vi].drum_phase + freq * inv_sr, 1.0)
+                            let click = (std.f32.sin(t * 4400.0 * std.f32.TAU) * 0.65 + s.voices[vi].next_crisp_noise() * 0.55) * std.f32.exp(-t * 340.0)
+                            let body = std.f32.sin(s.voices[vi].drum_phase * std.f32.TAU) * std.f32.exp(-t * 16.5)
+                            std.f32.tanh((body * 1.35 + click * 0.85) * 1.45) * 0.96
+                        }
+                    }
+                    .MetalSnare => {
+                        // Crushing gunshot metal snare: 210 Hz steel-shell ring + bright crisp snare crack!
+                        if t > 0.28 { s.voices[vi].active = false; 0.0 } else {
+                            let freq = 205.0 + 95.0 * std.f32.exp(-t * 68.0)
+                            s.voices[vi].drum_phase = std.f32.rem_euclid(s.voices[vi].drum_phase + freq * inv_sr, 1.0)
+                            let shell = std.f32.sin(s.voices[vi].drum_phase * std.f32.TAU) * std.f32.exp(-t * 19.0) * 0.68
+                            let ring = std.f32.sin(t * 435.0 * std.f32.TAU) * std.f32.exp(-t * 28.0) * 0.22
+                            let wires = s.voices[vi].next_crisp_noise() * std.f32.exp(-t * 14.5) * 1.05
+                            let crack = s.voices[vi].next_noise() * std.f32.exp(-t * 280.0) * 0.60
+                            std.f32.tanh((shell + ring + wires + crack) * 1.30) * 0.94
+                        }
+                    }
+                    .RackTom => {
+                        if t > 0.36 { s.voices[vi].active = false; 0.0 } else {
+                            let freq = 108.0 + 78.0 * std.f32.exp(-t * 22.0)
+                            s.voices[vi].drum_phase = std.f32.rem_euclid(s.voices[vi].drum_phase + freq * inv_sr, 1.0)
+                            let stick = s.voices[vi].next_crisp_noise() * std.f32.exp(-t * 180.0) * 0.45
+                            let body = std.f32.sin(s.voices[vi].drum_phase * std.f32.TAU) * std.f32.exp(-t * 10.5)
+                            std.f32.tanh((body + stick) * 1.35) * 0.90
+                        }
+                    }
+                    .FloorTom => {
+                        if t > 0.48 { s.voices[vi].active = false; 0.0 } else {
+                            let freq = 64.0 + 54.0 * std.f32.exp(-t * 18.0)
+                            s.voices[vi].drum_phase = std.f32.rem_euclid(s.voices[vi].drum_phase + freq * inv_sr, 1.0)
+                            let stick = s.voices[vi].next_crisp_noise() * std.f32.exp(-t * 140.0) * 0.36
+                            let body = std.f32.sin(s.voices[vi].drum_phase * std.f32.TAU) * std.f32.exp(-t * 7.5)
+                            std.f32.tanh((body + stick) * 1.40) * 0.92
+                        }
+                    }
+                    .CrashCymbal => {
+                        if t > 0.95 { s.voices[vi].active = false; 0.0 } else {
+                            let n = s.voices[vi].next_crisp_noise()
+                            let m = std.f32.sin(t * 3420.0 * std.f32.TAU) * 0.16 + std.f32.sin(t * 5180.0 * std.f32.TAU) * 0.14 + std.f32.sin(t * 7910.0 * std.f32.TAU) * 0.12
+                            (n * 0.78 + m) * std.f32.exp(-t * 4.2) * 0.68
+                        }
+                    }
+                    .ChinaCymbal => {
+                        // Trashy mid-bite metal breakdown china!
+                        if t > 0.52 { s.voices[vi].active = false; 0.0 } else {
+                            let n = s.voices[vi].next_crisp_noise()
+                            let trash = std.f32.sin(t * 1420.0 * std.f32.TAU) * 0.22 + std.f32.sin(t * 2380.0 * std.f32.TAU) * 0.24 + std.f32.sin(t * 4890.0 * std.f32.TAU) * 0.18
+                            std.f32.tanh((n * 0.85 + trash) * 1.55) * std.f32.exp(-t * 7.8) * 0.66
+                        }
+                    }
+                    .RideBell => {
+                        if t > 0.55 { s.voices[vi].active = false; 0.0 } else {
+                            let ping = std.f32.sin(t * 2680.0 * std.f32.TAU) * 0.45 + std.f32.sin(t * 4120.0 * std.f32.TAU) * 0.30 + std.f32.sin(t * 6290.0 * std.f32.TAU) * 0.18
+                            let wash = s.voices[vi].next_crisp_noise() * std.f32.exp(-t * 12.0) * 0.24
+                            (ping * std.f32.exp(-t * 7.2) + wash) * 0.65
+                        }
+                    }
+                    // ======================== 8-BIT VGM & SFX ========================
+                    .ChipKick => {
+                        // NES triangle-wave pitch-drop kick
+                        if t > 0.18 { s.voices[vi].active = false; 0.0 } else {
+                            let freq = 48.0 + 260.0 * std.f32.exp(-t * 55.0)
+                            s.voices[vi].drum_phase = std.f32.rem_euclid(s.voices[vi].drum_phase + freq * inv_sr, 1.0)
+                            let ph = s.voices[vi].drum_phase
+                            let tri = if ph < 0.5 { ph * 4.0 - 1.0 } else { 3.0 - ph * 4.0 }
+                            let q = std.f32.round(tri * 7.0) / 7.0
+                            q * std.f32.exp(-t * 14.0) * 0.90
+                        }
+                    }
+                    .ChipSnare => {
+                        // Quantized stepped 8-bit LFSR noise burst
+                        if t > 0.16 { s.voices[vi].active = false; 0.0 } else {
+                            s.voices[vi].chip_cnt += 1u32
+                            if s.voices[vi].chip_cnt >= 6u32 {
+                                s.voices[vi].chip_cnt = 0u32
+                                s.voices[vi].chip_hold = if s.voices[vi].next_noise() >= 0.0 { 1.0 } else { -1.0 }
+                            }
+                            s.voices[vi].chip_hold * std.f32.exp(-t * 22.0) * 0.62
+                        }
+                    }
+                    .ChipHat => {
+                        if t > 0.055 { s.voices[vi].active = false; 0.0 } else {
+                            s.voices[vi].chip_cnt += 1u32
+                            if s.voices[vi].chip_cnt >= 2u32 {
+                                s.voices[vi].chip_cnt = 0u32
+                                s.voices[vi].chip_hold = if s.voices[vi].next_noise() >= 0.0 { 1.0 } else { -1.0 }
+                            }
+                            s.voices[vi].chip_hold * std.f32.exp(-t * 78.0) * 0.48
+                        }
+                    }
+                    .LaserZapper => {
+                        if t > 0.26 { s.voices[vi].active = false; 0.0 } else {
+                            let freq = 180.0 + 2200.0 * std.f32.exp(-t * 18.0)
+                            s.voices[vi].drum_phase = std.f32.rem_euclid(s.voices[vi].drum_phase + freq * inv_sr, 1.0)
+                            let sq: f32 = if s.voices[vi].drum_phase < 0.35 { 0.85 } else { -0.85 }
+                            sq * std.f32.exp(-t * 9.0) * 0.62
+                        }
+                    }
+                    .BossImpact => {
+                        // Cinematic sub-boom + distorted brassy hit for boss phase transitions!
+                        if t > 1.10 { s.voices[vi].active = false; 0.0 } else {
+                            let freq = 34.0 + 75.0 * std.f32.exp(-t * 14.0)
+                            s.voices[vi].drum_phase = std.f32.rem_euclid(s.voices[vi].drum_phase + freq * inv_sr, 1.0)
+                            let sub = std.f32.sin(s.voices[vi].drum_phase * std.f32.TAU) * std.f32.exp(-t * 2.6)
+                            let rumble = s.voices[vi].next_noise() * std.f32.exp(-t * 5.2) * 0.55
+                            std.f32.tanh((sub * 1.4 + rumble) * 1.6) * 0.94
+                        }
+                    }
                 }
                 let g = s.voices[vi].velocity * s.voices[vi].env * p_gain
-                sum_l += sample_v * g
-                sum_r += sample_v * g
+                sum_l += sv * g
+                sum_r += sv * g
             }
         }
 
+        out_l[i] += sum_l * gain_l
+        out_r[i] += sum_r * gain_r
+    }
+}
+
+// ============================================================================
+// Portable `.prismkit` / `.requiemkit` Polyphonic Multisample Player
+// ============================================================================
+
+@derive(Copy)
+priv struct KitVoice {
+    active: bool = false
+    pitch: u8 = 60u8
+    region_ix: u64 = 0u64
+    pos: f64 = 0.0
+    rate: f64 = 1.0
+    velocity: f32 = 1.0
+    releasing: bool = false
+    env: f32 = 1.0
+}
+
+pub struct KitPlayer {
+    sample_rate: f32
+    kit: Option<requiem_core.RequiemKit> = Option.None
+    voices: Vec<KitVoice>
+}
+
+pub fn KitPlayer.new(sample_rate: f32) -> KitPlayer {
+    let voices: Vec<KitVoice> = Vec.with_capacity(16u64)
+    for _ in 0..16u64 { voices.push(KitVoice {}) }
+    KitPlayer { sample_rate, voices: move voices }
+}
+
+pub fn KitPlayer.set_kit(mut p: KitPlayer, move kit: Option<requiem_core.RequiemKit>) {
+    p.kit = move kit
+    p.panic()
+}
+
+pub fn KitPlayer.has_kit(p: KitPlayer) -> bool {
+    p.kit.is_some()
+}
+
+pub fn KitPlayer.panic(mut p: KitPlayer) {
+    for v in mut p.voices { v.active = false }
+}
+
+pub fn KitPlayer.note_on(mut p: KitPlayer, pitch: u8, velocity: f32) {
+    let .Some(k) = p.kit else { return }
+    if k.regions.is_empty() { return }
+
+    // Find best matching region (prefer velocity & note range match, fallback to nearest root_note)
+    let best_ix: u64 = 0u64
+    let best_dist: i64 = 9999
+    for ri in 0..k.regions.len() {
+        let rg = k.regions[ri]
+        if pitch >= rg.lo_note && pitch <= rg.hi_note && velocity >= rg.lo_vel - 0.01 && velocity <= rg.hi_vel + 0.01 {
+            let d = std.num.max(pitch.to_i64() - rg.root_note.to_i64(), rg.root_note.to_i64() - pitch.to_i64())
+            if d < best_dist {
+                best_dist = d
+                best_ix = ri
+            }
+        }
+    }
+    if best_dist == 9999 {
+        for ri in 0..k.regions.len() {
+            let rg = k.regions[ri]
+            let d = std.num.max(pitch.to_i64() - rg.root_note.to_i64(), rg.root_note.to_i64() - pitch.to_i64())
+            if d < best_dist {
+                best_dist = d
+                best_ix = ri
+            }
+        }
+    }
+
+    let slot: u64 = 0u64
+    for i in 0..p.voices.len() {
+        if !p.voices[i].active { slot = i; break }
+    }
+    let rg = k.regions[best_ix]
+    let semi = pitch.to_f64() - rg.root_note.to_f64()
+    let pitch_mult = if k.is_drum_kit { 1.0 } else { std.f64.exp2(semi / 12.0) }
+    let sr_ratio = rg.sample_rate.to_f64() / p.sample_rate.to_f64()
+
+    p.voices[slot] = KitVoice {
+        active: true,
+        pitch,
+        region_ix: best_ix,
+        pos: 0.0,
+        rate: pitch_mult * sr_ratio,
+        velocity: std.f32.clamp(velocity, 0.05, 1.0),
+        releasing: false,
+        env: 1.0,
+    }
+}
+
+pub fn KitPlayer.note_off(mut p: KitPlayer, pitch: u8) {
+    let .Some(k) = p.kit else { return }
+    for vi in 0..p.voices.len() {
+        if p.voices[vi].active && p.voices[vi].pitch == pitch {
+            let rg = k.regions[p.voices[vi].region_ix]
+            if !rg.one_shot && !rg.free_ring {
+                p.voices[vi].releasing = true
+            }
+        }
+    }
+}
+
+pub fn KitPlayer.render_block(
+    mut p: KitPlayer,
+    mut out_l: [f32],
+    mut out_r: [f32],
+    gain_l: f32,
+    gain_r: f32,
+) {
+    let .Some(k) = p.kit else { return }
+    let frames = out_l.len()
+    let rel_step = 1.0 / (std.f32.max(k.release_secs, 0.02) * p.sample_rate)
+    let total_len = std.num.min(k.left.len(), k.right.len())
+
+    for i in 0..frames {
+        let sum_l: f32 = 0.0
+        let sum_r: f32 = 0.0
+        for vi in 0..p.voices.len() {
+            if !p.voices[vi].active { continue }
+            if p.voices[vi].releasing {
+                p.voices[vi].env -= rel_step
+                if p.voices[vi].env <= 0.001 {
+                    p.voices[vi].active = false
+                    continue
+                }
+            }
+            let rg = k.regions[p.voices[vi].region_ix]
+            let local_f = p.voices[vi].pos.to_u64()
+            if local_f + 1u64 >= rg.frame_count {
+                if !p.voices[vi].releasing && rg.loop_start is .Some(ls) && rg.loop_end is .Some(le) && le > ls {
+                    p.voices[vi].pos = ls.to_f64()
+                    continue
+                }
+                p.voices[vi].active = false
+                continue
+            }
+            let abs0 = rg.frame_offset + local_f
+            if abs0 + 1u64 >= total_len {
+                p.voices[vi].active = false
+                continue
+            }
+            let frac = (p.voices[vi].pos - local_f.to_f64()).to_f32()
+            let l = k.left[abs0] + (k.left[abs0 + 1u64] - k.left[abs0]) * frac
+            let r = k.right[abs0] + (k.right[abs0 + 1u64] - k.right[abs0]) * frac
+            p.voices[vi].pos += p.voices[vi].rate
+            let g = p.voices[vi].velocity * p.voices[vi].env
+            sum_l += l * g
+            sum_r += r * g
+        }
         out_l[i] += sum_l * gain_l
         out_r[i] += sum_r * gain_r
     }

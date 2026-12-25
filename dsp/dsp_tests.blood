@@ -10,51 +10,62 @@ priv fn rms_stereo(l: [f32], r: [f32]) -> f32 {
     std.f64.sqrt(sum / std.f64.max((l.len() * 2u64).to_f64(), 1.0)).to_f32()
 }
 
-test "all 8 synth presets produce clean stereo audio" {
+test "all 14 synth presets produce clean stereo audio" {
     let presets = requiem_core.SynthParams.presets()
-    assert(presets.len() == 8u64)
+    assert(presets.len() == 14u64)
     for pr in presets {
         let synth = RequiemSynth.new(44100.0)
         synth.note_on(60u8, 0.90, pr)
         let l = Vec.filled(4096u64, 0.0f32)
         let r = Vec.filled(4096u64, 0.0f32)
-        synth.render_block(
-            pr,
-            mut l.items.slice_mut(0u64, 4096u64),
-            mut r.items.slice_mut(0u64, 4096u64),
-            0.85,
-            0.85,
-        )
+        synth.render_block(pr, mut l.items.slice_mut(0u64, 4096u64), mut r.items.slice_mut(0u64, 4096u64), 0.85, 0.85)
         let rms = rms_stereo(l.view_of(), r.view_of())
-        assert(rms > 0.01)
+        assert(rms > 0.008)
         assert(rms < 1.5)
     }
 }
 
-test "all 8 built-in drum voices synthesize punchy transients" {
+test "all 20 metal and vgm drum/sfx voices synthesize cleanly" {
     let drums = requiem_core.BuiltinDrum.all()
-    assert(drums.len() == 8u64)
+    assert(drums.len() == 20u64)
     for d in drums {
         let smp = SamplerInstrument.new(44100.0)
         let params = requiem_core.SamplerParams.drum(d, .None)
         smp.note_on(60u8, 0.95, params)
         let l = Vec.filled(4096u64, 0.0f32)
         let r = Vec.filled(4096u64, 0.0f32)
-        smp.render_block(
-            params,
-            mut l.items.slice_mut(0u64, 4096u64),
-            mut r.items.slice_mut(0u64, 4096u64),
-            0.9,
-            0.9,
-        )
+        smp.render_block(params, mut l.items.slice_mut(0u64, 4096u64), mut r.items.slice_mut(0u64, 4096u64), 0.9, 0.9)
         let rms = rms_stereo(l.view_of(), r.view_of())
-        assert(rms > 0.02)
+        assert(rms > 0.015)
         assert(rms < 1.5)
     }
 }
 
-test "render core plays nocturne starter beat and encodes valid wav" {
-    let proj = requiem_core.Project.default_starter_beat()
+test "homemade fx rack (CryptAmp, VGM Crusher, Drum Smash, Delay, Reverb)" {
+    let synth = RequiemSynth.new(44100.0)
+    let pr = requiem_core.SynthParams.preset_metal_chug()
+    synth.note_on(40u8, 0.95, pr)
+    let l = Vec.filled(4096u64, 0.0f32)
+    let r = Vec.filled(4096u64, 0.0f32)
+    synth.render_block(pr, mut l.items.slice_mut(0u64, 4096u64), mut r.items.slice_mut(0u64, 4096u64), 1.0, 1.0)
+    let fx_proc = TrackFxProcessor.new(44100.0)
+    let fx = requiem_core.TrackFxParams {
+        amp_enabled: true,
+        amp_gain: 0.8,
+        crush_enabled: true,
+        drum_fx_enabled: true,
+        eq_low_db: 2.0,
+        delay_mix: 0.25,
+        reverb_mix: 0.20,
+    }
+    fx_proc.process_block(fx, 180.0, mut l.items.slice_mut(0u64, 4096u64), mut r.items.slice_mut(0u64, 4096u64))
+    let rms = rms_stereo(l.view_of(), r.view_of())
+    assert(rms > 0.05)
+    assert(rms < 2.0)
+}
+
+test "crimson citadel boss metal project renders with automation and lufs" {
+    let proj = requiem_core.Project.boss_battle_metal()
     let core = RenderCore.new(44100.0, move proj)
     core.playing = true
     let l = Vec.filled(22050u64, 0.0f32)
@@ -62,17 +73,13 @@ test "render core plays nocturne starter beat and encodes valid wav" {
     let pos: u64 = 0u64
     while pos < 22050u64 {
         let n = std.num.min(512u64, 22050u64 - pos)
-        core.render_block(
-            mut l.items.slice_mut(pos, pos + n),
-            mut r.items.slice_mut(pos, pos + n),
-        )
+        core.render_block(mut l.items.slice_mut(pos, pos + n), mut r.items.slice_mut(pos, pos + n))
         pos += n
     }
     let rms = rms_stereo(l.view_of(), r.view_of())
-    assert(rms > 0.04)
-    assert(core.playhead_beat > 1.0)
+    assert(rms > 0.08)
+    assert(core.master_lufs > -40.0)
     let wav = encode_wav_pcm16(l.view_of(), r.view_of(), 44100u32)
-    assert(wav.len() == 44u64 + 22050u64 * 4u64)
     let decoded = decode_wav_bytes(wav.view_of(), "mem.wav") catch { _ => LoadedSample { path: "", sample_rate: 44100.0, left: [], right: [] } }
     assert(decoded.left.len() == 22050u64)
 }

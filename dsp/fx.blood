@@ -1,0 +1,295 @@
+namespace requiem_dsp
+
+/// Simple 1-pole lowpass / highpass filter state for fast zero-alloc tone shaping.
+@derive(Copy)
+priv struct OnePole {
+    z: f32 = 0.0
+}
+
+priv fn OnePole.lp(mut f: OnePole, x: f32, coeff: f32) -> f32 {
+    f.z += coeff * (x - f.z)
+    f.z
+}
+
+priv fn OnePole.hp(mut f: OnePole, x: f32, coeff: f32) -> f32 {
+    f.z += coeff * (x - f.z)
+    x - f.z
+}
+
+/// Homemade Studio Per-Track FX Rack:
+/// 1. CryptAmp (Metal High-Gain Amp + Noise Gate + Tone Stack + 4x12 Cab)
+/// 2. VGM Crusher (Retro Bitcrusher & Sample-Rate Decimator)
+/// 3. Drum Smash (Transient Shaper + Parallel Bus Compressor + Tight Room)
+/// 4. 3-Band Musical EQ (Low / Mid / High)
+/// 5. Tempo-Synced Stereo Ping-Pong Delay
+/// 6. Gothic Hall Stereo Reverb
+pub struct TrackFxProcessor {
+    sample_rate: f32
+    // CryptAmp states
+    gate_env: f32 = 0.0
+    amp_hp_l: OnePole = OnePole {}
+    amp_hp_r: OnePole = OnePole {}
+    cab_lp1_l: OnePole = OnePole {}
+    cab_lp2_l: OnePole = OnePole {}
+    cab_lp1_r: OnePole = OnePole {}
+    cab_lp2_r: OnePole = OnePole {}
+    cab_res_l: OnePole = OnePole {}
+    cab_res_r: OnePole = OnePole {}
+    // VGM Crusher states
+    crush_cnt: f32 = 0.0
+    crush_hold_l: f32 = 0.0
+    crush_hold_r: f32 = 0.0
+    // Drum Smash states
+    env_fast: f32 = 0.0
+    env_slow: f32 = 0.0
+    room_buf_l: Vec<f32>
+    room_buf_r: Vec<f32>
+    room_idx: u64 = 0u64
+    // 3-Band EQ crossover states
+    eq_lo_l: OnePole = OnePole {}
+    eq_hi_l: OnePole = OnePole {}
+    eq_lo_r: OnePole = OnePole {}
+    eq_hi_r: OnePole = OnePole {}
+    // Tempo-Synced Ping-Pong Delay
+    dly_l: Vec<f32>
+    dly_r: Vec<f32>
+    dly_idx: u64 = 0u64
+    // Gothic Hall Reverb
+    rev_l0: Vec<f32>
+    rev_l1: Vec<f32>
+    rev_r0: Vec<f32>
+    rev_r1: Vec<f32>
+    rev_i0: u64 = 0u64
+    rev_i1: u64 = 0u64
+    rev_lp_l: f32 = 0.0
+    rev_lp_r: f32 = 0.0
+}
+
+pub fn TrackFxProcessor.new(sample_rate: f32) -> TrackFxProcessor {
+    let dly_len = std.f32.max(sample_rate * 2.1, 8192.0).to_u64()
+    let sc = sample_rate / 44100.0
+    TrackFxProcessor {
+        sample_rate,
+        room_buf_l: Vec.filled(std.num.max((743.0 * sc).to_u64(), 128u64), 0.0f32),
+        room_buf_r: Vec.filled(std.num.max((911.0 * sc).to_u64(), 128u64), 0.0f32),
+        dly_l: Vec.filled(dly_len, 0.0f32),
+        dly_r: Vec.filled(dly_len, 0.0f32),
+        rev_l0: Vec.filled(std.num.max((1557.0 * sc).to_u64(), 256u64), 0.0f32),
+        rev_l1: Vec.filled(std.num.max((1933.0 * sc).to_u64(), 256u64), 0.0f32),
+        rev_r0: Vec.filled(std.num.max((1617.0 * sc).to_u64(), 256u64), 0.0f32),
+        rev_r1: Vec.filled(std.num.max((2011.0 * sc).to_u64(), 256u64), 0.0f32),
+    }
+}
+
+pub fn TrackFxProcessor.reset(mut p: TrackFxProcessor) {
+    p.gate_env = 0.0
+    p.env_fast = 0.0
+    p.env_slow = 0.0
+    for x in mut p.room_buf_l { x = 0.0 }
+    for x in mut p.room_buf_r { x = 0.0 }
+    for x in mut p.dly_l { x = 0.0 }
+    for x in mut p.dly_r { x = 0.0 }
+    for x in mut p.rev_l0 { x = 0.0 }
+    for x in mut p.rev_l1 { x = 0.0 }
+    for x in mut p.rev_r0 { x = 0.0 }
+    for x in mut p.rev_r1 { x = 0.0 }
+}
+
+priv fn db_to_lin(db: f32) -> f32 {
+    std.f32.exp2(db * 0.1660964)
+}
+
+priv fn crypt_amp_stage(x: f32, drive: f32) -> f32 {
+    // Stage 1: asymmetric preamp tube clipping (adds rich even+odd metal harmonics)
+    let s1 = std.f32.tanh((x + 0.06) * drive) - std.f32.tanh(0.06 * drive) * 0.5
+    // Stage 2: tight power-amp saturation
+    std.f32.tanh(s1 * (1.2 + drive * 0.12)) * 0.72
+}
+
+pub fn TrackFxProcessor.process_block(
+    mut p: TrackFxProcessor,
+    fx: requiem_core.TrackFxParams,
+    bpm: f64,
+    mut buf_l: [f32],
+    mut buf_r: [f32],
+) {
+    if !fx.any_active() {
+        return
+    }
+    let frames = buf_l.len()
+    let sr = p.sample_rate
+
+    // Precompute coefficients once per block
+    let hp_c = std.f32.clamp(2.0 * std.f32.PI * 85.0 / sr, 0.001, 0.4)
+    let cab_lp_c = std.f32.clamp(2.0 * std.f32.PI * 3100.0 / sr, 0.01, 0.70)
+    let cab_mid_c = std.f32.clamp(2.0 * std.f32.PI * 1150.0 / sr, 0.01, 0.6)
+    let eq_lo_c = std.f32.clamp(2.0 * std.f32.PI * 220.0 / sr, 0.005, 0.4)
+    let eq_hi_c = std.f32.clamp(2.0 * std.f32.PI * 2800.0 / sr, 0.02, 0.7)
+
+    let amp_drive = 1.8 + std.f32.clamp(fx.amp_gain, 0.0, 1.0) * 18.0
+    let gate_thresh = std.f32.clamp(fx.amp_gate, 0.0, 1.0) * 0.08
+
+    let has_eq = std.f32.abs(fx.eq_low_db) > 0.1 || std.f32.abs(fx.eq_mid_db) > 0.1 || std.f32.abs(fx.eq_high_db) > 0.1
+    let g_lo = db_to_lin(std.f32.clamp(fx.eq_low_db, -12.0, 12.0))
+    let g_mid = db_to_lin(std.f32.clamp(fx.eq_mid_db, -12.0, 12.0))
+    let g_hi = db_to_lin(std.f32.clamp(fx.eq_high_db, -12.0, 12.0))
+
+    let crush_steps = std.f32.exp2(std.f32.clamp(fx.crush_bits, 3.0, 16.0) - 1.0)
+    let crush_ds = std.f32.clamp(fx.crush_downsample, 1.0, 24.0)
+    let crush_mix = std.f32.clamp(fx.crush_mix, 0.0, 1.0)
+
+    // Tempo-synced ping-pong delay length in samples
+    let beat_sec = 60.0 / std.f64.max(bpm, 30.0)
+    let div_mult: f64 = match fx.delay_div {
+        0u8 => 0.5     // 1/8
+        1u8 => 0.75    // 3/16 dotted (classic VGM & metal lead delay!)
+        2u8 => 1.0     // 1/4
+        _ => 2.0       // 1/2
+    }
+    let dly_len = p.dly_l.len()
+    let dly_samps = std.num.clamp((beat_sec * div_mult * sr.to_f64()).to_u64(), 64u64, dly_len - 2u64)
+    let dly_fb = std.f32.clamp(fx.delay_feedback, 0.0, 0.84)
+    let dly_mix = std.f32.clamp(fx.delay_mix, 0.0, 1.0)
+
+    let rev_fb = 0.55 + std.f32.clamp(fx.reverb_size, 0.1, 1.0) * 0.34
+    let rev_mix = std.f32.clamp(fx.reverb_mix, 0.0, 1.0)
+
+    for i in 0..frames {
+        let l = buf_l[i]
+        let r = buf_r[i]
+
+        // 1. CryptAmp (Metal Amp + Noise Gate + 4x12 Cab)
+        if fx.amp_enabled {
+            let mag = std.f32.max(std.f32.abs(l), std.f32.abs(r))
+            let target_g: f32 = if mag >= gate_thresh { 1.0 } else { 0.0 }
+            let rate: f32 = if target_g > p.gate_env { 0.08 } else { 0.002 }
+            p.gate_env += (target_g - p.gate_env) * rate
+            l *= p.gate_env
+            r *= p.gate_env
+
+            // Tighten lows before high-gain saturation
+            l = p.amp_hp_l.hp(l, hp_c)
+            r = p.amp_hp_r.hp(r, hp_c)
+            l = crypt_amp_stage(l, amp_drive)
+            r = crypt_amp_stage(r, amp_drive)
+
+            // 4x12 Cabinet simulation (dual-pole speaker rolloff + cab presence)
+            if fx.amp_cab {
+                let c1l = p.cab_lp1_l.lp(l, cab_lp_c)
+                let c2l = p.cab_lp2_l.lp(c1l, cab_lp_c)
+                let c1r = p.cab_lp1_r.lp(r, cab_lp_c)
+                let c2r = p.cab_lp2_r.lp(c1r, cab_lp_c)
+                let ml = p.cab_res_l.lp(c2l, cab_mid_c)
+                let mr = p.cab_res_r.lp(c2r, cab_mid_c)
+                // Tone stack: bass / mid scoop / treble bite
+                let low_l = ml
+                let hi_l = c2l - ml
+                let low_r = mr
+                let hi_r = c2r - mr
+                l = low_l * (1.0 + fx.amp_bass * 0.55) + hi_l * (1.0 + fx.amp_treble * 0.65) + (c2l - low_l * 0.5) * (fx.amp_mid * 0.45)
+                r = low_r * (1.0 + fx.amp_bass * 0.55) + hi_r * (1.0 + fx.amp_treble * 0.65) + (c2r - low_r * 0.5) * (fx.amp_mid * 0.45)
+            }
+            l *= 0.82
+            r *= 0.82
+        }
+
+        // 2. VGM Crusher (Bitcrusher & Sample-Rate Decimator)
+        if fx.crush_enabled && crush_mix > 0.005 {
+            p.crush_cnt += 1.0
+            if p.crush_cnt >= crush_ds {
+                p.crush_cnt -= crush_ds
+                p.crush_hold_l = std.f32.round(l * crush_steps) / crush_steps
+                p.crush_hold_r = std.f32.round(r * crush_steps) / crush_steps
+            }
+            l = l * (1.0 - crush_mix) + p.crush_hold_l * crush_mix
+            r = r * (1.0 - crush_mix) + p.crush_hold_r * crush_mix
+        }
+
+        // 3. Drum Smash (Transient Attack Punch + Bus Compressor + Tight Room)
+        if fx.drum_fx_enabled {
+            let pk = std.f32.max(std.f32.abs(l), std.f32.abs(r))
+            p.env_fast += (pk - p.env_fast) * (if pk > p.env_fast { 0.18 } else { 0.008 })
+            p.env_slow += (pk - p.env_slow) * (if pk > p.env_slow { 0.012 } else { 0.002 })
+            // Transient boost when attack outpaces sustain
+            let trans = std.f32.clamp((p.env_fast - p.env_slow) * 6.0, 0.0, 1.5)
+            let punch_g = 1.0 + trans * std.f32.clamp(fx.drum_punch, 0.0, 1.0) * 1.4
+            l *= punch_g
+            r *= punch_g
+
+            // Parallel bus smash compression
+            let smash = std.f32.clamp(fx.drum_smash, 0.0, 1.0)
+            if smash > 0.01 {
+                let comp_g = 1.0 / (1.0 + p.env_fast * smash * 3.8)
+                let makeup = 1.0 + smash * 0.95
+                l = std.f32.tanh(l * comp_g * makeup)
+                r = std.f32.tanh(r * comp_g * makeup)
+            }
+
+            // Tight studio drum room
+            let rm = std.f32.clamp(fx.drum_room, 0.0, 1.0)
+            if rm > 0.01 {
+                let rlen_l = p.room_buf_l.len()
+                let rlen_r = p.room_buf_r.len()
+                let rl = p.room_buf_l[p.room_idx % rlen_l]
+                let rr = p.room_buf_r[p.room_idx % rlen_r]
+                p.room_buf_l[p.room_idx % rlen_l] = l + rr * 0.42
+                p.room_buf_r[p.room_idx % rlen_r] = r + rl * 0.42
+                p.room_idx += 1u64
+                l += rl * rm * 0.55
+                r += rr * rm * 0.55
+            }
+        }
+
+        // 4. 3-Band Musical EQ
+        if has_eq {
+            let lo_l = p.eq_lo_l.lp(l, eq_lo_c)
+            let rest_l = l - lo_l
+            let mid_l = p.eq_hi_l.lp(rest_l, eq_hi_c)
+            let hi_l = rest_l - mid_l
+            l = lo_l * g_lo + mid_l * g_mid + hi_l * g_hi
+
+            let lo_r = p.eq_lo_r.lp(r, eq_lo_c)
+            let rest_r = r - lo_r
+            let mid_r = p.eq_hi_r.lp(rest_r, eq_hi_c)
+            let hi_r = rest_r - mid_r
+            r = lo_r * g_lo + mid_r * g_mid + hi_r * g_hi
+        }
+
+        // 5. Tempo-Synced Stereo Ping-Pong Delay
+        if dly_mix > 0.005 {
+            let rpos = (p.dly_idx + dly_len - dly_samps) % dly_len
+            let dl = p.dly_l[rpos]
+            let dr = p.dly_r[rpos]
+            // Cross-feed left -> right -> left for crisp ping-pong stereo echoes
+            p.dly_l[p.dly_idx] = l + dr * dly_fb
+            p.dly_r[p.dly_idx] = r + dl * dly_fb
+            p.dly_idx = (p.dly_idx + 1u64) % dly_len
+            l += dl * dly_mix * 0.78
+            r += dr * dly_mix * 0.78
+        }
+
+        // 6. Gothic Hall Reverb
+        if rev_mix > 0.005 {
+            let mono = (l + r) * 0.35
+            let l0_len = p.rev_l0.len()
+            let l1_len = p.rev_l1.len()
+            let r0_len = p.rev_r0.len()
+            let r1_len = p.rev_r1.len()
+            let o_l = (p.rev_l0[p.rev_i0 % l0_len] + p.rev_l1[p.rev_i1 % l1_len]) * 0.5
+            let o_r = (p.rev_r0[p.rev_i0 % r0_len] + p.rev_r1[p.rev_i1 % r1_len]) * 0.5
+            p.rev_lp_l = o_l * 0.72 + p.rev_lp_l * 0.28
+            p.rev_lp_r = o_r * 0.72 + p.rev_lp_r * 0.28
+            p.rev_l0[p.rev_i0 % l0_len] = mono + p.rev_lp_l * rev_fb
+            p.rev_l1[p.rev_i1 % l1_len] = mono - p.rev_lp_r * (rev_fb * 0.94)
+            p.rev_r0[p.rev_i0 % r0_len] = mono + p.rev_lp_r * rev_fb
+            p.rev_r1[p.rev_i1 % r1_len] = mono - p.rev_lp_l * (rev_fb * 0.94)
+            p.rev_i0 += 1u64
+            p.rev_i1 += 1u64
+            l = l * (1.0 - rev_mix * 0.28) + o_l * rev_mix * 0.85
+            r = r * (1.0 - rev_mix * 0.28) + o_r * rev_mix * 0.85
+        }
+
+        buf_l[i] = l
+        buf_r[i] = r
+    }
+}

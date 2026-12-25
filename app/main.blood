@@ -11,52 +11,67 @@ fn draw_studio(s: DawState, mut v: ui.View<Msg>) {
     let stat_txt_st = v.style(ui.Style { color: .Some(c_text_sec()), font: f_micro() })
     let stat_r_st = v.style(ui.Style { color: .Some(c_text_dim()), font: f_micro_mono() })
 
-    // Global keyboard shortcuts
+    // Global Studio Keyboard Shortcuts
+    let ctrl = ui.Mods { ctrl: true }
+    let shift = ui.Mods { shift: true }
     v.key(.Space, ui.Mods {}, .TogglePlay)
     v.key(.Delete, ui.Mods {}, .DeleteSelectedNotes)
     v.key(.Backspace, ui.Mods {}, .DeleteSelectedNotes)
+    v.key(.Char { ch: 122u32 }, ctrl, .Undo)                       // Ctrl+Z
+    v.key(.Char { ch: 121u32 }, ctrl, .Redo)                       // Ctrl+Y
+    v.key(.Char { ch: 97u32 }, ctrl, .SelectAllNotes)              // Ctrl+A
+    v.key(.Char { ch: 100u32 }, ctrl, .DuplicateSelectedNotes)     // Ctrl+D
+    v.key(.Up, ui.Mods {}, .TransposeSelected { semitones: 1 })
+    v.key(.Down, ui.Mods {}, .TransposeSelected { semitones: -1 })
+    v.key(.Up, shift, .TransposeSelected { semitones: 12 })
+    v.key(.Down, shift, .TransposeSelected { semitones: -12 })
+    v.key(.Left, ui.Mods {}, .NudgeSelected { beats: -s.snap_step() })
+    v.key(.Right, ui.Mods {}, .NudgeSelected { beats: s.snap_step() })
+
+    // 2-Octave QWERTY Typing-to-Piano when `Keys` is active!
+    if s.typing_piano {
+        let lower_map: [(u32, u8)] = [
+            (122u32, 60u8), (115u32, 61u8), (120u32, 62u8), (100u32, 63u8), (99u32, 64u8),
+            (118u32, 65u8), (103u32, 66u8), (98u32, 67u8), (104u32, 68u8), (110u32, 69u8),
+            (106u32, 70u8), (109u32, 71u8),
+            (113u32, 72u8), (50u32, 73u8), (119u32, 74u8), (51u32, 75u8), (101u32, 76u8),
+            (114u32, 77u8), (53u32, 78u8), (116u32, 79u8), (54u32, 80u8), (121u32, 81u8),
+            (55u32, 82u8), (117u32, 83u8),
+        ]
+        for km in lower_map {
+            v.key(.Char { ch: km.0 }, ui.Mods {}, .TypingKey { pitch: km.1 })
+        }
+    }
 
     v.stack("studio_stack", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
         v.col("studio_main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            // 1. Unified 42px Studio Header Bar + optional dropdown strip
             draw_header(s, mut v)
             draw_open_menu(s, mut v)
 
-            // 2. Central Workspace: Browser | Tracks | (Playlist + Piano Roll) | Inspector
             v.row("workspace", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                if s.show_browser {
-                    draw_browser(s, mut v)
-                }
+                if s.show_browser { draw_browser(s, mut v) }
                 draw_tracks_column(s, mut v)
                 v.col("center_arr", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                    if s.show_playlist {
-                        draw_playlist(s, mut v)
-                    }
+                    if s.show_playlist { draw_playlist(s, mut v) }
                     draw_piano_roll(s, mut v)
                 }
-                if s.show_inspector {
-                    draw_inspector(s, mut v)
-                }
+                if s.show_inspector { draw_inspector(s, mut v) }
             }
 
-            // 3. Bottom Hardware Mixer Console
-            if s.show_mixer {
-                draw_mixer(s, mut v)
-            }
+            if s.show_mixer { draw_mixer(s, mut v) }
 
-            // 4. Studio Status Footer
             v.row("status_bar", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, align: .Center, justify: .SpaceBetween, style: stat_st }) { mut v =>
                 v.text("st_msg", s.status_msg, stat_txt_st)
+                let midi_s = if s.midi_in_active { "  |  MIDI IN" } else { "" }
                 let engine_lbl = if s.audio_active {
-                    "Blood v0.0.22  |  D3D12 + DirectWrite  |  44.1 kHz Stereo  |  ${s.core.project.tracks.len()} Tracks"
+                    "Blood v0.0.22  |  D3D12  |  44.1 kHz${midi_s}  |  ${s.core.project.tracks.len()} Tracks  |  ${fmt_f1(s.core.master_lufs)} LUFS"
                 } else {
-                    "Blood v0.0.22  |  D3D12 + DirectWrite  |  Offline  |  ${s.core.project.tracks.len()} Tracks"
+                    "Blood v0.0.22  |  D3D12  |  Offline  |  ${s.core.project.tracks.len()} Tracks"
                 }
                 v.text("st_eng", engine_lbl, stat_r_st)
             }
         }
 
-        // 5. Optional Floating Harmor-Inspired Synth Rack Overlay
         draw_synth_rack_overlay(s, mut v)
     }
 }
@@ -72,15 +87,33 @@ pub fn main() -> u8 {
                 let _ = std.sys.Stdio.write_out(std.bytes.of_str("Rendered WAV: ${out_path}\n").view_of()) catch { _ => () }
                 return 0u8
             }
+            if args[i] == "--render-boss" && i + 1u64 < args.len() {
+                let out_path = args[i + 1u64]
+                let proj = requiem_core.Project.boss_battle_metal()
+                let _ = requiem_dsp.render_project_to_wav(proj, 44100u32, 12.0, out_path) catch { _ => return 1u8 }
+                let _ = std.sys.Stdio.write_out(std.bytes.of_str("Rendered Boss Metal WAV: ${out_path}\n").view_of()) catch { _ => () }
+                return 0u8
+            }
         }
 
         let state = DawState.init()
         if std.sys.Env.var("REQUIEM_OPEN_RACK") is .Some(v) {
+            if v == "1" { state.show_synth_rack = true }
+        }
+        if std.sys.Env.var("REQUIEM_BOSS_DEMO") is .Some(v) {
             if v == "1" {
-                state.show_synth_rack = true
+                state.core.set_project(requiem_core.Project.boss_battle_metal())
+                state.queue_track_loads()
+                state.show_automation = true
+                state.inspector_tab = .FxRack
+                state.auto_focus_roll_pitch()
             }
         }
-        defer requiem_native.audio_stop()
+        defer {
+            save_window_config(requiem_native.is_maximized())
+            requiem_native.midi_stop()
+            requiem_native.audio_stop()
+        }
 
         let r = ui.app.Runner.open<ui.app.Main, Msg>()
         defer r.close()
