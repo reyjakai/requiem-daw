@@ -731,6 +731,194 @@ pub fn main() -> u8 {
                 }
                 return 5u8
             }
+            if args[i] == "--install-pack" && i + 2u64 < args.len() {
+                let pack_id = args[i + 1u64]
+                let dest_root = args[i + 2u64]
+                let packs = requiem_core.curated_sound_packs()
+                let found_idx: Option<u64> = .None
+                for pi in 0..packs.len() {
+                    if packs[pi].id == pack_id { found_idx = .Some(pi); break }
+                }
+                let .Some(idx) = found_idx else { return 2u8 }
+                let pk = packs[idx]
+                if !pk.is_direct_verified() { return 3u8 }
+                let ok_dir = std.path.join(dest_root, pk.id)
+                if !requiem_native.pack_start_download(pk.download_url, ok_dir, pk.sha256) { return 4u8 }
+                let st: i32 = 1
+                let msg = ""
+                let t: u64 = 0u64
+                while (st == 1 || st == 2 || st == 3) && t < 3600u64 {
+                    std.time.sleep(std.time.millis(50))
+                    let ps = requiem_native.pack_poll_status()
+                    st = ps.0; msg = ps.2.clone()
+                    t += 1u64
+                }
+                let _ = std.sys.Stdio.write_out(std.bytes.of_str("Pack '${pk.name}': status=${st} msg='${msg}' -> ${ok_dir}\n").view_of()) catch { _ => () }
+                return if st == 4 { 0u8 } else { 5u8 }
+            }
+            if args[i] == "--render-mix-demo" && i + 3u64 < args.len() {
+                let mode = args[i + 1u64]
+                let sfz_path = args[i + 2u64]
+                let out_path = args[i + 3u64]
+                if mode == "cryptbass_ab" {
+                    // Bars 1-4: Clean Ample Bass DI + Kick -> Bars 5-8: CryptBass Darkglass Grit + Kick Sidechain Ducking!
+                    let p = requiem_core.Project {
+                        name: "CryptBass A/B Showcase",
+                        bpm: 165.0,
+                        loop_enabled: false,
+                        loop_end_beat: 32.0,
+                        master_volume: 1.0,
+                        master_fx: requiem_core.MasterFxParams { glue_comp: 0.45, low_db: 1.4, high_db: 1.2, stereo_width: 1.08, ceiling_db: -0.2 },
+                    }
+                    let roots = [40u8, 40u8, 43u8, 45u8]
+                    let clean_pid = p.alloc_id()
+                    let clean_pat = requiem_core.Pattern.new(clean_pid, "Clean Bass", 16.0)
+                    let grit_pid = p.alloc_id()
+                    let grit_pat = requiem_core.Pattern.new(grit_pid, "CryptBass Grit", 16.0)
+                    for bar in 0..4u64 {
+                        let r = roots[bar]
+                        let bb = bar.to_f64() * 4.0
+                        let offs: [f64] = [0.0, 0.5, 0.75, 1.0, 1.5, 2.0, 2.5, 2.75, 3.0, 3.5]
+                        for off in offs {
+                            let n1 = p.alloc_id()
+                            let n2 = p.alloc_id()
+                            let pt = if off == 3.5 { r + 2u8 } else { r }
+                            clean_pat.notes.push(requiem_core.Note { id: n1, pitch: pt, start_beat: bb + off, duration_beats: 0.36, velocity: 0.94 })
+                            grit_pat.notes.push(requiem_core.Note { id: n2, pitch: pt, start_beat: bb + off, duration_beats: 0.36, velocity: 0.96 })
+                        }
+                    }
+                    p.patterns.push(move clean_pat)
+                    p.patterns.push(move grit_pat)
+
+                    // Kick track (Sidechain trigger!)
+                    let k_pid = p.alloc_id()
+                    let k_pat = requiem_core.Pattern.new(k_pid, "Metal Kick", 32.0)
+                    for b in 0..32u64 {
+                        let nk = p.alloc_id()
+                        k_pat.notes.push(requiem_core.Note { id: nk, pitch: 36u8, start_beat: b.to_f64(), duration_beats: 0.22, velocity: 0.96 })
+                        if b % 4u64 == 1u64 || b % 4u64 == 3u64 {
+                            let ns = p.alloc_id()
+                            k_pat.notes.push(requiem_core.Note { id: ns, pitch: 38u8, start_beat: b.to_f64(), duration_beats: 0.25, velocity: 0.92 })
+                        }
+                    }
+                    p.patterns.push(move k_pat)
+                    let k_cid = p.alloc_id()
+                    let k_tid = p.alloc_id()
+                    p.tracks.push(requiem_core.Track {
+                        id: k_tid,
+                        name: "Metal Drums",
+                        color: requiem_core.track_palette(3u64),
+                        instrument: .Vst { params: requiem_core.VstPluginParams { plugin_name: "MLDrums", plugin_path: "C:\\Program Files\\Common Files\\VST3\\MLDrums.vst3", is_drum_kit: true } },
+                        volume: 0.95,
+                        bus: 1u8,
+                        fx: requiem_core.TrackFxParams { drum_fx_enabled: true, drum_punch: 0.58, drum_smash: 0.40, drum_room: 0.14 },
+                        clips: [requiem_core.PlaylistClip { id: k_cid, pattern_id: k_pid, start_beat: 0.0, length_beats: 32.0 }],
+                    })
+
+                    // Track A (Bars 1-4): Clean Punch Bass + Kick
+                    let a_cid = p.alloc_id()
+                    let a_tid = p.alloc_id()
+                    p.tracks.push(requiem_core.Track {
+                        id: a_tid,
+                        name: "Clean Bass DI",
+                        color: requiem_core.track_palette(1u64),
+                        instrument: .Synth { params: requiem_core.SynthParams.preset_punch_bass() },
+                        volume: 0.95,
+                        clips: [requiem_core.PlaylistClip { id: a_cid, pattern_id: clean_pid, start_beat: 0.0, length_beats: 16.0 }],
+                    })
+
+                    // Track B (Bars 5-8): CryptBass Darkglass Split-Band Grit + Mono<120Hz + Kick Sidechain Ducking!
+                    let b_cid = p.alloc_id()
+                    let b_tid = p.alloc_id()
+                    p.tracks.push(requiem_core.Track {
+                        id: b_tid,
+                        name: "CryptBass Grit + SC",
+                        color: requiem_core.track_palette(0u64),
+                        instrument: .Synth { params: requiem_core.SynthParams.preset_punch_bass() },
+                        volume: 0.95,
+                        fx: requiem_core.TrackFxParams {
+                            mono_bass: true,
+                            bass_grit_enabled: true,
+                            bass_grit_drive: 0.85,
+                            bass_grit_blend: 0.72,
+                            bass_grit_tone: 0.76,
+                            eq_hpf_hz: 36.0,
+                            eq_low_db: 2.5,
+                            eq_mid_freq: 1050.0,
+                            eq_mid_db: 4.5,
+                            sidechain_source_id: k_tid,
+                            sidechain_depth: 0.58,
+                            sidechain_release: 0.13,
+                        },
+                        clips: [requiem_core.PlaylistClip { id: b_cid, pattern_id: grit_pid, start_beat: 16.0, length_beats: 16.0 }],
+                    })
+
+                    let core = requiem_dsp.RenderCore.new(44100.0, move p)
+                    defer requiem_native.vst_destroy_all()
+                    let empty: Vec<u8> = []
+                    let mld_h = requiem_native.vst_create("C:\\Program Files\\Common Files\\VST3\\MLDrums.vst3", empty.view_of())
+                    if mld_h > 0 {
+                        let st: i32 = 1
+                        let wi: u64 = 0u64
+                        while st == 1 && wi < 800u64 { std.time.sleep(std.time.millis(10)); st = requiem_native.vst_status(mld_h); wi += 1u64 }
+                        if st == 2 { core.set_track_vst_handle(k_tid, mld_h) }
+                    }
+                    std.time.sleep(std.time.millis(1200))
+                    let rendered = core.render_offline_stereo(15.0, false)
+                    let wav = requiem_dsp.encode_wav_pcm16(rendered.0.view_of(), rendered.1.view_of(), 44100u32)
+                    let _ = std.sys.Fs.write(out_path, wav) catch { _ => return 4u8 }
+                    let _ = std.sys.Stdio.write_out(std.bytes.of_str("Rendered CryptBass A/B demo -> ${out_path}\n").view_of()) catch { _ => () }
+                    return 0u8
+                }
+                if mode == "symphonic_organ" {
+                    // Verified SHA-256 Orgue Eglise SFZ + Odin III CryptAmp 4x V30 + CryptBass + MLDrums + Shared Aux Hall!
+                    let p = requiem_core.Project.boss_battle_metal()
+                    p.loop_enabled = false
+                    p.master_fx = requiem_core.MasterFxParams { glue_comp: 0.50, low_db: 1.5, high_db: 1.6, stereo_width: 1.18, ceiling_db: -0.2, drum_bus_glue: 0.45, guitar_bus_glue: 0.35, synth_bus_glue: 0.25, aux_reverb_size: 0.86, aux_delay_div: 1u8, aux_delay_fb: 0.38 }
+                    // Route Track 0 (Rhythm) -> Odin III + CryptAmp 4x Mesa V30 IR on Guitar Bus
+                    p.tracks[0u64].instrument = .Vst { params: requiem_core.VstPluginParams { plugin_name: "Odin III", plugin_path: "C:\\Program Files\\Common Files\\VST3\\Odin III.vst3" } }
+                    p.tracks[0u64].volume = 0.62
+                    p.tracks[0u64].bus = 2u8
+                    p.tracks[0u64].fx = requiem_core.TrackFxParams { amp_enabled: true, amp_boost: true, amp_gain: 0.72, amp_bass: 0.20, amp_mid: -0.22, amp_treble: 0.26, amp_gate: 0.06, amp_cab: true, cab_model: 0u8, eq_hpf_hz: 90.0, double_track: 0.78 }
+                    // Route Track 1 (Boss Organ) -> Verified SHA-256 Orgue Eglise SFZ on VGM Bus + Shared Aux Hall & Delay!
+                    p.tracks[1u64].name = "Orgue Eglise (SFZ)"
+                    p.tracks[1u64].instrument = .Vst { params: requiem_core.VstPluginParams { plugin_name: "Orgue Eglise SFZ", kit_path: .Some(sfz_path.clone()), backend_mode: .PortableKit } }
+                    p.tracks[1u64].volume = 0.85
+                    p.tracks[1u64].bus = 3u8
+                    p.tracks[1u64].send_reverb = 0.42
+                    p.tracks[1u64].send_delay = 0.22
+                    p.tracks[1u64].fx = requiem_core.TrackFxParams { eq_hpf_hz: 110.0, eq_high_db: 2.5 }
+                    // Route Track 3 (Metal Bass) -> Punch Bass + CryptBass Darkglass Grit + Kick Sidechain!
+                    let kick_id = p.tracks[4u64].id
+                    p.tracks[3u64].volume = 0.88
+                    p.tracks[3u64].fx = requiem_core.TrackFxParams { mono_bass: true, bass_grit_enabled: true, bass_grit_drive: 0.78, bass_grit_blend: 0.62, bass_grit_tone: 0.72, eq_low_db: 2.5, sidechain_source_id: kick_id, sidechain_depth: 0.50, sidechain_release: 0.11 }
+                    // Put Drum tracks on Drum Bus
+                    p.tracks[4u64].bus = 1u8
+                    p.tracks[5u64].bus = 1u8
+                    p.tracks[6u64].bus = 1u8
+
+                    let tid_gtr = p.tracks[0u64].id
+                    let tid_org = p.tracks[1u64].id
+                    let core = requiem_dsp.RenderCore.new(44100.0, move p)
+                    defer requiem_native.vst_destroy_all()
+                    let kopt: Option<requiem_core.RequiemKit> = try requiem_core.load_sfz_file(sfz_path)
+                    if move kopt is .Some(kit) { core.set_track_kit(tid_org, .Some(move kit)) } else { return 2u8 }
+                    let empty: Vec<u8> = []
+                    let og_h = requiem_native.vst_create("C:\\Program Files\\Common Files\\VST3\\Odin III.vst3", empty.view_of())
+                    if og_h > 0 {
+                        let st: i32 = 1
+                        let wi: u64 = 0u64
+                        while st == 1 && wi < 800u64 { std.time.sleep(std.time.millis(10)); st = requiem_native.vst_status(og_h); wi += 1u64 }
+                        if st == 2 { core.set_track_vst_handle(tid_gtr, og_h) }
+                    }
+                    std.time.sleep(std.time.millis(1500))
+                    let rendered = core.render_offline_stereo(14.0, false)
+                    let wav = requiem_dsp.encode_wav_pcm16(rendered.0.view_of(), rendered.1.view_of(), 44100u32)
+                    let _ = std.sys.Fs.write(out_path, wav) catch { _ => return 4u8 }
+                    let _ = std.sys.Stdio.write_out(std.bytes.of_str("Rendered Symphonic Gothic Organ + Metal demo -> ${out_path}\n").view_of()) catch { _ => () }
+                    return 0u8
+                }
+            }
         }
 
         let state = DawState.init()
