@@ -94,3 +94,41 @@ test "harmor binary patch decoder extracts unison, timbre, distortion, chorus, a
         assert(h.fx.eq_high_db < -3.5)
     }
 }
+
+test "drum kit grooves and piano roll power tools work cleanly" {
+    let p = Project.new_empty()
+    // 1. Stamp Double-Kick groove onto pattern 0
+    stamp_drum_groove(mut p, 0u64, .DoubleKick)
+    assert(p.patterns[0u64].notes.len() >= 60u64)
+    // Verify GM mapping labels & JSON round-trip of drum_map_mode
+    assert(drum_map_short_label(36u8) is .Some(_))
+    assert(drum_map_short_label(52u8) is .Some(_))
+    assert(drum_for_gm_pitch(38u8) == .MetalSnare)
+    p.tracks[0u64].instrument = .Sampler { params: SamplerParams.drum_kit() }
+    let dec = decode_project_json(encode_project_json(p)) catch { _ => Project.new_empty() }
+    if dec.tracks[0u64].instrument is .Sampler { params } {
+        assert(params.drum_map_mode)
+    } else {
+        assert(false)
+    }
+
+    // 2. Power Chord + Strum + Legato + Humanize + Arpeggiate
+    let p2 = Project.new_empty()
+    let n1 = p2.alloc_id()
+    let n2 = p2.alloc_id()
+    p2.patterns[0u64].notes.push(Note { id: n1, pitch: 40u8, start_beat: 0.0, duration_beats: 1.0, velocity: 0.85 })
+    p2.patterns[0u64].notes.push(Note { id: n2, pitch: 43u8, start_beat: 2.0, duration_beats: 1.0, velocity: 0.85 })
+    let empty: Vec<u64> = []
+    let added = apply_pr_tool(mut p2, 0u64, empty.view_of(), .PowerChord)
+    assert(added == 4u64)
+    assert(p2.patterns[0u64].notes.len() == 6u64)
+
+    let strummed = apply_pr_tool(mut p2, 0u64, empty.view_of(), .Strum)
+    assert(strummed == 6u64)
+    let hum = apply_pr_tool(mut p2, 0u64, empty.view_of(), .Humanize)
+    assert(hum == 6u64)
+    let leg = apply_pr_tool(mut p2, 0u64, empty.view_of(), .Legato)
+    assert(leg == 6u64)
+    let arped = apply_pr_tool(mut p2, 0u64, empty.view_of(), .Arpeggiate)
+    assert(arped >= 8u64)
+}

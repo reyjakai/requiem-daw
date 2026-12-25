@@ -157,3 +157,19 @@ test "multi-format pure-blood encoders produce valid wav16/24/32f with smpl loop
     assert(d24.left.len() == 1024u64)
     assert(d32.left.len() == 1024u64)
 }
+
+test "single-track multi-piece metal drum kit renders polyphonically on gm pitches" {
+    let smp = SamplerInstrument.new(44100.0)
+    let params = requiem_core.SamplerParams.drum_kit()
+    // Fire Metal Kick (36) + Metal Snare (38) + HiTom (45) + China (52) simultaneously!
+    smp.note_on(36u8, 0.96, params)
+    smp.note_on(38u8, 0.94, params)
+    smp.note_on(45u8, 0.88, params)
+    smp.note_on(52u8, 0.85, params)
+    let l = Vec.filled(4096u64, 0.0f32)
+    let r = Vec.filled(4096u64, 0.0f32)
+    smp.render_block(params, mut l.items.slice_mut(0u64, 4096u64), mut r.items.slice_mut(0u64, 4096u64), 0.9, 0.9)
+    let rms = rms_stereo(l.view_of(), r.view_of())
+    assert(rms > 0.10)
+    assert(rms < 2.5)
+}

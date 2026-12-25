@@ -778,6 +778,7 @@ static LRESULT CALLBACK req_wheel_getmsg_proc(int code, WPARAM wp, LPARAM lp) {
             LONG mods = 0;
             if (GetKeyState(VK_CONTROL) & 0x8000) mods |= 1;
             if (GetKeyState(VK_SHIFT)   & 0x8000) mods |= 2;
+            if (GetKeyState(VK_MENU)    & 0x8000) mods |= 4;
             InterlockedExchange(&g_wheel_mods, mods);
         } else if (m->message == WM_MOUSEHWHEEL) {
             int16_t d = (int16_t)HIWORD(m->wParam);

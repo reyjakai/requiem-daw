@@ -191,6 +191,376 @@ pub fn BuiltinDrum.to_key(d: BuiltinDrum) -> str {
     }
 }
 
+/// Maps General MIDI drum pitches (36..53) to RequiemDAW's multi-piece Metal/VGM Drum Kit.
+pub fn drum_for_gm_pitch(pitch: u8) -> BuiltinDrum {
+    match pitch {
+        36u8 => .MetalKick
+        37u8 => .Sub808Kick
+        38u8 => .MetalSnare
+        39u8 => .Clap909
+        40u8 => .ElectroSnare
+        41u8 => .FloorTom
+        42u8 => .ClosedHat
+        43u8 => .RackTom
+        44u8 => .ChipKick
+        45u8 => .RackTom
+        46u8 => .OpenHat
+        47u8 => .ChipSnare
+        48u8 => .ChipHat
+        49u8 => .CrashCymbal
+        50u8 => .LaserZapper
+        51u8 => .RideBell
+        52u8 => .ChinaCymbal
+        53u8 => .BossImpact
+        _ => if pitch < 36u8 { .MetalKick } else { .CrashCymbal }
+    }
+}
+
+/// Short pad label for pitches 36..53 in Multi-Piece Drum Kit Roll mode.
+pub fn drum_map_short_label(pitch: u8) -> Option<str> {
+    match pitch {
+        36u8 => .Some("M.Kick")
+        37u8 => .Some("808")
+        38u8 => .Some("M.Snare")
+        39u8 => .Some("Clap")
+        40u8 => .Some("E.Snare")
+        41u8 => .Some("FlrTom")
+        42u8 => .Some("ClHat")
+        43u8 => .Some("RkTom")
+        44u8 => .Some("8bKick")
+        45u8 => .Some("HiTom")
+        46u8 => .Some("OpHat")
+        47u8 => .Some("8bSnr")
+        48u8 => .Some("8bHat")
+        49u8 => .Some("Crash")
+        50u8 => .Some("Laser")
+        51u8 => .Some("Ride")
+        52u8 => .Some("China")
+        53u8 => .Some("Boom")
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq)
+pub enum DrumGrooveKind {
+    DoubleKick
+    BlastBeat
+    Breakdown
+    TomFill
+}
+
+pub fn DrumGrooveKind.label(g: DrumGrooveKind) -> str {
+    match g {
+        .DoubleKick => "Double-Kick"
+        .BlastBeat => "Blast Beat"
+        .Breakdown => "Breakdown"
+        .TomFill => "Tom Fill"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum PrToolKind {
+    Arpeggiate
+    Strum
+    Humanize
+    Legato
+    PowerChord
+}
+
+pub fn PrToolKind.label(t: PrToolKind) -> str {
+    match t {
+        .Arpeggiate => "Arp (Alt+A)"
+        .Strum => "Strum (Alt+S)"
+        .Humanize => "Humanize (Alt+R)"
+        .Legato => "Legato (Ctrl+L)"
+        .PowerChord => "Power Chord (Alt+P)"
+    }
+}
+
+/// Stamp a 4-bar (16-beat) Metal/VGM drum groove using GM Drum Kit pitches (36..53).
+pub fn stamp_drum_groove(mut proj: Project, pat_idx: u64, kind: DrumGrooveKind) {
+    if pat_idx >= proj.patterns.len() { return }
+    let pat_len = std.f64.max(proj.patterns[pat_idx].length_beats, 16.0)
+    let bars = std.num.max(std.f64.floor(pat_len / 4.0).to_u64(), 4u64)
+    proj.patterns[pat_idx].notes.clear()
+    for bar in 0..bars {
+        let bb = bar.to_f64() * 4.0
+        match kind {
+            .DoubleKick => {
+                // Relentless 16th-note double-bass kick (36) + crushing snare (38) on 2&4 + Crash/China (49/52)
+                for s in 0..16u64 {
+                    let nid = proj.alloc_id()
+                    let vel: f32 = if s % 2u64 == 0u64 { 0.96 } else { 0.86 }
+                    proj.patterns[pat_idx].notes.push(Note { id: nid, pitch: 36u8, start_beat: bb + s.to_f64() * 0.25, duration_beats: 0.20, velocity: vel })
+                }
+                let s1 = proj.alloc_id()
+                let s2 = proj.alloc_id()
+                proj.patterns[pat_idx].notes.push(Note { id: s1, pitch: 38u8, start_beat: bb + 1.0, duration_beats: 0.25, velocity: 0.98 })
+                proj.patterns[pat_idx].notes.push(Note { id: s2, pitch: 38u8, start_beat: bb + 3.0, duration_beats: 0.25, velocity: 1.0 })
+                let cym: u8 = if bar % 2u64 == 0u64 { 49u8 } else { 52u8 }
+                let c1 = proj.alloc_id()
+                proj.patterns[pat_idx].notes.push(Note { id: c1, pitch: cym, start_beat: bb, duration_beats: 0.50, velocity: 0.88 })
+                for h in 0..8u64 {
+                    let hi = proj.alloc_id()
+                    proj.patterns[pat_idx].notes.push(Note { id: hi, pitch: 51u8, start_beat: bb + h.to_f64() * 0.5, duration_beats: 0.25, velocity: if h % 2u64 == 0u64 { 0.78 } else { 0.58 } })
+                }
+            }
+            .BlastBeat => {
+                // Extreme metal alternating 16th kick (36) + snare (38) + ride bell/china (51/52)
+                for s in 0..16u64 {
+                    let b = bb + s.to_f64() * 0.25
+                    let k = proj.alloc_id()
+                    proj.patterns[pat_idx].notes.push(Note { id: k, pitch: 36u8, start_beat: b, duration_beats: 0.18, velocity: 0.94 })
+                    if s % 2u64 == 1u64 {
+                        let sn = proj.alloc_id()
+                        proj.patterns[pat_idx].notes.push(Note { id: sn, pitch: 38u8, start_beat: b, duration_beats: 0.18, velocity: 0.96 })
+                    } else {
+                        let c = proj.alloc_id()
+                        proj.patterns[pat_idx].notes.push(Note { id: c, pitch: if s == 0u64 { 49u8 } else { 51u8 }, start_beat: b, duration_beats: 0.20, velocity: 0.80 })
+                    }
+                }
+            }
+            .Breakdown => {
+                // Half-time djent/metalcore breakdown: syncopated kick (36) + massive china (52) on quarters + snare (38) on beat 3 + Boss Boom!
+                let kicks: [f64] = [0.0, 0.5, 0.75, 1.5, 2.25, 2.5, 3.25, 3.75]
+                for ko in kicks {
+                    let k = proj.alloc_id()
+                    proj.patterns[pat_idx].notes.push(Note { id: k, pitch: 36u8, start_beat: bb + ko, duration_beats: 0.22, velocity: 0.98 })
+                }
+                for q in 0..4u64 {
+                    let ch = proj.alloc_id()
+                    proj.patterns[pat_idx].notes.push(Note { id: ch, pitch: 52u8, start_beat: bb + q.to_f64(), duration_beats: 0.5, velocity: if q == 0u64 { 0.92 } else { 0.76 } })
+                }
+                let sn = proj.alloc_id()
+                proj.patterns[pat_idx].notes.push(Note { id: sn, pitch: 38u8, start_beat: bb + 2.0, duration_beats: 0.35, velocity: 1.0 })
+                if bar == 0u64 {
+                    let bm = proj.alloc_id()
+                    proj.patterns[pat_idx].notes.push(Note { id: bm, pitch: 53u8, start_beat: 0.0, duration_beats: 1.0, velocity: 0.95 })
+                }
+            }
+            .TomFill => {
+                // Descending Metal Tom Roll: HiTom (45) -> RkTom (43) -> FlrTom (41) + double kick finish + Crash!
+                if bar < bars - 1u64 {
+                    for q in 0..4u64 {
+                        let k = proj.alloc_id()
+                        proj.patterns[pat_idx].notes.push(Note { id: k, pitch: 36u8, start_beat: bb + q.to_f64(), duration_beats: 0.25, velocity: 0.94 })
+                        let hh = proj.alloc_id()
+                        proj.patterns[pat_idx].notes.push(Note { id: hh, pitch: 42u8, start_beat: bb + q.to_f64() + 0.5, duration_beats: 0.20, velocity: 0.72 })
+                    }
+                    let s1 = proj.alloc_id()
+                    let s2 = proj.alloc_id()
+                    proj.patterns[pat_idx].notes.push(Note { id: s1, pitch: 38u8, start_beat: bb + 1.0, duration_beats: 0.25, velocity: 0.96 })
+                    proj.patterns[pat_idx].notes.push(Note { id: s2, pitch: 38u8, start_beat: bb + 3.0, duration_beats: 0.25, velocity: 0.96 })
+                } else {
+                    let toms = [38u8, 38u8, 45u8, 45u8, 45u8, 43u8, 43u8, 43u8, 41u8, 41u8, 41u8, 41u8, 36u8, 36u8, 38u8, 49u8]
+                    for s in 0..16u64 {
+                        let n = proj.alloc_id()
+                        proj.patterns[pat_idx].notes.push(Note { id: n, pitch: toms[s], start_beat: bb + s.to_f64() * 0.25, duration_beats: 0.22, velocity: 0.88 + (s.to_f32() * 0.007) })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// FL Studio Piano Roll Power Tools: Arpeggiate, Strum, Humanize, Legato, and Metal Power Chord stacker.
+pub fn apply_pr_tool(mut proj: Project, pat_idx: u64, selected: [u64], kind: PrToolKind) -> u64 {
+    if pat_idx >= proj.patterns.len() { return 0u64 }
+    let use_all = selected.len() == 0u64
+    let pat_len = std.f64.max(proj.patterns[pat_idx].length_beats, 4.0)
+
+    match kind {
+        .Humanize => {
+            let rng: u32 = 0x51A7F3C9u32
+            let touched: u64 = 0u64
+            for ni in 0..proj.patterns[pat_idx].notes.len() {
+                let id = proj.patterns[pat_idx].notes[ni].id
+                let ok = use_all || selected_has(selected, id)
+                if !ok { continue }
+                rng = rng.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+                let rv = (((rng >> 8u32) & 0xFFFFu32).to_f32() / 65535.0) * 2.0 - 1.0
+                rng = rng.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+                let rt = (((rng >> 8u32) & 0xFFFFu32).to_f64() / 65535.0) * 2.0 - 1.0
+                let cur_v = proj.patterns[pat_idx].notes[ni].velocity
+                proj.patterns[pat_idx].notes[ni].velocity = std.f32.clamp(cur_v + rv * 0.08, 0.10, 1.0)
+                let cur_b = proj.patterns[pat_idx].notes[ni].start_beat
+                if cur_b > 0.02 {
+                    proj.patterns[pat_idx].notes[ni].start_beat = std.f64.max(cur_b + rt * 0.018, 0.0)
+                }
+                touched += 1u64
+            }
+            touched
+        }
+        .Legato => {
+            // Sort indices by start_beat and stretch each selected note cleanly to the next note's start
+            let idxs: Vec<u64> = []
+            for ni in 0..proj.patterns[pat_idx].notes.len() {
+                if use_all || selected_has(selected, proj.patterns[pat_idx].notes[ni].id) {
+                    idxs.push(ni)
+                }
+            }
+            if idxs.is_empty() { return 0u64 }
+            for a in 0..idxs.len() {
+                let ni = idxs[a]
+                let st = proj.patterns[pat_idx].notes[ni].start_beat
+                let next_st = pat_len
+                for b in 0..idxs.len() {
+                    let nb = proj.patterns[pat_idx].notes[idxs[b]].start_beat
+                    if nb > st + 0.01 && nb < next_st { next_st = nb }
+                }
+                proj.patterns[pat_idx].notes[ni].duration_beats = std.f64.max(next_st - st, 0.0625)
+            }
+            idxs.len()
+        }
+        .Strum => {
+            // Stagger simultaneous chord notes ascending by 1/64 beat (0.0625) with gentle velocity swell
+            let touched: u64 = 0u64
+            let n_cnt = proj.patterns[pat_idx].notes.len()
+            let done = Vec.filled(n_cnt, false)
+            for i in 0..n_cnt {
+                if done[i] { continue }
+                if !use_all && !selected_has(selected, proj.patterns[pat_idx].notes[i].id) { continue }
+                let base_b = proj.patterns[pat_idx].notes[i].start_beat
+                let chord: Vec<u64> = [i]
+                done[i] = true
+                for j in (i + 1u64)..n_cnt {
+                    if done[j] { continue }
+                    if !use_all && !selected_has(selected, proj.patterns[pat_idx].notes[j].id) { continue }
+                    if std.f64.abs(proj.patterns[pat_idx].notes[j].start_beat - base_b) < 0.04 {
+                        chord.push(j)
+                        done[j] = true
+                    }
+                }
+                if chord.len() <= 1u64 { continue }
+                // Bubble-sort chord by pitch ascending
+                for a in 0..chord.len() {
+                    for b in (a + 1u64)..chord.len() {
+                        if proj.patterns[pat_idx].notes[chord[b]].pitch < proj.patterns[pat_idx].notes[chord[a]].pitch {
+                            let tmp = chord[a]
+                            chord[a] = chord[b]
+                            chord[b] = tmp
+                        }
+                    }
+                }
+                for ci in 0..chord.len() {
+                    let ix = chord[ci]
+                    let off = ci.to_f64() * 0.0625
+                    proj.patterns[pat_idx].notes[ix].start_beat += off
+                    proj.patterns[pat_idx].notes[ix].duration_beats = std.f64.max(proj.patterns[pat_idx].notes[ix].duration_beats - off, 0.0625)
+                    let v = proj.patterns[pat_idx].notes[ix].velocity
+                    proj.patterns[pat_idx].notes[ix].velocity = std.f32.clamp(v + ci.to_f32() * 0.03, 0.15, 1.0)
+                    touched += 1u64
+                }
+            }
+            touched
+        }
+        .PowerChord => {
+            // Stack +7 (perfect 5th) and +12 (octave) onto selected/all notes!
+            let orig_n = proj.patterns[pat_idx].notes.len()
+            let added: u64 = 0u64
+            for ni in 0..orig_n {
+                let n = proj.patterns[pat_idx].notes[ni]
+                if !use_all && !selected_has(selected, n.id) { continue }
+                let offsets: [u8] = [7u8, 12u8]
+                for off in offsets {
+                    if n.pitch.to_u64() + off.to_u64() <= 108u64 {
+                        let tp = n.pitch + off
+                        let exists = false
+                        for chk in proj.patterns[pat_idx].notes {
+                            if chk.pitch == tp && std.f64.abs(chk.start_beat - n.start_beat) < 0.02 { exists = true; break }
+                        }
+                        if !exists {
+                            let nid = proj.alloc_id()
+                            proj.patterns[pat_idx].notes.push(Note {
+                                id: nid,
+                                pitch: tp,
+                                start_beat: n.start_beat,
+                                duration_beats: n.duration_beats,
+                                velocity: std.f32.clamp(n.velocity * 0.92, 0.15, 1.0),
+                                slide: n.slide,
+                                pan: n.pan,
+                                fine_pitch: n.fine_pitch,
+                            })
+                            added += 1u64
+                        }
+                    }
+                }
+            }
+            added
+        }
+        .Arpeggiate => {
+            // Break chords/held notes into 16th-note up-down VGM/metal shred arpeggios!
+            let orig = proj.patterns[pat_idx].notes.clone()
+            let out: Vec<Note> = []
+            let done = Vec.filled(orig.len(), false)
+            let created: u64 = 0u64
+            for i in 0..orig.len() {
+                if done[i] { continue }
+                let n0 = orig[i]
+                if !use_all && !selected_has(selected, n0.id) {
+                    out.push(n0)
+                    done[i] = true
+                    continue
+                }
+                let chord_pitches: Vec<u8> = [n0.pitch]
+                let span = n0.duration_beats
+                let vel = n0.velocity
+                done[i] = true
+                for j in (i + 1u64)..orig.len() {
+                    if done[j] { continue }
+                    if !use_all && !selected_has(selected, orig[j].id) { continue }
+                    if std.f64.abs(orig[j].start_beat - n0.start_beat) < 0.05 {
+                        chord_pitches.push(orig[j].pitch)
+                        if orig[j].duration_beats > span { span = orig[j].duration_beats }
+                        done[j] = true
+                    }
+                }
+                // If single note, build a classic minor/power shred triad (root, +7, +12)
+                if chord_pitches.len() == 1u64 {
+                    if n0.pitch <= 101u8 { chord_pitches.push(n0.pitch + 7u8) }
+                    if n0.pitch <= 96u8 { chord_pitches.push(n0.pitch + 12u8) }
+                } else {
+                    for a in 0..chord_pitches.len() {
+                        for b in (a + 1u64)..chord_pitches.len() {
+                            if chord_pitches[b] < chord_pitches[a] {
+                                let tmp = chord_pitches[a]
+                                chord_pitches[a] = chord_pitches[b]
+                                chord_pitches[b] = tmp
+                            }
+                        }
+                    }
+                }
+                let step = 0.25
+                let num_steps = std.num.max(std.f64.floor(span / step).to_u64(), 1u64)
+                let plen = chord_pitches.len()
+                let cycle = if plen > 1u64 { (plen - 1u64) * 2u64 } else { 1u64 }
+                for si in 0..num_steps {
+                    let cpos = si % cycle
+                    let idx = if cpos < plen { cpos } else { cycle - cpos }
+                    let nid = proj.alloc_id()
+                    out.push(Note {
+                        id: nid,
+                        pitch: chord_pitches[idx],
+                        start_beat: n0.start_beat + si.to_f64() * step,
+                        duration_beats: step * 0.90,
+                        velocity: vel,
+                    })
+                    created += 1u64
+                }
+            }
+            proj.patterns[pat_idx].notes = move out
+            created
+        }
+    }
+}
+
+priv fn selected_has(selected: [u64], id: u64) -> bool {
+    for x in selected {
+        if x == id { return true }
+    }
+    false
+}
+
 // ============================================================================
 // 64-Partial Harmor-Inspired Additive Synth + 14 VGM & Metal Presets
 // ============================================================================
@@ -636,6 +1006,7 @@ pub fn SynthParams.presets() -> Vec<SynthParams> {
 pub struct SamplerParams {
     pub sample_path: Option<str> = Option.None
     pub builtin_drum: BuiltinDrum = BuiltinDrum.DanceKick
+    pub drum_map_mode: bool = false
     pub root_note: u8 = 60u8
     pub one_shot: bool = true
     pub gain: f32 = 1.0
@@ -645,6 +1016,10 @@ pub struct SamplerParams {
 
 pub fn SamplerParams.drum(d: BuiltinDrum, move sample_path: Option<str>) -> SamplerParams {
     SamplerParams { sample_path: move sample_path, builtin_drum: d }
+}
+
+pub fn SamplerParams.drum_kit() -> SamplerParams {
+    SamplerParams { sample_path: .None, builtin_drum: .MetalKick, drum_map_mode: true }
 }
 
 @derive(Copy, Eq)
@@ -801,6 +1176,9 @@ pub fn Instrument.short_label(inst: Instrument) -> str {
                 if !p.is_empty() {
                     return file_basename(p)
                 }
+            }
+            if params.drum_map_mode {
+                return "Metal/VGM Kit (18pc)"
             }
             params.builtin_drum.label()
         }
@@ -1414,6 +1792,7 @@ pub fn encode_project_json(p: Project) -> str {
                 w.begin_object()
                 if params.sample_path is .Some(sp) { w.field_str("sample_path", sp) } else { w.field_null("sample_path") }
                 w.field_str("builtin_drum", params.builtin_drum.to_key())
+                if params.drum_map_mode { w.field_bool("drum_map_mode", true) }
                 w.field_u64("root_note", params.root_note.to_u64())
                 w.field_bool("one_shot", params.one_shot)
                 w.field_f32("gain", params.gain)
@@ -1636,6 +2015,7 @@ pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
                             params: SamplerParams {
                                 sample_path: j_opt_str(smv, "sample_path"),
                                 builtin_drum: BuiltinDrum.from_key(dkey),
+                                drum_map_mode: j_bool(smv, "drum_map_mode", false),
                                 root_note: std.num.clamp(j_u64(smv, "root_note", 60u64), 0u64, 127u64).to_u8(),
                                 one_shot: j_bool(smv, "one_shot", true),
                                 gain: j_f32(smv, "gain", 1.0),

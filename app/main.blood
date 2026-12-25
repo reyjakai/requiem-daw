@@ -14,6 +14,7 @@ fn draw_studio(s: DawState, mut v: ui.View<Msg>) {
     // Global Studio Keyboard Shortcuts
     let ctrl = ui.Mods { ctrl: true }
     let shift = ui.Mods { shift: true }
+    let csh = ui.Mods { ctrl: true, shift: true }
     v.key(.Space, ui.Mods {}, .TogglePlay)
     v.key(.Delete, ui.Mods {}, .DeleteSelectedNotes)
     v.key(.Backspace, ui.Mods {}, .DeleteSelectedNotes)
@@ -23,6 +24,11 @@ fn draw_studio(s: DawState, mut v: ui.View<Msg>) {
     v.key(.Char { ch: 99u32 }, ctrl, .CopyNotes)                   // Ctrl+C
     v.key(.Char { ch: 118u32 }, ctrl, .PasteNotes)                 // Ctrl+V
     v.key(.Char { ch: 100u32 }, ctrl, .DuplicateSelectedNotes)     // Ctrl+D
+    v.key(.Char { ch: 108u32 }, ctrl, .ApplyPrTool { kind: .Legato })      // Ctrl+L
+    v.key(.Char { ch: 97u32 }, csh, .ApplyPrTool { kind: .Arpeggiate })    // Ctrl+Shift+A
+    v.key(.Char { ch: 115u32 }, csh, .ApplyPrTool { kind: .Strum })        // Ctrl+Shift+S
+    v.key(.Char { ch: 114u32 }, csh, .ApplyPrTool { kind: .Humanize })     // Ctrl+Shift+R
+    v.key(.Char { ch: 112u32 }, csh, .ApplyPrTool { kind: .PowerChord })   // Ctrl+Shift+P
     v.key(.Up, ui.Mods {}, .TransposeSelected { semitones: 1 })
     v.key(.Down, ui.Mods {}, .TransposeSelected { semitones: -1 })
     v.key(.Up, shift, .TransposeSelected { semitones: 12 })
@@ -190,6 +196,32 @@ pub fn main() -> u8 {
                 state.show_automation = true
                 state.inspector_tab = .FxRack
                 state.auto_focus_roll_pitch()
+            }
+        }
+        if std.sys.Env.var("REQUIEM_OPEN_DRUMKIT") is .Some(v) {
+            if v == "1" {
+                state.core.set_project(requiem_core.Project.boss_battle_metal())
+                state.queue_track_loads()
+                let pid = state.core.project.alloc_id()
+                let cid = state.core.project.alloc_id()
+                let tid = state.core.project.alloc_id()
+                state.core.project.patterns.push(requiem_core.Pattern.new(pid, "Metal Drum Kit", 32.0))
+                let pix = state.core.project.patterns.len() - 1u64
+                requiem_core.stamp_drum_groove(mut state.core.project, pix, .DoubleKick)
+                state.core.project.tracks.push(requiem_core.Track {
+                    id: tid,
+                    name: "Metal Drum Kit",
+                    color: requiem_core.track_palette(0u64),
+                    instrument: .Sampler { params: requiem_core.SamplerParams.drum_kit() },
+                    volume: 0.92,
+                    fx: requiem_core.TrackFxParams { drum_fx_enabled: true, drum_punch: 0.72, drum_smash: 0.50, drum_room: 0.22 },
+                    clips: [requiem_core.PlaylistClip { id: cid, pattern_id: pid, start_beat: 0.0, length_beats: 32.0 }],
+                })
+                state.core.sync_slots()
+                state.track_states.push(.Ready)
+                state.selected_track = state.core.project.tracks.len() - 1u64
+                state.show_pr_tools = true
+                state.pr_scroll_y = std.f32.clamp((108.0 - 54.0) * state.pr_row_h - 10.0, 0.0, 2200.0)
             }
         }
         defer {
