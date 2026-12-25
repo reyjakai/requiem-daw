@@ -277,3 +277,51 @@ test "stereo metal double-tracker widens mono signal and master bus populates li
         assert(sc_pk > 0.05)
     }
 }
+
+test "kit player supports round-robin velocity slices and hi-hat choke" {
+    let left: Vec<f32> = []
+    let right: Vec<f32> = []
+    // Region 0 (snare RR1): 0.4 amplitude, Region 1 (snare RR2): 0.8 amplitude, Region 2 (open hat 46): 0.6 amplitude, Region 3 (closed hat 42): 0.5 amplitude
+    for _ in 0..1024u64 { left.push(0.4); right.push(0.4) }
+    for _ in 0..1024u64 { left.push(0.8); right.push(0.8) }
+    for _ in 0..4096u64 { left.push(0.6); right.push(0.6) }
+    for _ in 0..512u64  { left.push(0.5); right.push(0.5) }
+    let kit = requiem_core.RequiemKit {
+        name: "TestRRKit",
+        source_plugin: "LyriaForge",
+        is_drum_kit: true,
+        release_secs: 0.02,
+        ref_velocity: 0.85,
+        regions: [
+            requiem_core.KitRegion { root_note: 38u8, lo_note: 38u8, hi_note: 38u8, lo_vel: 0.0, hi_vel: 1.0, one_shot: true, sample_rate: 44100u32, frame_offset: 0u64, frame_count: 1024u64, loop_start: .None, loop_end: .None, free_ring: false },
+            requiem_core.KitRegion { root_note: 38u8, lo_note: 38u8, hi_note: 38u8, lo_vel: 0.0, hi_vel: 1.0, one_shot: true, sample_rate: 44100u32, frame_offset: 1024u64, frame_count: 1024u64, loop_start: .None, loop_end: .None, free_ring: false },
+            requiem_core.KitRegion { root_note: 46u8, lo_note: 46u8, hi_note: 46u8, lo_vel: 0.0, hi_vel: 1.0, one_shot: true, sample_rate: 44100u32, frame_offset: 2048u64, frame_count: 4096u64, loop_start: .None, loop_end: .None, free_ring: false },
+            requiem_core.KitRegion { root_note: 42u8, lo_note: 42u8, hi_note: 42u8, lo_vel: 0.0, hi_vel: 1.0, one_shot: true, sample_rate: 44100u32, frame_offset: 6144u64, frame_count: 512u64, loop_start: .None, loop_end: .None, free_ring: false },
+        ],
+        left: move left,
+        right: move right,
+    }
+    let kp = KitPlayer.new(44100.0)
+    kp.set_kit(.Some(move kit))
+    // Hit snare twice -> Round-Robin MUST alternate between Region 0 (0.4) and Region 1 (0.8)!
+    kp.note_on(38u8, 1.0)
+    let l1 = Vec.filled(256u64, 0.0f32)
+    let r1 = Vec.filled(256u64, 0.0f32)
+    kp.render_block(mut l1.items.slice_mut(0u64, 256u64), mut r1.items.slice_mut(0u64, 256u64), 1.0, 1.0)
+    kp.panic()
+    kp.note_on(38u8, 1.0)
+    let l2 = Vec.filled(256u64, 0.0f32)
+    let r2 = Vec.filled(256u64, 0.0f32)
+    kp.render_block(mut l2.items.slice_mut(0u64, 256u64), mut r2.items.slice_mut(0u64, 256u64), 1.0, 1.0)
+    assert(rms_stereo(l2.view_of(), r2.view_of()) > rms_stereo(l1.view_of(), r1.view_of()) * 1.5)
+
+    // Hit Open Hat (46), then immediately choke with Closed Hat (42) -> open hat decays away!
+    kp.panic()
+    kp.note_on(46u8, 1.0)
+    kp.note_on(42u8, 1.0)
+    let l3 = Vec.filled(2048u64, 0.0f32)
+    let r3 = Vec.filled(2048u64, 0.0f32)
+    kp.render_block(mut l3.items.slice_mut(0u64, 2048u64), mut r3.items.slice_mut(0u64, 2048u64), 1.0, 1.0)
+    // After 1500 frames both closed hat (512f) and choked open hat (~882f release) are silent!
+    assert(rms_stereo(l3.view_of()[1600..2048], r3.view_of()[1600..2048]) < 0.001)
+}

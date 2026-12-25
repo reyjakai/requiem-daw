@@ -711,6 +711,17 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                         }
                         draw_pill(mut v, "vst_browse", "Browse VST2 / VST3...", false, c_crimson(), .BrowseTrackVst)
                         draw_pill(mut v, "vst_kit", "Load Portable .prismkit...", false, c_emerald(), .LoadTrackKitDialog)
+                        if params.is_drum_kit {
+                            v.text("vgr_sec", "DRUM KIT GROOVES (GM 36-53)", sec_st)
+                            v.row("vgr_r1", ui.Box { gap: 4.0 }) { mut v =>
+                                draw_pill(mut v, "vg_dk", "Double-Kick", false, c_crimson(), .StampDrumGroove { kind: .DoubleKick })
+                                draw_pill(mut v, "vg_bb", "Blast Beat", false, c_crimson_hi(), .StampDrumGroove { kind: .BlastBeat })
+                            }
+                            v.row("vgr_r2", ui.Box { gap: 4.0 }) { mut v =>
+                                draw_pill(mut v, "vg_bd", "Breakdown", false, c_amber(), .StampDrumGroove { kind: .Breakdown })
+                                draw_pill(mut v, "vg_tf", "Tom Fill", false, c_emerald(), .StampDrumGroove { kind: .TomFill })
+                            }
+                        }
                     }
                     .AudioTrack { input_monitor } => {
                         v.text("aud_tag", "LIVE AUDIO & GUITAR TRACK", sec_st)

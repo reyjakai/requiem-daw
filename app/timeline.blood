@@ -445,6 +445,7 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
     let is_drum_kit = if s.selected_track < s.core.project.tracks.len() {
         match s.core.project.tracks[s.selected_track].instrument {
             .Sampler { params } => params.drum_map_mode && params.sample_path.is_none()
+            .Vst { params } => params.is_drum_kit
             _ => false
         }
     } else {

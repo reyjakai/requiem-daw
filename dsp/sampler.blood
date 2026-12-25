@@ -522,16 +522,18 @@ pub struct KitPlayer {
     sample_rate: f32
     kit: Option<requiem_core.RequiemKit> = Option.None
     voices: Vec<KitVoice>
+    rr_counter: u64 = 0u64
 }
 
 pub fn KitPlayer.new(sample_rate: f32) -> KitPlayer {
-    let voices: Vec<KitVoice> = Vec.with_capacity(16u64)
-    for _ in 0..16u64 { voices.push(KitVoice {}) }
+    let voices: Vec<KitVoice> = Vec.with_capacity(24u64)
+    for _ in 0..24u64 { voices.push(KitVoice {}) }
     KitPlayer { sample_rate, voices: move voices }
 }
 
 pub fn KitPlayer.set_kit(mut p: KitPlayer, move kit: Option<requiem_core.RequiemKit>) {
     p.kit = move kit
+    p.rr_counter = 0u64
     p.panic()
 }
 
@@ -547,20 +549,40 @@ pub fn KitPlayer.note_on(mut p: KitPlayer, pitch: u8, velocity: f32) {
     let .Some(k) = p.kit else { return }
     if k.regions.is_empty() { return }
 
-    // Find best matching region (prefer velocity & note range match, fallback to nearest root_note)
-    let best_ix: u64 = 0u64
+    // Drum Kit Hi-Hat Choke Group: Closed Hat (42) / Pedal Hat (44) immediately chokes ringing Open Hat (46)!
+    if k.is_drum_kit && (pitch == 42u8 || pitch == 44u8) {
+        for vi in 0..p.voices.len() {
+            if p.voices[vi].active && p.voices[vi].pitch == 46u8 {
+                p.voices[vi].releasing = true
+            }
+        }
+    }
+
+    // Collect ALL matching (note + velocity) regions at the closest pitch distance so we can Round-Robin!
     let best_dist: i64 = 9999
     for ri in 0..k.regions.len() {
         let rg = k.regions[ri]
         if pitch >= rg.lo_note && pitch <= rg.hi_note && velocity >= rg.lo_vel - 0.01 && velocity <= rg.hi_vel + 0.01 {
             let d = std.num.max(pitch.to_i64() - rg.root_note.to_i64(), rg.root_note.to_i64() - pitch.to_i64())
-            if d < best_dist {
-                best_dist = d
-                best_ix = ri
+            if d < best_dist { best_dist = d }
+        }
+    }
+    let matches: Vec<u64> = []
+    if best_dist < 9999 {
+        for ri in 0..k.regions.len() {
+            let rg = k.regions[ri]
+            if pitch >= rg.lo_note && pitch <= rg.hi_note && velocity >= rg.lo_vel - 0.01 && velocity <= rg.hi_vel + 0.01 {
+                let d = std.num.max(pitch.to_i64() - rg.root_note.to_i64(), rg.root_note.to_i64() - pitch.to_i64())
+                if d == best_dist { matches.push(ri) }
             }
         }
     }
-    if best_dist == 9999 {
+    // Fallback to nearest root_note if velocity/note range had a gap
+    let best_ix: u64 = 0u64
+    if !matches.is_empty() {
+        best_ix = matches[p.rr_counter % matches.len()]
+        p.rr_counter += 1u64
+    } else {
         for ri in 0..k.regions.len() {
             let rg = k.regions[ri]
             let d = std.num.max(pitch.to_i64() - rg.root_note.to_i64(), rg.root_note.to_i64() - pitch.to_i64())
@@ -571,9 +593,12 @@ pub fn KitPlayer.note_on(mut p: KitPlayer, pitch: u8, velocity: f32) {
         }
     }
 
+    // Find free voice slot or steal the oldest active voice (highest playback pos)
     let slot: u64 = 0u64
+    let oldest_pos: f64 = -1.0
     for i in 0..p.voices.len() {
         if !p.voices[i].active { slot = i; break }
+        if p.voices[i].pos > oldest_pos { oldest_pos = p.voices[i].pos; slot = i }
     }
     let rg = k.regions[best_ix]
     let semi = pitch.to_f64() - rg.root_note.to_f64()
