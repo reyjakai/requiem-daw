@@ -1,0 +1,426 @@
+namespace requiem_core
+
+// Native Pure-Blood SFZ v1/v2 Multi-Sample Instrument & Drum Kit Loader.
+// Loads open-source SFZ packs (SM Drums, DrumGizmo CrocellKit/MuldjordKit SFZ, Karoryfer CC0 Drums & Guitars)
+// directly into RequiemDAW's velocity-layered, round-robin `RequiemKit` engine!
+
+@derive(Copy, Eq)
+pub enum SfzError {
+    EmptyFile
+    NoPlayableRegions
+}
+
+priv struct SfzState {
+    default_path: str = ""
+    sample: str = ""
+    lokey: u8 = 0u8
+    hikey: u8 = 127u8
+    pitch_keycenter: u8 = 60u8
+    has_keycenter: bool = false
+    lovel: u8 = 0u8
+    hivel: u8 = 127u8
+    volume_db: f32 = 0.0
+    ampeg_release: f32 = 0.14
+    one_shot: bool = false
+    loop_continuous: bool = false
+    loop_start: Option<u64> = Option.None
+    loop_end: Option<u64> = Option.None
+}
+
+priv fn SfzState.copy_from(src: SfzState) -> SfzState {
+    SfzState {
+        default_path: src.default_path.clone(),
+        sample: src.sample.clone(),
+        lokey: src.lokey,
+        hikey: src.hikey,
+        pitch_keycenter: src.pitch_keycenter,
+        has_keycenter: src.has_keycenter,
+        lovel: src.lovel,
+        hivel: src.hivel,
+        volume_db: src.volume_db,
+        ampeg_release: src.ampeg_release,
+        one_shot: src.one_shot,
+        loop_continuous: src.loop_continuous,
+        loop_start: src.loop_start,
+        loop_end: src.loop_end,
+    }
+}
+
+priv fn sfz_trim(s: str) -> str {
+    let lo: u64 = 0u64
+    let hi = s.len()
+    while lo < hi {
+        let b = s.byte(lo)
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 { lo += 1u64 } else { break }
+    }
+    while hi > lo {
+        let b = s.byte(hi - 1u64)
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 { hi -= 1u64 } else { break }
+    }
+    s[lo..hi].clone()
+}
+
+priv fn sfz_parse_i64(s: str, fb: i64) -> i64 {
+    let t = sfz_trim(s)
+    if t.is_empty() { return fb }
+    let neg = false
+    let pos: u64 = 0u64
+    if t.byte(0u64) == 45u8 { neg = true; pos = 1u64 }
+    else if t.byte(0u64) == 43u8 { pos = 1u64 }
+    let acc: i64 = 0
+    let any = false
+    while pos < t.len() {
+        let b = t.byte(pos)
+        if b >= 48u8 && b <= 57u8 {
+            acc = acc * 10 + (b - 48u8).to_i64()
+            any = true
+            pos += 1u64
+        } else { break }
+    }
+    if !any { return fb }
+    if neg { -acc } else { acc }
+}
+
+priv fn sfz_parse_f32(s: str, fb: f32) -> f32 {
+    let t = sfz_trim(s)
+    if t.is_empty() { return fb }
+    let neg = false
+    let pos: u64 = 0u64
+    if t.byte(0u64) == 45u8 { neg = true; pos = 1u64 }
+    else if t.byte(0u64) == 43u8 { pos = 1u64 }
+    let whole: f64 = 0.0
+    let frac: f64 = 0.0
+    let div: f64 = 1.0
+    let in_frac = false
+    let any = false
+    while pos < t.len() {
+        let b = t.byte(pos)
+        if b >= 48u8 && b <= 57u8 {
+            let d = (b - 48u8).to_f64()
+            if in_frac { div *= 10.0; frac += d / div } else { whole = whole * 10.0 + d }
+            any = true
+        } else if b == 46u8 && !in_frac {
+            in_frac = true
+        } else { break }
+        pos += 1u64
+    }
+    if !any { return fb }
+    let v = (whole + frac).to_f32()
+    if neg { -v } else { v }
+}
+
+/// Parse an SFZ pitch value — either a MIDI integer (`36`, `60`) OR a note name (`c2`, `f#3`, `bb1`, `C-1`).
+pub fn sfz_parse_pitch(s: str, fb: u8) -> u8 {
+    let t = sfz_trim(s).lower()
+    if t.is_empty() { return fb }
+    let b0 = t.byte(0u64)
+    if (b0 >= 48u8 && b0 <= 57u8) || b0 == 45u8 {
+        return std.num.clamp(sfz_parse_i64(t, fb.to_i64()), 0, 127).to_u8()
+    }
+    let pc: i64 = match b0 {
+        99u8 => 0   // c
+        100u8 => 2  // d
+        101u8 => 4  // e
+        102u8 => 5  // f
+        103u8 => 7  // g
+        97u8 => 9   // a
+        98u8 => 11  // b
+        _ => return fb
+    }
+    let idx: u64 = 1u64
+    if idx < t.len() {
+        let b1 = t.byte(idx)
+        if b1 == 35u8 { pc += 1; idx += 1u64 }       // '#'
+        else if b1 == 98u8 { pc -= 1; idx += 1u64 }  // 'b'
+    }
+    let oct = sfz_parse_i64(t[idx..t.len()].clone(), 4)
+    std.num.clamp((oct + 1) * 12 + pc, 0, 127).to_u8()
+}
+
+priv fn apply_sfz_opcode(mut st: SfzState, key_raw: str, val_raw: str) {
+    let k = sfz_trim(key_raw).lower()
+    let v = sfz_trim(val_raw)
+    if k == "default_path" { st.default_path = v.replace("\\", "/") }
+    else if k == "sample" { st.sample = v.replace("\\", "/") }
+    else if k == "key" {
+        let p = sfz_parse_pitch(v, 60u8)
+        st.lokey = p
+        st.hikey = p
+        st.pitch_keycenter = p
+        st.has_keycenter = true
+    } else if k == "lokey" { st.lokey = sfz_parse_pitch(v, st.lokey) }
+    else if k == "hikey" { st.hikey = sfz_parse_pitch(v, st.hikey) }
+    else if k == "pitch_keycenter" {
+        st.pitch_keycenter = sfz_parse_pitch(v, st.pitch_keycenter)
+        st.has_keycenter = true
+    } else if k == "lovel" { st.lovel = std.num.clamp(sfz_parse_i64(v, 0), 0, 127).to_u8() }
+    else if k == "hivel" { st.hivel = std.num.clamp(sfz_parse_i64(v, 127), 0, 127).to_u8() }
+    else if k == "volume" { st.volume_db = std.f32.clamp(sfz_parse_f32(v, 0.0), -48.0, 18.0) }
+    else if k == "ampeg_release" { st.ampeg_release = std.f32.clamp(sfz_parse_f32(v, 0.14), 0.01, 4.0) }
+    else if k == "loop_mode" {
+        let vl = v.lower()
+        if vl == "one_shot" { st.one_shot = true; st.loop_continuous = false }
+        else if vl == "loop_continuous" || vl == "loop_sustain" { st.loop_continuous = true; st.one_shot = false }
+        else { st.one_shot = false; st.loop_continuous = false }
+    } else if k == "loop_start" {
+        let ls = sfz_parse_i64(v, -1)
+        if ls >= 0 { st.loop_start = .Some(ls.to_u64()) }
+    } else if k == "loop_end" {
+        let le = sfz_parse_i64(v, -1)
+        if le >= 0 { st.loop_end = .Some(le.to_u64()) }
+    }
+}
+
+priv fn sfz_dir_of(path: str) -> str {
+    let last_sep: i64 = -1
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == 47u8 || b == 92u8 { last_sep = i.to_i64() }
+    }
+    if last_sep > 0 { return path[0u64..last_sep.to_u64()].clone() }
+    "."
+}
+
+/// Minimal inline PCM/Float WAV decoder for SFZ sample loading inside `requiem_core`.
+priv fn sfz_rd_u16(b: [u8], o: u64) -> u16 { b[o].to_u16() | (b[o + 1u64].to_u16() << 8u16) }
+priv fn sfz_rd_u32(b: [u8], o: u64) -> u32 {
+    b[o].to_u32() | (b[o + 1u64].to_u32() << 8u32) | (b[o + 2u64].to_u32() << 16u32) | (b[o + 3u64].to_u32() << 24u32)
+}
+priv fn sfz_tag_eq(b: [u8], o: u64, c0: u8, c1: u8, c2: u8, c3: u8) -> bool {
+    b[o] == c0 && b[o + 1u64] == c1 && b[o + 2u64] == c2 && b[o + 3u64] == c3
+}
+priv fn sfz_decode_val(data: [u8], off: u64, fmt_tag: u16, bits: u16) -> f32 {
+    if fmt_tag == 3u16 && bits == 32u16 { return std.f32.from_bits(sfz_rd_u32(data, off)) }
+    if bits == 8u16 { return (data[off].to_f32() - 128.0) / 128.0 }
+    if bits == 16u16 { return sfz_rd_u16(data, off).to_i16().to_f32() / 32768.0 }
+    if bits == 24u16 {
+        let raw = data[off].to_u32() | (data[off + 1u64].to_u32() << 8u32) | (data[off + 2u64].to_u32() << 16u32)
+        let signed = if (raw & 0x00800000u32) != 0u32 { (raw | 0xFF000000u32).to_i32() } else { raw.to_i32() }
+        return signed.to_f32() / 8388608.0
+    }
+    if bits == 32u16 { return sfz_rd_u32(data, off).to_i32().to_f32() / 2147483648.0 }
+    0.0
+}
+
+priv fn sfz_append_wav_bytes(data: [u8], gain: f32, mut out_l: Vec<f32>, mut out_r: Vec<f32>) -> Option<(u32, u64, u64)> {
+    if data.len() < 44u64 { return .None }
+    if !sfz_tag_eq(data, 0u64, 82u8, 73u8, 70u8, 70u8) || !sfz_tag_eq(data, 8u64, 87u8, 65u8, 86u8, 69u8) {
+        return .None
+    }
+    let fmt_tag: u16 = 0u16
+    let channels: u16 = 1u16
+    let sr: u32 = 44100u32
+    let bits: u16 = 16u16
+    let d_start: u64 = 0u64
+    let d_len: u64 = 0u64
+    let pos: u64 = 12u64
+    while pos + 8u64 <= data.len() {
+        let csz = sfz_rd_u32(data, pos + 4u64).to_u64()
+        let body = pos + 8u64
+        let body_end = std.num.min(body + csz, data.len())
+        if sfz_tag_eq(data, pos, 102u8, 109u8, 116u8, 32u8) && body + 16u64 <= body_end {
+            fmt_tag = sfz_rd_u16(data, body)
+            channels = std.num.max(sfz_rd_u16(data, body + 2u64), 1u16)
+            sr = std.num.max(sfz_rd_u32(data, body + 4u64), 8000u32)
+            bits = sfz_rd_u16(data, body + 14u64)
+        } else if sfz_tag_eq(data, pos, 100u8, 97u8, 116u8, 97u8) {
+            d_start = body
+            d_len = body_end - body
+        }
+        pos = body + csz + (csz & 1u64)
+    }
+    if d_len == 0u64 || (fmt_tag != 1u16 && fmt_tag != 3u16) { return .None }
+    let bps = (bits / 8u16).to_u64()
+    if bps == 0u64 { return .None }
+    let ch = channels.to_u64()
+    let fbytes = bps * ch
+    let nframes = d_len / fbytes
+    if nframes == 0u64 { return .None }
+    let offset = out_l.len()
+    for f in 0..nframes {
+        let base = d_start + f * fbytes
+        let l = sfz_decode_val(data, base, fmt_tag, bits) * gain
+        let r = if ch > 1u64 { sfz_decode_val(data, base + bps, fmt_tag, bits) * gain } else { l }
+        out_l.push(l)
+        out_r.push(r)
+    }
+    .Some((sr, offset, nframes))
+}
+
+/// Parse an `.sfz` text into raw region states (exported for unit testing without needing disk audio).
+pub fn parse_sfz_region_count(text: str) -> u64 {
+    let regions = parse_sfz_regions(text)
+    regions.len()
+}
+
+priv fn parse_sfz_regions(text: str) -> Vec<SfzState> {
+    let out: Vec<SfzState> = []
+    let ctrl = SfzState {}
+    let glob = SfzState {}
+    let grp = SfzState {}
+    let cur = SfzState {}
+    let sec: u8 = 0u8 // 0=none, 1=control, 2=global, 3=group, 4=region
+
+    // Process line by line (handles comments `//` and multi-opcode lines cleanly, including spaces in `sample=`)
+    let start: u64 = 0u64
+    let n = text.len()
+    while start < n {
+        let end = start
+        while end < n && text.byte(end) != 10u8 { end += 1u64 }
+        let line = text[start..end].clone()
+        start = end + 1u64
+
+        // Strip `//` comments
+        let clen = line.len()
+        for i in 0..clen {
+            if i + 1u64 < clen && line.byte(i) == 47u8 && line.byte(i + 1u64) == 47u8 {
+                line = line[0u64..i].clone()
+                break
+            }
+        }
+        line = sfz_trim(line)
+        if line.is_empty() { continue }
+
+        // Scan tokens / `<headers>` and `key=value` pairs on this line
+        let pos: u64 = 0u64
+        let llen = line.len()
+        while pos < llen {
+            while pos < llen && (line.byte(pos) == 32u8 || line.byte(pos) == 9u8) { pos += 1u64 }
+            if pos >= llen { break }
+            if line.byte(pos) == 60u8 { // '<'
+                let gt = pos + 1u64
+                while gt < llen && line.byte(gt) != 62u8 { gt += 1u64 }
+                let hdr = line[(pos + 1u64)..gt].lower()
+                if sec == 4u8 && !cur.sample.is_empty() {
+                    out.push(cur.copy_from())
+                }
+                if hdr == "control" {
+                    sec = 1u8
+                } else if hdr == "global" {
+                    glob = ctrl.copy_from()
+                    sec = 2u8
+                } else if hdr == "group" {
+                    grp = glob.copy_from()
+                    sec = 3u8
+                } else if hdr == "region" {
+                    cur = if sec >= 3u8 { grp.copy_from() } else if sec == 2u8 { glob.copy_from() } else { ctrl.copy_from() }
+                    cur.sample = ""
+                    sec = 4u8
+                } else {
+                    sec = 0u8
+                }
+                pos = if gt < llen { gt + 1u64 } else { llen }
+            } else {
+                // Find `=`
+                let eq = pos
+                while eq < llen && line.byte(eq) != 61u8 && line.byte(eq) != 60u8 { eq += 1u64 }
+                if eq >= llen || line.byte(eq) != 61u8 { break }
+                let key = line[pos..eq].clone()
+                let vstart = eq + 1u64
+                // Value runs until next `<header>` or next `token=` (allows spaces inside `sample=My Drum Hit.wav`!)
+                let vend = vstart
+                while vend < llen {
+                    if line.byte(vend) == 60u8 { break }
+                    if line.byte(vend) == 32u8 || line.byte(vend) == 9u8 {
+                        // Look ahead: is the next word followed by '='?
+                        let la = vend + 1u64
+                        while la < llen && (line.byte(la) == 32u8 || line.byte(la) == 9u8) { la += 1u64 }
+                        let lb = la
+                        while lb < llen && line.byte(lb) != 32u8 && line.byte(lb) != 9u8 && line.byte(lb) != 61u8 && line.byte(lb) != 60u8 { lb += 1u64 }
+                        if lb < llen && line.byte(lb) == 61u8 { break }
+                    }
+                    vend += 1u64
+                }
+                let val = line[vstart..vend].clone()
+                if sec == 1u8 {
+                    apply_sfz_opcode(mut ctrl, key, val)
+                    apply_sfz_opcode(mut glob, key, val)
+                    apply_sfz_opcode(mut grp, key, val)
+                } else if sec == 2u8 {
+                    apply_sfz_opcode(mut glob, key, val)
+                    apply_sfz_opcode(mut grp, key, val)
+                } else if sec == 3u8 {
+                    apply_sfz_opcode(mut grp, key, val)
+                } else if sec == 4u8 {
+                    apply_sfz_opcode(mut cur, key, val)
+                }
+                pos = vend
+            }
+        }
+    }
+    if sec == 4u8 && !cur.sample.is_empty() {
+        out.push(cur.copy_from())
+    }
+    out
+}
+
+/// Load a standard `.sfz` multi-sample drum kit or electric guitar DI pack directly into a `RequiemKit`!
+pub fn load_sfz_file(path: str) -> RequiemKit needs { std.sys.Fs } fails { std.sys.IoError, SfzError } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.Malformed { .. } => fail .EmptyFile, _ => ? }
+    if text.is_empty() { fail .EmptyFile }
+    let parsed = parse_sfz_regions(text)
+    if parsed.is_empty() { fail .NoPlayableRegions }
+
+    let base_dir = sfz_dir_of(path)
+    let left: Vec<f32> = []
+    let right: Vec<f32> = []
+    let regions: Vec<KitRegion> = []
+    let one_shot_cnt: u64 = 0u64
+    let single_key_cnt: u64 = 0u64
+    let rel_sum: f32 = 0.0
+
+    // Cap at 160 loaded regions (~80 MB worst-case) so massive 2GB packs never OOM on quick loads
+    let max_reg = std.num.min(parsed.len(), 160u64)
+    for ri in 0..max_reg {
+        let st = parsed[ri]
+        let rel_path = if !st.default_path.is_empty() {
+            "${st.default_path}${st.sample}"
+        } else {
+            st.sample.clone()
+        }
+        let full = std.path.join(base_dir, rel_path)
+        let bytes_opt: Option<Vec<u8>> = try std.sys.Fs.read(full)
+        let .Some(bytes) = move bytes_opt else { continue }
+        let gain = std.f32.exp2(st.volume_db * 0.1660964)
+        let dec = sfz_append_wav_bytes(bytes.view_of(), gain, mut left, mut right)
+        let .Some(info) = dec else { continue }
+
+        let root = if st.has_keycenter { st.pitch_keycenter } else { st.lokey }
+        if st.one_shot { one_shot_cnt += 1u64 }
+        if st.lokey == st.hikey { single_key_cnt += 1u64 }
+        rel_sum += st.ampeg_release
+
+        regions.push(KitRegion {
+            root_note: root,
+            lo_note: st.lokey,
+            hi_note: st.hikey,
+            lo_vel: st.lovel.to_f32() / 127.0,
+            hi_vel: std.f32.max(st.hivel.to_f32() / 127.0, 0.02),
+            one_shot: st.one_shot,
+            sample_rate: info.0,
+            frame_offset: info.1,
+            frame_count: info.2,
+            loop_start: if st.loop_continuous { st.loop_start } else { .None },
+            loop_end: if st.loop_continuous { st.loop_end } else { .None },
+            free_ring: st.one_shot,
+        })
+    }
+
+    if regions.is_empty() { fail .NoPlayableRegions }
+
+    let nm = file_basename(path)
+    let nl = nm.lower()
+    let is_drum = (one_shot_cnt * 2u64 >= regions.len()) || (single_key_cnt * 2u64 >= regions.len()) ||
+                  nl.contains("drum") || nl.contains("kit") || nl.contains("snare") || nl.contains("crocell") || nl.contains("muldjord")
+
+    RequiemKit {
+        name: move nm,
+        source_plugin: "SFZ Native Loader",
+        is_drum_kit: is_drum,
+        release_secs: rel_sum / regions.len().to_f32(),
+        ref_velocity: 0.85,
+        regions: move regions,
+        left: move left,
+        right: move right,
+    }
+}

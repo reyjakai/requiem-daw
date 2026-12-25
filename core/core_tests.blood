@@ -201,3 +201,13 @@ test "master bus fx, stereo double tracker, and 16-bit fm params round-trip clea
         assert(false)
     }
 }
+
+test "native sfz parser handles pitch names, control/group inheritance, and multi-velocity regions" {
+    assert(sfz_parse_pitch("36", 0u8) == 36u8)
+    assert(sfz_parse_pitch("c2", 0u8) == 36u8)
+    assert(sfz_parse_pitch("e2", 0u8) == 40u8)
+    assert(sfz_parse_pitch("f#3", 0u8) == 54u8)
+    assert(sfz_parse_pitch("bb1", 0u8) == 34u8)
+    let sfz = "<control>\ndefault_path=samples/\n<global>\nloop_mode=one_shot\nampeg_release=0.08\n<group> key=c2 // Metal Kick\n<region> lovel=0 hivel=63 sample=kick soft.wav\n<region> lovel=64 hivel=127 sample=kick hard.wav\n<group> lokey=d2 hikey=d2\n<region> sample=snare_slam.wav volume=2.5\n"
+    assert(parse_sfz_region_count(sfz) == 3u64)
+}

@@ -164,7 +164,10 @@ pub enum FxParamId {
 @derive(Copy, Eq)
 pub enum FxToggleId {
     Amp
+    AmpBoost
     AmpCab
+    CabModelCycle
+    NamToggle
     Crush
     DrumFx
     DelayDivCycle
@@ -256,6 +259,8 @@ pub enum Msg {
     ToggleFx { which: FxToggleId }
     SetFxParam { param: FxParamId, norm: f32 }
     ApplyFxPreset { kind: FxPresetKind }
+    LoadCabIrDialog
+    LoadNamDialog
     SetMasterParam { param: MasterParamId, norm: f32 }
     ApplyMasterPreset { kind: MasterPresetKind }
 
@@ -563,6 +568,8 @@ pub fn scan_custom_folder(dir: str, depth: u64, max_items: u64, mut out: Vec<Bro
                  n.ends_with(".mid") || n.ends_with(".midi") ||
                  n.ends_with(".fst") || n.ends_with(".FST") ||
                  n.ends_with(".prismkit") || n.ends_with(".requiemkit") ||
+                 n.ends_with(".sfz") || n.ends_with(".SFZ") ||
+                 n.ends_with(".nam") || n.ends_with(".NAM") ||
                  n.ends_with(".json")
         if ok {
             out.push(BrowserFileItem { name: n.clone(), path: move full })
@@ -630,7 +637,7 @@ pub fn save_window_config(maximized: bool) needs { std.sys.Fs, requiem_native.Na
     }
 }
 
-pub fn DawState.init() -> DawState needs { std.sys.Fs, requiem_native.NativeSys, requiem_core.VstHost } {
+pub fn DawState.init() -> DawState needs { std.sys.Fs, requiem_native.NativeSys, requiem_core.VstHost, requiem_core.NamHost } {
     let proj = load_cyberspace_project()
     let started = requiem_native.audio_start(44100u32)
     let midi_ok = requiem_native.midi_start()
@@ -647,6 +654,8 @@ pub fn DawState.init() -> DawState needs { std.sys.Fs, requiem_native.NativeSys,
     if requiem_native.env_appdata() is .Some(ad) {
         scan_ext_files(std.path.join(ad, "RequiemDAW/presets"), ".json", mut upresets)
         scan_ext_files(std.path.join(ad, "RequiemDAW/kits"), ".prismkit", mut kits)
+        scan_ext_files(std.path.join(ad, "RequiemDAW/kits"), ".sfz", mut kits)
+        scan_ext_files(std.path.join(ad, "RequiemDAW/sfz"), ".sfz", mut kits)
         scan_ext_files(std.path.join(ad, "PrismDAW/kits"), ".prismkit", mut kits)
     }
     let want_max = load_saved_maximized()
@@ -744,7 +753,7 @@ pub fn DawState.pending_load_count(s: DawState) -> u64 {
     n
 }
 
-pub fn DawState.step_track_loader(mut s: DawState) needs { std.sys.Fs, requiem_native.NativeSys, requiem_core.VstHost } {
+pub fn DawState.step_track_loader(mut s: DawState) needs { std.sys.Fs, requiem_native.NativeSys, requiem_core.VstHost, requiem_core.NamHost } {
     while s.track_states.len() < s.core.project.tracks.len() {
         s.track_states.push(.Ready)
     }
@@ -755,6 +764,15 @@ pub fn DawState.step_track_loader(mut s: DawState) needs { std.sys.Fs, requiem_n
     let .Some(idx) = next_ix else { return }
     let tr_id = s.core.project.tracks[idx].id
     let tr_name = s.core.project.tracks[idx].name.clone()
+    // Load any persisted custom Cab IR (.wav) or Neural Amp Modeler (.nam) attached to this track
+    if s.core.project.tracks[idx].cab_ir_path is .Some(irp) && !irp.is_empty() {
+        let ir_opt: Option<requiem_dsp.LoadedSample> = try requiem_dsp.load_wav_file(irp)
+        if ir_opt is .Some(ir_smp) { s.core.set_track_cab_ir(tr_id, ir_smp) }
+    }
+    if s.core.project.tracks[idx].nam_model_path is .Some(nmp) && !nmp.is_empty() {
+        let nh = requiem_native.nam_load(nmp)
+        if nh > 0 { s.core.set_track_nam_handle(tr_id, nh) }
+    }
     match s.core.project.tracks[idx].instrument {
         .Synth { .. } => s.track_states[idx] = .Ready
         .Sampler { params } => {
@@ -772,7 +790,11 @@ pub fn DawState.step_track_loader(mut s: DawState) needs { std.sys.Fs, requiem_n
         }
         .Vst { params } => {
             if params.kit_path is .Some(kp) && !kp.is_empty() {
-                let kopt: Option<requiem_core.RequiemKit> = try requiem_core.load_kit_file(kp)
+                let kopt: Option<requiem_core.RequiemKit> = if kp.ends_with(".sfz") || kp.ends_with(".SFZ") {
+                    try requiem_core.load_sfz_file(kp)
+                } else {
+                    try requiem_core.load_kit_file(kp)
+                }
                 if move kopt is .Some(kit) {
                     s.core.set_track_kit(tr_id, .Some(move kit))
                     s.track_states[idx] = .Ready
@@ -844,7 +866,7 @@ pub fn DawState.active_pattern_index(s: DawState) -> Option<u64> {
     .None
 }
 
-pub fn DawState.pump_audio(mut s: DawState) needs { requiem_native.NativeSys, requiem_core.VstHost } {
+pub fn DawState.pump_audio(mut s: DawState) needs { requiem_native.NativeSys, requiem_core.VstHost, requiem_core.NamHost } {
     if !s.audio_active { return }
     let blocks: u64 = 0u64
     let target: u32 = if s.core.playing { 8192u32 } else { 2048u32 }
@@ -874,7 +896,7 @@ priv fn DawState.record_live_note(mut s: DawState, pitch: u8, vel: f32) {
     }
 }
 
-pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs { std.sys.Fs, requiem_native.NativeSys, requiem_core.VstHost } {
+pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs { std.sys.Fs, requiem_native.NativeSys, requiem_core.VstHost, requiem_core.NamHost } {
     match move msg {
         .Noop => {}
         .AudioTick => {
@@ -1589,10 +1611,61 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             if s.selected_track < s.core.project.tracks.len() {
                 match which {
                     .Amp => s.core.project.tracks[s.selected_track].fx.amp_enabled = !s.core.project.tracks[s.selected_track].fx.amp_enabled
+                    .AmpBoost => s.core.project.tracks[s.selected_track].fx.amp_boost = !s.core.project.tracks[s.selected_track].fx.amp_boost
                     .AmpCab => s.core.project.tracks[s.selected_track].fx.amp_cab = !s.core.project.tracks[s.selected_track].fx.amp_cab
+                    .CabModelCycle => {
+                        let cur = s.core.project.tracks[s.selected_track].fx.cab_model
+                        let has_custom = s.core.project.tracks[s.selected_track].cab_ir_path.is_some()
+                        let next_m: u8 = if cur == 0u8 { 1u8 } else if cur == 1u8 && has_custom { 2u8 } else { 0u8 }
+                        s.core.project.tracks[s.selected_track].fx.cab_model = next_m
+                        let lbl = if next_m == 0u8 { "Mesa OS 4x12 V30" } else if next_m == 1u8 { "Marshall 1960B Greenback" } else { "Custom .wav Cab IR" }
+                        s.status_msg = "Cabinet IR: ${lbl}"
+                    }
+                    .NamToggle => {
+                        let tid = s.core.project.tracks[s.selected_track].id
+                        if s.core.track_nam_handle(tid) > 0 {
+                            s.core.project.tracks[s.selected_track].fx.nam_enabled = !s.core.project.tracks[s.selected_track].fx.nam_enabled
+                        } else {
+                            s.status_msg = "Load a .nam Neural Amp profile first!"
+                        }
+                    }
                     .Crush => s.core.project.tracks[s.selected_track].fx.crush_enabled = !s.core.project.tracks[s.selected_track].fx.crush_enabled
                     .DrumFx => s.core.project.tracks[s.selected_track].fx.drum_fx_enabled = !s.core.project.tracks[s.selected_track].fx.drum_fx_enabled
                     .DelayDivCycle => s.core.project.tracks[s.selected_track].fx.delay_div = (s.core.project.tracks[s.selected_track].fx.delay_div + 1u8) % 4u8
+                }
+            }
+        }
+        .LoadCabIrDialog => {
+            if s.selected_track < s.core.project.tracks.len() {
+                if requiem_native.open_file_dialog(15) is .Some(path) {
+                    let loaded: Option<requiem_dsp.LoadedSample> = try requiem_dsp.load_wav_file(path)
+                    if loaded is .Some(ir_smp) {
+                        let tid = s.core.project.tracks[s.selected_track].id
+                        s.core.set_track_cab_ir(tid, ir_smp)
+                        s.core.project.tracks[s.selected_track].cab_ir_path = .Some(path.clone())
+                        s.core.project.tracks[s.selected_track].fx.amp_cab = true
+                        s.core.project.tracks[s.selected_track].fx.cab_model = 2u8
+                        s.status_msg = "Loaded Cabinet IR: ${requiem_core.file_basename(path)}"
+                    } else {
+                        s.status_msg = "Failed to decode WAV Cabinet IR"
+                    }
+                }
+            }
+        }
+        .LoadNamDialog => {
+            if s.selected_track < s.core.project.tracks.len() {
+                if requiem_native.open_file_dialog(14) is .Some(path) {
+                    let nh = requiem_native.nam_load(path)
+                    if nh > 0 {
+                        let tid = s.core.project.tracks[s.selected_track].id
+                        s.core.set_track_nam_handle(tid, nh)
+                        s.core.project.tracks[s.selected_track].nam_model_path = .Some(path.clone())
+                        s.core.project.tracks[s.selected_track].fx.nam_enabled = true
+                        s.core.project.tracks[s.selected_track].fx.amp_enabled = true
+                        s.status_msg = "Loaded Neural Amp (.nam): ${requiem_core.file_basename(path)}"
+                    } else {
+                        s.status_msg = "Failed to load .nam model (WaveNet/LSTM supported)"
+                    }
                 }
             }
         }
@@ -2797,12 +2870,12 @@ priv fn DawState.write_rendered_format(
     }
 }
 
-pub fn DawState.export_master_to_path(mut s: DawState, out_path: str) -> bool needs { std.sys.Fs, requiem_native.NativeSys, requiem_core.VstHost } {
+pub fn DawState.export_master_to_path(mut s: DawState, out_path: str) -> bool needs { std.sys.Fs, requiem_native.NativeSys, requiem_core.VstHost, requiem_core.NamHost } {
     let rendered = s.core.render_offline_stereo(300.0, s.export_vgm_loop)
     s.write_rendered_format(rendered.0.view_of(), rendered.1.view_of(), rendered.2, rendered.3, out_path)
 }
 
-pub fn DawState.export_stems_formatted(mut s: DawState, out_dir: str) -> u64 needs { std.sys.Fs, requiem_native.NativeSys, requiem_core.VstHost } {
+pub fn DawState.export_stems_formatted(mut s: DawState, out_dir: str) -> u64 needs { std.sys.Fs, requiem_native.NativeSys, requiem_core.VstHost, requiem_core.NamHost } {
     let _ = std.sys.Fs.make_dir_all(out_dir) catch { _ => return 0u64 }
     let ext = s.export_fmt.ext()
     let count: u64 = 0u64
@@ -2836,10 +2909,16 @@ pub fn DawState.export_stems_formatted(mut s: DawState, out_dir: str) -> u64 nee
 
 priv fn DawState.load_kit_onto_selected(mut s: DawState, path: str) needs { std.sys.Fs } {
     if s.selected_track >= s.core.project.tracks.len() { return }
-    let kopt: Option<requiem_core.RequiemKit> = try requiem_core.load_kit_file(path)
+    let is_sfz = path.ends_with(".sfz") || path.ends_with(".SFZ")
+    let kopt: Option<requiem_core.RequiemKit> = if is_sfz {
+        try requiem_core.load_sfz_file(path)
+    } else {
+        try requiem_core.load_kit_file(path)
+    }
     if move kopt is .Some(kit) {
         let kn = kit.name.clone()
         let is_dr = kit.is_drum_kit
+        let n_reg = kit.regions.len()
         let tid = s.core.project.tracks[s.selected_track].id
         s.core.project.tracks[s.selected_track].instrument = .Vst {
             params: requiem_core.VstPluginParams {
@@ -2852,9 +2931,10 @@ priv fn DawState.load_kit_onto_selected(mut s: DawState, path: str) needs { std.
         }
         s.core.set_track_kit(tid, .Some(move kit))
         if s.selected_track < s.track_states.len() { s.track_states[s.selected_track] = .Ready }
-        s.status_msg = "Loaded portable kit: ${kn}"
+        let kind_s = if is_sfz { "SFZ" } else { "portable kit" }
+        s.status_msg = "Loaded ${kind_s}: ${kn} (${n_reg} regions)"
     } else {
-        s.status_msg = "Failed to load .prismkit file"
+        s.status_msg = "Failed to load kit / SFZ file"
     }
 }
 

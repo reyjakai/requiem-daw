@@ -543,18 +543,34 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                         draw_pill(mut v, "fp_by", "Bypass All", false, c_crimson(), .ApplyFxPreset { kind: .BypassAll })
                     }
 
-                    // 1. CryptAmp Metal High-Gain Amp + 4x12 Cab
+                    // 1. CryptAmp (4x Oversampled TS808 + 5150 Preamp + Neural Amp `.nam` + Real FIR 4x12 Cab IR!)
                     v.row("amp_h", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
-                        v.text("t", "CRYPT AMP (METAL + 4x12)", sec_st)
+                        v.text("t", "CRYPT AMP 4x (5150 / NAM + IR)", sec_st)
                         draw_pill(mut v, "amp_on", if fx.amp_enabled { "ON" } else { "OFF" }, fx.amp_enabled, c_crimson_hi(), .ToggleFx { which: .Amp })
                     }
+                    v.row("amp_r_b", ui.Box { gap: 4.0 }) { mut v =>
+                        draw_pill(mut v, "amp_bst", if fx.amp_boost { "TS808 Boost: ON" } else { "TS808 Boost: OFF" }, fx.amp_boost, c_emerald(), .ToggleFx { which: .AmpBoost })
+                        draw_pill(mut v, "nam_tog", if fx.nam_enabled { "NAM: ON" } else { "NAM: OFF" }, fx.nam_enabled, c_amber(), .ToggleFx { which: .NamToggle })
+                    }
+                    draw_pill(mut v, "nam_load", if tr.nam_model_path is .Some(np) { "NAM: ${requiem_core.file_basename(np)}" } else { "Load Neural Amp (.nam)..." }, tr.nam_model_path.is_some(), c_amber(), .LoadNamDialog)
                     draw_fx_row(mut v, "fx_ag", "Gain", fmt_f2(fx.amp_gain), fx.amp_gain, c_crimson_hi(), .AmpGain)
                     draw_fx_row(mut v, "fx_ab", "Bass", fmt_f2(fx.amp_bass), (fx.amp_bass + 1.0) * 0.5, c_amber(), .AmpBass)
                     draw_fx_row(mut v, "fx_am", "Mid Scoop", fmt_f2(fx.amp_mid), (fx.amp_mid + 1.0) * 0.5, c_amber(), .AmpMid)
                     draw_fx_row(mut v, "fx_at", "Treble", fmt_f2(fx.amp_treble), (fx.amp_treble + 1.0) * 0.5, c_amber(), .AmpTreble)
                     draw_fx_row(mut v, "fx_gt", "Noise Gate", fmt_f2(fx.amp_gate), fx.amp_gate, c_emerald(), .AmpGate)
                     draw_fx_row(mut v, "fx_dt", "Double Track", fmt_f2(fx.double_track), fx.double_track, c_crimson_hi(), .DoubleTrack)
-                    draw_pill(mut v, "amp_cab", if fx.amp_cab { "4x12 Metal Cab: ON" } else { "4x12 Metal Cab: OFF" }, fx.amp_cab, c_crimson(), .ToggleFx { which: .AmpCab })
+                    let cab_lbl = if fx.cab_model == 2u8 && tr.cab_ir_path is .Some(cp) {
+                        "IR: ${requiem_core.file_basename(cp)}"
+                    } else if fx.cab_model == 1u8 {
+                        "Cab: Marshall 1960B"
+                    } else {
+                        "Cab: Mesa OS 4x12 V30"
+                    }
+                    v.row("cab_r", ui.Box { gap: 4.0 }) { mut v =>
+                        draw_pill(mut v, "amp_cab", if fx.amp_cab { "Cab: ON" } else { "Cab: OFF" }, fx.amp_cab, c_crimson(), .ToggleFx { which: .AmpCab })
+                        draw_pill(mut v, "cab_mod", cab_lbl, fx.amp_cab, c_crimson_hi(), .ToggleFx { which: .CabModelCycle })
+                    }
+                    draw_pill(mut v, "cab_ir_btn", "Load Cab IR (.wav)...", tr.cab_ir_path.is_some(), c_emerald(), .LoadCabIrDialog)
 
                     // 2. VGM Crusher
                     v.row("cr_h", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
@@ -710,7 +726,7 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                             v.text("vst_er2", "Binary could not be loaded — using fallback synth.", dim_st)
                         }
                         draw_pill(mut v, "vst_browse", "Browse VST2 / VST3...", false, c_crimson(), .BrowseTrackVst)
-                        draw_pill(mut v, "vst_kit", "Load Portable .prismkit...", false, c_emerald(), .LoadTrackKitDialog)
+                        draw_pill(mut v, "vst_kit", "Load .sfz / .prismkit...", false, c_emerald(), .LoadTrackKitDialog)
                         if params.is_drum_kit {
                             v.text("vgr_sec", "DRUM KIT GROOVES (GM 36-53)", sec_st)
                             v.row("vgr_r1", ui.Box { gap: 4.0 }) { mut v =>

@@ -24,6 +24,20 @@ pub layer VstHost.Null: VstHost {
     fn vst_process(handle: i32, bpm: f64, beat: f64, playing: bool, mut out_l: [f32], mut out_r: [f32]) -> bool { false }
 }
 
+/// Pure-Blood Neural Amp Modeler (`.nam`) inference service — answered by `NamHost.Null` in headless
+/// tests and by `requiem_native.LiveNamHost` (C23 WaveNet + LSTM `.nam` engine) in the studio app.
+pub service NamHost default NamHost.Null {
+    fn nam_process(handle: i32, mut buf_l: [f32], mut buf_r: [f32]) -> bool
+    fn nam_unload(handle: i32)
+    fn nam_unload_all()
+}
+
+pub layer NamHost.Null: NamHost {
+    fn nam_process(handle: i32, mut buf_l: [f32], mut buf_r: [f32]) -> bool { false }
+    fn nam_unload(handle: i32) {}
+    fn nam_unload_all() {}
+}
+
 @derive(Copy, Eq)
 pub struct Rgb {
     pub r: u8
@@ -1125,17 +1139,21 @@ pub struct VstPluginParams {
     pub state_bytes: Option<Vec<u8>> = Option.None
 }
 
-/// Homemade Per-Track Studio FX Rack (CryptAmp Metal Amp/Cab, VGM Bitcrusher, Drum Smash, 3-Band EQ, Tempo Delay, Gothic Reverb).
+/// Homemade Per-Track Studio FX Rack (4x Oversampled CryptAmp + Real Cab IR Convolver + NAM Neural Amp,
+/// VGM Crusher, Drum Smash, 3-Band EQ, Tempo Delay, Gothic Reverb, Stereo Double-Tracker).
 @derive(Copy)
 pub struct TrackFxParams {
-    // 1. CryptAmp (Metal High-Gain Guitar/Bass Amp + 4x12 Cab)
+    // 1. CryptAmp (4x Oversampled Tube Screamer + 5150 Preamp + Noise Gate + Real FIR 4x12 Cab IR)
     pub amp_enabled: bool = false
+    pub amp_boost: bool = true
     pub amp_gain: f32 = 0.65
     pub amp_bass: f32 = 0.15
     pub amp_mid: f32 = -0.25
     pub amp_treble: f32 = 0.30
     pub amp_gate: f32 = 0.12
     pub amp_cab: bool = true
+    pub cab_model: u8 = 0u8          // 0=Mesa OS 4x12 V30, 1=Marshall 1960B Greenback, 2=Custom .wav IR
+    pub nam_enabled: bool = false    // Use loaded Neural Amp Modeler (.nam) profile instead of circuit preamp!
     // 2. VGM Crusher (Retro Chiptune Bitcrusher & Sample-Rate Decimator)
     pub crush_enabled: bool = false
     pub crush_bits: f32 = 8.0
@@ -1162,7 +1180,7 @@ pub struct TrackFxParams {
 }
 
 pub fn TrackFxParams.any_active(fx: TrackFxParams) -> bool {
-    fx.amp_enabled || fx.crush_enabled || fx.drum_fx_enabled ||
+    fx.amp_enabled || fx.nam_enabled || fx.crush_enabled || fx.drum_fx_enabled ||
     std.f32.abs(fx.eq_low_db) > 0.1 || std.f32.abs(fx.eq_mid_db) > 0.1 || std.f32.abs(fx.eq_high_db) > 0.1 ||
     fx.delay_mix > 0.005 || fx.reverb_mix > 0.005 || fx.double_track > 0.005
 }
@@ -1304,6 +1322,8 @@ pub struct Track {
     pub mute: bool = false
     pub solo: bool = false
     pub fx: TrackFxParams = TrackFxParams {}
+    pub cab_ir_path: Option<str> = Option.None
+    pub nam_model_path: Option<str> = Option.None
     pub auto_lane: AutomationLane = AutomationLane {}
     pub clips: Vec<PlaylistClip> = []
     pub audio_clips: Vec<AudioClip> = []
@@ -2075,12 +2095,15 @@ pub fn encode_project_json(p: Project) -> str {
         w.key("fx")
         w.begin_object()
         w.field_bool("amp_enabled", tr.fx.amp_enabled)
+        w.field_bool("amp_boost", tr.fx.amp_boost)
         w.field_f32("amp_gain", tr.fx.amp_gain)
         w.field_f32("amp_bass", tr.fx.amp_bass)
         w.field_f32("amp_mid", tr.fx.amp_mid)
         w.field_f32("amp_treble", tr.fx.amp_treble)
         w.field_f32("amp_gate", tr.fx.amp_gate)
         w.field_bool("amp_cab", tr.fx.amp_cab)
+        w.field_u64("cab_model", tr.fx.cab_model.to_u64())
+        if tr.fx.nam_enabled { w.field_bool("nam_enabled", true) }
         w.field_bool("crush_enabled", tr.fx.crush_enabled)
         w.field_f32("crush_bits", tr.fx.crush_bits)
         w.field_f32("crush_downsample", tr.fx.crush_downsample)
@@ -2134,6 +2157,8 @@ pub fn encode_project_json(p: Project) -> str {
             for ap in tr.audio_clip_paths { w.str(ap) }
             w.end_array()
         }
+        if tr.cab_ir_path is .Some(irp) { w.field_str("cab_ir_path", irp) }
+        if tr.nam_model_path is .Some(nmp) { w.field_str("nam_model_path", nmp) }
         w.end_object()
     }
     w.end_array()
@@ -2346,12 +2371,15 @@ pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
                 if tv.get_view("fx") is .Some(fv) {
                     fx = TrackFxParams {
                         amp_enabled: j_bool(fv, "amp_enabled", false),
+                        amp_boost: j_bool(fv, "amp_boost", true),
                         amp_gain: j_f32(fv, "amp_gain", 0.65),
                         amp_bass: j_f32(fv, "amp_bass", 0.15),
                         amp_mid: j_f32(fv, "amp_mid", -0.25),
                         amp_treble: j_f32(fv, "amp_treble", 0.30),
                         amp_gate: j_f32(fv, "amp_gate", 0.12),
                         amp_cab: j_bool(fv, "amp_cab", true),
+                        cab_model: std.num.clamp(j_u64(fv, "cab_model", 0u64), 0u64, 2u64).to_u8(),
+                        nam_enabled: j_bool(fv, "nam_enabled", false),
                         crush_enabled: j_bool(fv, "crush_enabled", false),
                         crush_bits: j_f32(fv, "crush_bits", 8.0),
                         crush_downsample: j_f32(fv, "crush_downsample", 4.0),
@@ -2422,6 +2450,8 @@ pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
                     mute: j_bool(tv, "mute", false),
                     solo: j_bool(tv, "solo", false),
                     fx,
+                    cab_ir_path: j_opt_str(tv, "cab_ir_path"),
+                    nam_model_path: j_opt_str(tv, "nam_model_path"),
                     clips: move clips,
                     audio_clips: move aclips,
                     audio_clip_paths: move apaths,

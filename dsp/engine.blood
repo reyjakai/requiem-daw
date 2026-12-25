@@ -11,6 +11,7 @@ priv struct ActiveSeqNote {
 priv struct TrackSlot {
     track_id: u64
     vst_handle: i32 = 0
+    nam_handle: i32 = 0
     synth: RequiemSynth
     sampler: SamplerInstrument
     kit: KitPlayer
@@ -136,6 +137,36 @@ pub fn RenderCore.destroy_all_vsts(mut c: RenderCore) needs { requiem_core.VstHo
         sl.vst_handle = 0
     }
     requiem_core.VstHost.vst_destroy_all()
+}
+
+pub fn RenderCore.set_track_cab_ir(mut c: RenderCore, track_id: u64, sample: LoadedSample) {
+    c.sync_slots()
+    if c.slot_index(track_id) is .Some(si) {
+        c.slots[si].fx.set_custom_cab_ir(sample)
+    }
+}
+
+pub fn RenderCore.set_track_nam_handle(mut c: RenderCore, track_id: u64, handle: i32) needs { requiem_core.NamHost } {
+    c.sync_slots()
+    if c.slot_index(track_id) is .Some(si) {
+        let old = c.slots[si].nam_handle
+        if old > 0 && old != handle {
+            requiem_core.NamHost.nam_unload(old)
+        }
+        c.slots[si].nam_handle = handle
+    }
+}
+
+pub fn RenderCore.track_nam_handle(c: RenderCore, track_id: u64) -> i32 {
+    if c.slot_index(track_id) is .Some(si) {
+        return c.slots[si].nam_handle
+    }
+    0
+}
+
+pub fn RenderCore.destroy_all_nams(mut c: RenderCore) needs { requiem_core.NamHost } {
+    for sl in mut c.slots { sl.nam_handle = 0 }
+    requiem_core.NamHost.nam_unload_all()
 }
 
 pub fn RenderCore.preview_note_on(mut c: RenderCore, track_id: u64, pitch: u8, velocity: f32) needs { requiem_core.VstHost } {
@@ -306,7 +337,7 @@ pub fn RenderCore.seek_beat(mut c: RenderCore, beat: f64) needs { requiem_core.V
 
 /// Render `frames` stereo samples into `out_l` and `out_r` with sample-accurate seamless loop wrapping,
 /// live VST2/VST3 audio & MIDI hosting, automation, per-track FX, LUFS, and soft limiter.
-pub fn RenderCore.render_block(mut c: RenderCore, mut out_l: [f32], mut out_r: [f32]) needs { requiem_core.VstHost } {
+pub fn RenderCore.render_block(mut c: RenderCore, mut out_l: [f32], mut out_r: [f32]) needs { requiem_core.VstHost, requiem_core.NamHost } {
     let frames = out_l.len()
     if frames == 0u64 { return }
     if c.scratch_l.len() < frames {
@@ -397,7 +428,7 @@ priv fn RenderCore.render_subblock(
     b0: f64,
     b1: f64,
     do_seq: bool,
-) needs { requiem_core.VstHost } {
+) needs { requiem_core.VstHost, requiem_core.NamHost } {
     let frames = out_l.len()
     if frames == 0u64 { return }
     for i in 0..frames {
@@ -643,7 +674,16 @@ priv fn RenderCore.render_subblock(
             }
         }
 
-        // Run per-track homemade FX rack (CryptAmp, VGM Crusher, Drum Smash, EQ, Tempo Delay, Reverb)
+        // Run Neural Amp Modeler (`.nam`) WaveNet/LSTM inference BEFORE the 4x12 Cabinet IR & FX Rack!
+        if !tr_mute && eff_fx.nam_enabled && c.slots[si].nam_handle > 0 {
+            let _ = requiem_core.NamHost.nam_process(
+                c.slots[si].nam_handle,
+                mut c.scratch_l.items.slice_mut(0u64, frames),
+                mut c.scratch_r.items.slice_mut(0u64, frames),
+            )
+        }
+
+        // Run per-track homemade FX rack (4x Oversampled CryptAmp + FIR Cab IR, VGM Crusher, Drum Smash, EQ, Tempo Delay, Reverb, Double-Tracker)
         if !tr_mute && eff_fx.any_active() {
             c.slots[si].fx.process_block(
                 eff_fx,
@@ -948,7 +988,7 @@ pub fn RenderCore.render_offline_stereo(
     mut c: RenderCore,
     max_seconds: f64,
     seamless_vgm_loop: bool,
-) -> (Vec<f32>, Vec<f32>, u32, u32) needs { requiem_core.VstHost } {
+) -> (Vec<f32>, Vec<f32>, u32, u32) needs { requiem_core.VstHost, requiem_core.NamHost } {
     let prev_play = c.playing
     let prev_beat = c.playhead_beat
     let prev_loop = c.project.loop_enabled
@@ -1018,7 +1058,7 @@ pub fn render_project_to_wav(
     sample_rate: u32,
     max_seconds: f64,
     path: str,
-) needs { std.sys.Fs, requiem_core.VstHost } fails { std.sys.IoError } {
+) needs { std.sys.Fs, requiem_core.VstHost, requiem_core.NamHost } fails { std.sys.IoError } {
     let total_beats = std.f64.max(project.loop_end_beat, 4.0)
     let dur_sec = std.f64.min((total_beats / std.f64.max(project.bpm, 20.0)) * 60.0 + 0.75, max_seconds)
     let total_frames = (dur_sec * sample_rate.to_f64()).to_u64()
@@ -1052,7 +1092,7 @@ pub fn export_project_stems(
     sample_rate: u32,
     max_seconds: f64,
     out_dir: str,
-) -> u64 needs { std.sys.Fs, requiem_core.VstHost } fails { std.sys.IoError } {
+) -> u64 needs { std.sys.Fs, requiem_core.VstHost, requiem_core.NamHost } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(out_dir)?
     render_project_to_wav(project, sample_rate, max_seconds, std.path.join(out_dir, "00_Master.wav"))?
     let exported: u64 = 1u64
