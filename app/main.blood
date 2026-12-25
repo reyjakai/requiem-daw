@@ -81,6 +81,7 @@ fn draw_studio(s: DawState, mut v: ui.View<Msg>) {
 
         draw_synth_rack_overlay(s, mut v)
         draw_note_props_overlay(s, mut v)
+        draw_export_modal_overlay(s, mut v)
     }
 }
 
@@ -100,6 +101,26 @@ pub fn main() -> u8 {
                 let proj = requiem_core.Project.boss_battle_metal()
                 let _ = requiem_dsp.render_project_to_wav(proj, 44100u32, 12.0, out_path) catch { _ => return 1u8 }
                 let _ = std.sys.Stdio.write_out(std.bytes.of_str("Rendered Boss Metal WAV: ${out_path}\n").view_of()) catch { _ => () }
+                return 0u8
+            }
+            if args[i] == "--render-export" && i + 2u64 < args.len() {
+                let fmt_s = args[i + 1u64]
+                let out_path = args[i + 2u64]
+                let st = DawState.init()
+                st.core.set_project(requiem_core.Project.boss_battle_metal())
+                st.export_vgm_loop = true
+                st.export_fmt = if fmt_s == "mp3" { ExportFormat.Mp3 }
+                    else if fmt_s == "ogg" { ExportFormat.Ogg }
+                    else if fmt_s == "flac" { ExportFormat.Flac }
+                    else if fmt_s == "m4a" { ExportFormat.M4a }
+                    else if fmt_s == "aiff" { ExportFormat.Aiff }
+                    else if fmt_s == "wav32" { ExportFormat.Wav32f }
+                    else { ExportFormat.Wav24 }
+                let ok = st.export_master_to_path(out_path)
+                requiem_native.audio_stop()
+                requiem_native.midi_stop()
+                if !ok { return 1u8 }
+                let _ = std.sys.Stdio.write_out(std.bytes.of_str("Exported ${fmt_s}: ${out_path}\n").view_of()) catch { _ => () }
                 return 0u8
             }
             if args[i] == "--test-vst" && i + 2u64 < args.len() {
@@ -158,6 +179,9 @@ pub fn main() -> u8 {
         let state = DawState.init()
         if std.sys.Env.var("REQUIEM_OPEN_RACK") is .Some(v) {
             if v == "1" { state.show_synth_rack = true }
+        }
+        if std.sys.Env.var("REQUIEM_OPEN_EXPORT") is .Some(v) {
+            if v == "1" { state.show_export_modal = true }
         }
         if std.sys.Env.var("REQUIEM_BOSS_DEMO") is .Some(v) {
             if v == "1" {

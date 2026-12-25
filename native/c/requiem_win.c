@@ -11,6 +11,7 @@
 #include <shlobj.h>
 #include <objbase.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -306,6 +307,21 @@ int32_t req_dialog_file(int32_t is_save, int32_t filter_kind, uint8_t *out, size
             wcscat_s(init_dir, 1024, L"\\Data\\Patches\\Plugin presets\\Generators\\Harmor");
             if (!dir_exists_w(init_dir)) init_dir[0] = L'\0';
         }
+    } else if (filter_kind == 9) {
+        filter = L"MP3 Audio (*.mp3)\0*.mp3\0";
+        def_ext = L"mp3";
+    } else if (filter_kind == 10) {
+        filter = L"OGG Vorbis Audio (*.ogg)\0*.ogg\0";
+        def_ext = L"ogg";
+    } else if (filter_kind == 11) {
+        filter = L"FLAC Lossless Audio (*.flac)\0*.flac\0";
+        def_ext = L"flac";
+    } else if (filter_kind == 12) {
+        filter = L"M4A / AAC Audio (*.m4a)\0*.m4a\0";
+        def_ext = L"m4a";
+    } else if (filter_kind == 13) {
+        filter = L"AIFF Lossless Audio (*.aiff)\0*.aiff\0";
+        def_ext = L"aiff";
     } else if (filter_kind == 0 && !is_save) {
         wchar_t base[1024];
         if (find_fl_data_dir_w(base, 1024)) {
@@ -816,4 +832,59 @@ int32_t req_poll_wheel(float *out_vals, size_t out_len) {
     out_vals[5] = (float)(rc.right - rc.left) / scale;
     out_vals[6] = (float)(rc.bottom - rc.top) / scale;
     return 1;
+}
+
+// ============================================================================
+// 8. Hidden Native Transcoder (MP3 320k, OGG Vorbis + VGM LOOPSTART, FLAC, M4A)
+// ============================================================================
+
+// fmt_kind: 0=MP3 320k, 1=OGG Vorbis, 2=FLAC, 3=M4A AAC
+int32_t req_transcode_audio(
+    const uint8_t *in_wav, size_t in_len,
+    const uint8_t *out_path, size_t out_len,
+    int32_t fmt_kind,
+    uint32_t sample_rate,
+    uint32_t loop_start,
+    uint32_t loop_len
+) {
+    if (!in_wav || in_len == 0 || !out_path || out_len == 0) return 0;
+    wchar_t win_in[1024], win_out[1024];
+    int n1 = MultiByteToWideChar(CP_UTF8, 0, (const char *)in_wav, (int)in_len, win_in, 1023);
+    int n2 = MultiByteToWideChar(CP_UTF8, 0, (const char *)out_path, (int)out_len, win_out, 1023);
+    if (n1 <= 0 || n2 <= 0) return 0;
+    win_in[n1] = L'\0';
+    win_out[n2] = L'\0';
+
+    const wchar_t *codec = L"-c:a libmp3lame -b:a 320k";
+    if (fmt_kind == 1) codec = L"-c:a libvorbis -q:a 7";
+    else if (fmt_kind == 2) codec = L"-c:a flac -compression_level 8";
+    else if (fmt_kind == 3) codec = L"-c:a aac -b:a 256k";
+
+    wchar_t meta[256];
+    meta[0] = L'\0';
+    if (loop_len > 0 && (fmt_kind == 1 || fmt_kind == 2)) {
+        swprintf(meta, 256, L"-metadata LOOPSTART=%u -metadata LOOPLENGTH=%u ", loop_start, loop_len);
+    }
+
+    wchar_t cmd[4096];
+    swprintf(cmd, 4096, L"ffmpeg -y -v error -i \"%ls\" -ar %u %ls%ls \"%ls\"",
+             win_in, sample_rate > 0 ? sample_rate : 44100u, meta, codec, win_out);
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        return 0;
+    }
+    WaitForSingleObject(pi.hProcess, 60000);
+    DWORD exit_code = 1;
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return (exit_code == 0) ? 1 : 0;
 }

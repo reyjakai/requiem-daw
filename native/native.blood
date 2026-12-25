@@ -18,6 +18,7 @@ pub extern service NativeSys {
     fn vst_midi(handle: i32, status: u32, data1: u32, data2: u32) = "req_vst_midi"
     fn vst_show_gui(handle: i32, title: [u8]) -> i32 = "req_vst_show_gui"
     fn vst_process(handle: i32, bpm: f64, beat: f64, playing: i32, mut out_l: [f32], mut out_r: [f32]) -> i32 = "req_vst_process"
+    fn transcode_audio(in_wav: [u8], out_path: [u8], fmt_kind: i32, sample_rate: u32, loop_start: u32, loop_len: u32) -> i32 = "req_transcode_audio"
     fn reveal_in_explorer(path: [u8]) -> i32 = "req_reveal_in_explorer"
     fn poll_right_click(mut out_xy: [f32]) -> i32 = "req_poll_right_click"
     fn poll_middle_drag(mut out_vals: [f32]) -> i32 = "req_poll_middle_drag"
@@ -138,6 +139,20 @@ pub fn vst_show_gui(handle: i32, title: str) -> bool needs { NativeSys } {
 pub fn vst_process(handle: i32, bpm: f64, beat: f64, playing: bool, mut out_l: [f32], mut out_r: [f32]) -> bool needs { NativeSys } {
     if handle <= 0 { return false }
     NativeSys.vst_process(handle, bpm, beat, if playing { 1 } else { 0 }, mut out_l, mut out_r) != 0
+}
+
+/// fmt_kind: 0=MP3 320k, 1=OGG Vorbis, 2=FLAC, 3=M4A AAC
+pub fn transcode_audio(
+    in_wav: str,
+    out_path: str,
+    fmt_kind: i32,
+    sample_rate: u32,
+    loop_start: u32,
+    loop_len: u32,
+) -> bool needs { NativeSys } {
+    let ib = std.bytes.of_str(in_wav)
+    let ob = std.bytes.of_str(out_path)
+    NativeSys.transcode_audio(ib.view_of(), ob.view_of(), fmt_kind, sample_rate, loop_start, loop_len) != 0
 }
 
 pub layer LiveVstHost: requiem_core.VstHost needs { NativeSys } {

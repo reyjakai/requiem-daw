@@ -134,7 +134,7 @@ pub fn draw_open_menu(s: DawState, mut v: ui.View<Msg>) {
                 draw_pill(mut v, "f_open", "Open / FLP / MIDI...", false, c_crimson(), .OpenFile)
                 draw_pill(mut v, "f_save", "Save Project...", false, c_crimson(), .SaveProject)
                 draw_pill(mut v, "f_mid", "Export MIDI...", false, c_crimson(), .ExportMidi)
-                draw_pill(mut v, "f_wav", "Export WAV...", true, c_crimson(), .ExportWav)
+                draw_pill(mut v, "f_wav", "Export Audio...", true, c_crimson(), .OpenExportModal)
                 draw_pill(mut v, "f_stems", "Export Stems...", false, c_amber(), .ExportStems)
                 draw_pill(mut v, "f_boss", "Boss Metal Demo", false, c_crimson(), .LoadBossMetal)
                 draw_pill(mut v, "f_cyber", "Cyberspace Demo", false, c_crimson(), .LoadCyberspace)
@@ -1115,6 +1115,87 @@ pub fn draw_note_props_overlay(s: DawState, mut v: ui.View<Msg>) {
             v.row("np_foot", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
                 draw_pill(mut v, "np_rst", "Reset", false, c_crimson(), .ResetPropsNote)
                 draw_pill(mut v, "np_acc", "Accept", true, c_emerald(), .CloseNoteProps)
+            }
+        }
+    }
+}
+
+/// Studio Multi-Format Export Modal (WAV 16/24/32f, MP3 320k, OGG Vorbis + VGM Loop Tags, FLAC, M4A, AIFF + Stems).
+pub fn draw_export_modal_overlay(s: DawState, mut v: ui.View<Msg>) {
+    if !s.show_export_modal { return }
+    let bg_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(6u8, 7u8, 10u8, 0.65)) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(c_panel()),
+        border: .Some(c_crimson()),
+        border_w: 1.5,
+        radius: 8.0,
+        pad: ui.Insets { left: 16.0, top: 14.0, right: 16.0, bottom: 14.0 },
+    })
+    let ttl_st = v.style(ui.Style { color: .Some(c_text_pri()), font: f_heading() })
+    let sec_st = v.style(ui.Style { color: .Some(c_crimson_hi()), font: f_micro() })
+    let dim_st = v.style(ui.Style { color: .Some(c_text_dim()), font: f_micro() })
+
+    let bars = (std.f64.max(s.core.project.loop_end_beat, 4.0) / 4.0).to_u64()
+    let sec_est = (std.f64.max(s.core.project.loop_end_beat, 4.0) * 60.0 / std.f64.max(s.core.project.bpm, 20.0)).to_f32()
+
+    v.col("export_modal_bg", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: bg_st }) { mut v =>
+        v.col("export_modal_card", ui.Box { w: .Fixed { pt: 460.0 }, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+            v.row("ex_hdr", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("ex_ttl", "EXPORT AUDIO  -  ${s.core.project.name}", ttl_st)
+                draw_pill(mut v, "ex_x", "x", false, c_crimson(), .CloseExportModal)
+            }
+            v.text("ex_info", "${bars} bars @ ${fmt_f1(s.core.project.bpm.to_f32())} BPM  (~${fmt_f1(sec_est)}s)  |  Includes Live VSTs, FX & Automation", dim_st)
+
+            v.text("ex_s1", "OUTPUT FORMAT", sec_st)
+            v.row("ex_f1", ui.Box { gap: 5.0 }) { mut v =>
+                draw_pill(mut v, "ef_w16", "WAV 16-bit", s.export_fmt == .Wav16, c_crimson(), .SetExportFormat { fmt: .Wav16 })
+                draw_pill(mut v, "ef_w24", "WAV 24-bit", s.export_fmt == .Wav24, c_crimson(), .SetExportFormat { fmt: .Wav24 })
+                draw_pill(mut v, "ef_w32", "WAV 32-bit Float", s.export_fmt == .Wav32f, c_crimson(), .SetExportFormat { fmt: .Wav32f })
+                draw_pill(mut v, "ef_aif", "AIFF", s.export_fmt == .Aiff, c_crimson(), .SetExportFormat { fmt: .Aiff })
+            }
+            v.row("ex_f2", ui.Box { gap: 5.0 }) { mut v =>
+                draw_pill(mut v, "ef_mp3", "MP3 (320k)", s.export_fmt == .Mp3, c_amber(), .SetExportFormat { fmt: .Mp3 })
+                draw_pill(mut v, "ef_ogg", "OGG Vorbis", s.export_fmt == .Ogg, c_emerald(), .SetExportFormat { fmt: .Ogg })
+                draw_pill(mut v, "ef_flc", "FLAC Lossless", s.export_fmt == .Flac, c_emerald(), .SetExportFormat { fmt: .Flac })
+                draw_pill(mut v, "ef_m4a", "M4A (AAC)", s.export_fmt == .M4a, c_amber(), .SetExportFormat { fmt: .M4a })
+            }
+
+            v.text("ex_s2", "SAMPLE RATE & LOOPING (VGM GAME-ENGINE READY)", sec_st)
+            v.row("ex_sr", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.row("ex_sr_b", ui.Box { w: .Hug, gap: 5.0 }) { mut v =>
+                    draw_pill(mut v, "sr_44", "44.1 kHz", s.export_sr == 44100u32, c_crimson(), .SetExportRate { rate: 44100u32 })
+                    draw_pill(mut v, "sr_48", "48 kHz (Game/Video)", s.export_sr == 48000u32, c_crimson(), .SetExportRate { rate: 48000u32 })
+                }
+                draw_pill(
+                    mut v,
+                    "ex_vgm",
+                    if s.export_vgm_loop { "VGM Seamless Loop: ON" } else { "VGM Seamless Loop: OFF" },
+                    s.export_vgm_loop,
+                    c_emerald(),
+                    .ToggleExportVgmLoop,
+                )
+            }
+            let loop_hint = if s.export_vgm_loop {
+                "Wraps reverb/delay tail into bar 1 + embeds WAV smpl / OGG LOOPSTART tags for Godot, Unity & Unreal"
+            } else {
+                "Standard master export with clean 1.0s reverb/delay decay tail at the end"
+            }
+            v.text("ex_lhint", loop_hint, dim_st)
+
+            v.text("ex_s3", "EXPORT SCOPE", sec_st)
+            v.row("ex_sc", ui.Box { gap: 6.0 }) { mut v =>
+                draw_pill(mut v, "sc_mix", "Full Master Mix", !s.export_stems_mode, c_crimson(), .ToggleExportStemsMode)
+                draw_pill(mut v, "sc_stm", "Split All Tracks (Stems)", s.export_stems_mode, c_amber(), .ToggleExportStemsMode)
+            }
+
+            v.row("ex_foot", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                draw_pill(mut v, "ex_can", "Cancel", false, c_crimson(), .CloseExportModal)
+                let go_lbl = if s.export_stems_mode {
+                    "Export ${s.export_fmt.label()} Stems..."
+                } else {
+                    "Export ${s.export_fmt.label()}..."
+                }
+                draw_pill(mut v, "ex_go", go_lbl, true, c_emerald(), .RunExportAudio)
             }
         }
     }

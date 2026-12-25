@@ -6,5 +6,10 @@
 *.lib
 *.dll
 *.wav
+*.mp3
+*.ogg
+*.flac
+*.m4a
+*.aiff
 *.png
 target/
