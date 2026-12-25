@@ -1,0 +1,149 @@
+namespace requiem_core
+
+@derive(Copy, Eq)
+pub enum KitError {
+    InvalidHeader
+    CorruptedManifest
+}
+
+@derive(Copy)
+pub struct KitRegion {
+    pub root_note: u8
+    pub lo_note: u8
+    pub hi_note: u8
+    pub lo_vel: f32
+    pub hi_vel: f32
+    pub one_shot: bool
+    pub sample_rate: u32
+    pub frame_offset: u64
+    pub frame_count: u64
+    pub loop_start: Option<u64>
+    pub loop_end: Option<u64>
+    pub free_ring: bool
+}
+
+/// Self-contained cross-platform multisample instrument compatible with `.prismkit` (`PRMKIT01`).
+pub struct RequiemKit {
+    pub name: str
+    pub source_plugin: str
+    pub is_drum_kit: bool
+    pub release_secs: f32
+    pub ref_velocity: f32
+    pub regions: Vec<KitRegion>
+    pub left: Vec<f32>
+    pub right: Vec<f32>
+}
+
+priv fn kit_u32_le(d: [u8], o: u64) -> u32 {
+    d[o].to_u32() | (d[o + 1u64].to_u32() << 8u32) | (d[o + 2u64].to_u32() << 16u32) | (d[o + 3u64].to_u32() << 24u32)
+}
+
+priv fn kit_i16_le(d: [u8], o: u64) -> i16 {
+    (d[o].to_u16() | (d[o + 1u64].to_u16() << 8u16)).to_i16()
+}
+
+priv fn kj_u64(v: std.json.Value, key: str, fb: u64) -> u64 {
+    if v.get_view(key) is .Some(sub) {
+        if sub.as_u64() is .Some(x) { return x }
+        if sub.as_i64() is .Some(x) { if x >= 0 { return x.to_u64() } }
+    }
+    fb
+}
+
+priv fn kj_opt_u64(v: std.json.Value, key: str) -> Option<u64> {
+    if v.get_view(key) is .Some(sub) {
+        if sub.as_u64() is .Some(x) { return .Some(x) }
+        if sub.as_i64() is .Some(x) { if x >= 0 { return .Some(x.to_u64()) } }
+    }
+    .None
+}
+
+priv fn kj_f32(v: std.json.Value, key: str, fb: f32) -> f32 {
+    if v.get_view(key) is .Some(sub) {
+        if sub.as_f64() is .Some(x) { return x.to_f32() }
+        if sub.as_i64() is .Some(x) { return x.to_f32() }
+        if sub.as_u64() is .Some(x) { return x.to_f32() }
+    }
+    fb
+}
+
+priv fn kj_bool(v: std.json.Value, key: str, fb: bool) -> bool {
+    if v.get_view(key) is .Some(sub) {
+        if sub.as_bool() is .Some(x) { return x }
+    }
+    fb
+}
+
+priv fn kj_str(v: std.json.Value, key: str, fb: str) -> str {
+    if v.get_view(key) is .Some(sub) {
+        if sub.as_str() is .Some(s) { return move s }
+    }
+    fb.clone()
+}
+
+/// Decode a `.prismkit` / `.requiemkit` (`PRMKIT01`) binary blob directly into a playable `RequiemKit`.
+pub fn decode_kit_bytes(data: [u8]) -> RequiemKit fails { KitError } {
+    if data.len() < 12u64 {
+        fail .InvalidHeader
+    }
+    // Check "PRMKIT01"
+    if data[0u64] != 80u8 || data[1u64] != 82u8 || data[2u64] != 77u8 || data[3u64] != 75u8 ||
+       data[4u64] != 73u8 || data[5u64] != 84u8 || data[6u64] != 48u8 || data[7u64] != 49u8 {
+        fail .InvalidHeader
+    }
+    let json_len = kit_u32_le(data, 8u64).to_u64()
+    if 12u64 + json_len > data.len() {
+        fail .CorruptedManifest
+    }
+    let json_bytes = data[12u64..(12u64 + json_len)]
+    let root = std.json.Value.parse_bytes(json_bytes) catch { _ => fail .CorruptedManifest }
+
+    let regions: Vec<KitRegion> = []
+    if root.get_view("regions") is .Some(rarr) {
+        for i in 0..rarr.len() {
+            if rarr.at_view(i) is .Some(rv) {
+                regions.push(KitRegion {
+                    root_note: std.num.clamp(kj_u64(rv, "root_note", 60u64), 0u64, 127u64).to_u8(),
+                    lo_note: std.num.clamp(kj_u64(rv, "lo_note", 0u64), 0u64, 127u64).to_u8(),
+                    hi_note: std.num.clamp(kj_u64(rv, "hi_note", 127u64), 0u64, 127u64).to_u8(),
+                    lo_vel: kj_f32(rv, "lo_vel", 0.0),
+                    hi_vel: kj_f32(rv, "hi_vel", 1.0),
+                    one_shot: kj_bool(rv, "one_shot", false),
+                    sample_rate: std.num.max(kj_u64(rv, "sample_rate", 44100u64), 8000u64).to_u32(),
+                    frame_offset: kj_u64(rv, "frame_offset", 0u64),
+                    frame_count: kj_u64(rv, "frame_count", 0u64),
+                    loop_start: kj_opt_u64(rv, "loop_start"),
+                    loop_end: kj_opt_u64(rv, "loop_end"),
+                    free_ring: kj_bool(rv, "free_ring", false),
+                })
+            }
+        }
+    }
+
+    let pcm_start = 12u64 + json_len
+    let pcm_bytes = data.len() - pcm_start
+    let total_frames = pcm_bytes / 4u64
+    let left: Vec<f32> = Vec.with_capacity(total_frames)
+    let right: Vec<f32> = Vec.with_capacity(total_frames)
+    for f in 0..total_frames {
+        let off = pcm_start + f * 4u64
+        left.push(kit_i16_le(data, off).to_f32() / 32768.0)
+        right.push(kit_i16_le(data, off + 2u64).to_f32() / 32768.0)
+    }
+
+    RequiemKit {
+        name: kj_str(root, "name", "Portable Kit"),
+        source_plugin: kj_str(root, "source_plugin", "Unknown"),
+        is_drum_kit: kj_bool(root, "is_drum_kit", false),
+        release_secs: kj_f32(root, "release_secs", 0.12),
+        ref_velocity: kj_f32(root, "ref_velocity", 0.0),
+        regions: move regions,
+        left: move left,
+        right: move right,
+    }
+}
+
+pub fn load_kit_file(path: str) -> RequiemKit needs { std.sys.Fs } fails { std.sys.IoError, KitError } {
+    let bytes = std.sys.Fs.read(path)?
+    decode_kit_bytes(bytes.view_of())?
+}

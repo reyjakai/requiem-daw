@@ -12,6 +12,12 @@ pub extern service NativeSys {
     fn vst_probe(path: [u8]) -> i32 = "req_vst_probe"
     fn reveal_in_explorer(path: [u8]) -> i32 = "req_reveal_in_explorer"
     fn poll_right_click(mut out_xy: [f32]) -> i32 = "req_poll_right_click"
+    fn poll_middle_drag(mut out_vals: [f32]) -> i32 = "req_poll_middle_drag"
+    fn midi_start() -> i32 = "req_midi_start"
+    fn midi_stop() = "req_midi_stop"
+    fn midi_poll() -> u32 = "req_midi_poll"
+    fn maximize_window() = "req_maximize_window"
+    fn is_maximized() -> i32 = "req_is_maximized"
     fn get_env_path(kind: i32, mut out: [u8]) -> i32 = "req_get_env_path"
 }
 
@@ -85,6 +91,22 @@ pub fn poll_right_click() -> Option<(f32, f32)> needs { NativeSys } {
     }
     .None
 }
+
+/// Returns (x, y, dx, dy) in logical client points when dragging with middle mouse button.
+pub fn poll_middle_drag() -> Option<(f32, f32, f32, f32)> needs { NativeSys } {
+    let vals = Vec.filled(4u64, 0.0f32)
+    let hit = NativeSys.poll_middle_drag(mut vals.items.slice_mut(0u64, 4u64))
+    if hit != 0 {
+        return .Some((vals[0u64], vals[1u64], vals[2u64], vals[3u64]))
+    }
+    .None
+}
+
+pub fn midi_start() -> bool needs { NativeSys } { NativeSys.midi_start() != 0 }
+pub fn midi_stop() needs { NativeSys } { NativeSys.midi_stop() }
+pub fn midi_poll() -> u32 needs { NativeSys } { NativeSys.midi_poll() }
+pub fn maximize_window() needs { NativeSys } { NativeSys.maximize_window() }
+pub fn is_maximized() -> bool needs { NativeSys } { NativeSys.is_maximized() != 0 }
 
 pub fn env_appdata() -> Option<str> needs { NativeSys } {
     let buf = Vec.filled(1024u64, 0u8)

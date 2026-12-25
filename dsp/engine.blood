@@ -12,6 +12,8 @@ priv struct TrackSlot {
     track_id: u64
     synth: RequiemSynth
     sampler: SamplerInstrument
+    kit: KitPlayer
+    fx: TrackFxProcessor
     active_notes: Vec<ActiveSeqNote>
 }
 
@@ -20,11 +22,13 @@ priv fn TrackSlot.new(track_id: u64, sample_rate: f32) -> TrackSlot {
         track_id,
         synth: RequiemSynth.new(sample_rate),
         sampler: SamplerInstrument.new(sample_rate),
+        kit: KitPlayer.new(sample_rate),
+        fx: TrackFxProcessor.new(sample_rate),
         active_notes: [],
     }
 }
 
-/// Deterministic stereo DAW render engine shared between real-time playback and offline WAV export.
+/// Deterministic stereo DAW render engine shared between real-time playback, WAV export, and stem export.
 pub struct RenderCore {
     pub sample_rate: f32
     pub project: requiem_core.Project
@@ -34,6 +38,8 @@ pub struct RenderCore {
     pub playhead_beat: f64 = 0.0
     pub master_peak_l: f32 = 0.0
     pub master_peak_r: f32 = 0.0
+    pub master_lufs: f32 = -60.0
+    pub lufs_energy_sq: f32 = 0.0
     pub track_peaks_l: Vec<f32>
     pub track_peaks_r: Vec<f32>
     slots: Vec<TrackSlot>
@@ -51,7 +57,7 @@ pub fn RenderCore.new(sample_rate: f32, move project: requiem_core.Project) -> R
         track_peaks_r: Vec.filled(MAX_METER_TRACKS, 0.0f32),
         slots: [],
         preview_sampler: SamplerInstrument.new(sample_rate),
-        preview_params: requiem_core.SamplerParams.drum(.DanceKick, .None),
+        preview_params: requiem_core.SamplerParams.drum(.MetalKick, .None),
         scratch_l: Vec.filled(2048u64, 0.0f32),
         scratch_r: Vec.filled(2048u64, 0.0f32),
     }
@@ -60,14 +66,10 @@ pub fn RenderCore.new(sample_rate: f32, move project: requiem_core.Project) -> R
 }
 
 pub fn RenderCore.sync_slots(mut c: RenderCore) {
-    // Ensure every project track has a matching DSP slot
     for tr in c.project.tracks {
         let found = false
         for sl in c.slots {
-            if sl.track_id == tr.id {
-                found = true
-                break
-            }
+            if sl.track_id == tr.id { found = true; break }
         }
         if !found {
             c.slots.push(TrackSlot.new(tr.id, c.sample_rate))
@@ -77,9 +79,7 @@ pub fn RenderCore.sync_slots(mut c: RenderCore) {
 
 priv fn RenderCore.slot_index(c: RenderCore, track_id: u64) -> Option<u64> {
     for i in 0..c.slots.len() {
-        if c.slots[i].track_id == track_id {
-            return .Some(i)
-        }
+        if c.slots[i].track_id == track_id { return .Some(i) }
     }
     .None
 }
@@ -89,17 +89,28 @@ pub fn RenderCore.set_project(mut c: RenderCore, move project: requiem_core.Proj
     c.sync_slots()
 }
 
+pub fn RenderCore.set_track_kit(mut c: RenderCore, track_id: u64, move kit: Option<requiem_core.RequiemKit>) {
+    c.sync_slots()
+    if c.slot_index(track_id) is .Some(si) {
+        c.slots[si].kit.set_kit(move kit)
+    }
+}
+
 pub fn RenderCore.preview_note_on(mut c: RenderCore, track_id: u64, pitch: u8, velocity: f32) {
     c.sync_slots()
-    let .Some(si) = c.slot_index(track_id) else {
-        return
-    }
+    let .Some(si) = c.slot_index(track_id) else { return }
     for ti in 0..c.project.tracks.len() {
         if c.project.tracks[ti].id == track_id {
             match c.project.tracks[ti].instrument {
                 .Synth { params } => c.slots[si].synth.note_on(pitch, velocity, params)
                 .Sampler { params } => c.slots[si].sampler.note_on(pitch, velocity, params)
-                .Vst { .. } => c.slots[si].synth.note_on(pitch, velocity, requiem_core.SynthParams.preset_cyber_lead())
+                .Vst { .. } => {
+                    if c.slots[si].kit.has_kit() {
+                        c.slots[si].kit.note_on(pitch, velocity)
+                    } else {
+                        c.slots[si].synth.note_on(pitch, velocity, requiem_core.SynthParams.preset_cyber_lead())
+                    }
+                }
             }
             return
         }
@@ -107,15 +118,19 @@ pub fn RenderCore.preview_note_on(mut c: RenderCore, track_id: u64, pitch: u8, v
 }
 
 pub fn RenderCore.preview_note_off(mut c: RenderCore, track_id: u64, pitch: u8) {
-    let .Some(si) = c.slot_index(track_id) else {
-        return
-    }
+    let .Some(si) = c.slot_index(track_id) else { return }
     for ti in 0..c.project.tracks.len() {
         if c.project.tracks[ti].id == track_id {
             match c.project.tracks[ti].instrument {
                 .Synth { .. } => c.slots[si].synth.note_off(pitch)
                 .Sampler { params } => c.slots[si].sampler.note_off(pitch, params)
-                .Vst { .. } => c.slots[si].synth.note_off(pitch)
+                .Vst { .. } => {
+                    if c.slots[si].kit.has_kit() {
+                        c.slots[si].kit.note_off(pitch)
+                    } else {
+                        c.slots[si].synth.note_off(pitch)
+                    }
+                }
             }
             return
         }
@@ -152,7 +167,9 @@ pub fn RenderCore.release_all_seq_notes(mut c: RenderCore) {
                 match c.project.tracks[ti].instrument {
                     .Synth { .. } => c.slots[si].synth.note_off(an.pitch)
                     .Sampler { params } => c.slots[si].sampler.note_off(an.pitch, params)
-                    .Vst { .. } => c.slots[si].synth.note_off(an.pitch)
+                    .Vst { .. } => {
+                        if c.slots[si].kit.has_kit() { c.slots[si].kit.note_off(an.pitch) } else { c.slots[si].synth.note_off(an.pitch) }
+                    }
                 }
             }
             c.slots[si].active_notes.clear()
@@ -165,6 +182,8 @@ pub fn RenderCore.panic(mut c: RenderCore) {
         sl.active_notes.clear()
         sl.synth.panic()
         sl.sampler.panic()
+        sl.kit.panic()
+        sl.fx.reset()
     }
     c.preview_sampler.panic()
 }
@@ -174,12 +193,10 @@ pub fn RenderCore.seek_beat(mut c: RenderCore, beat: f64) {
     c.playhead_beat = std.f64.max(beat, 0.0)
 }
 
-/// Render `frames` stereo samples into `out_l` and `out_r` (adds to zeroed buffers and applies master gain & soft limiter).
+/// Render `frames` stereo samples into `out_l` and `out_r` with automation, per-track FX, LUFS, and soft limiter.
 pub fn RenderCore.render_block(mut c: RenderCore, mut out_l: [f32], mut out_r: [f32]) {
     let frames = out_l.len()
-    if frames == 0u64 {
-        return
-    }
+    if frames == 0u64 { return }
     for i in 0..frames {
         out_l[i] = 0.0
         out_r[i] = 0.0
@@ -201,35 +218,27 @@ pub fn RenderCore.render_block(mut c: RenderCore, mut out_l: [f32], mut out_r: [
             if c.project.first_pattern_for_track(c.active_track_ix) is .Some(pid) {
                 if c.project.pattern_index(pid) is .Some(pix) {
                     std.f64.max(c.project.patterns[pix].length_beats, 4.0)
-                } else {
-                    16.0
-                }
-            } else {
-                16.0
-            }
+                } else { 16.0 }
+            } else { 16.0 }
         } else {
             std.f64.max(c.project.loop_end_beat, 4.0)
         }
         let loop_start: f64 = if c.pattern_mode { 0.0 } else { c.project.loop_start_beat }
 
-        // Trigger notes starting in [b0, b1) and release notes ending <= b1
         for ti in 0..c.project.tracks.len() {
-            if c.pattern_mode && ti != c.active_track_ix {
-                continue
-            }
+            if c.pattern_mode && ti != c.active_track_ix { continue }
             let tid = c.project.tracks[ti].id
-            let .Some(si) = c.slot_index(tid) else {
-                continue
-            }
+            let .Some(si) = c.slot_index(tid) else { continue }
 
-            // Release notes that finished
             let keep: Vec<ActiveSeqNote> = []
             for an in c.slots[si].active_notes {
                 if an.end_beat <= b1 {
                     match c.project.tracks[ti].instrument {
                         .Synth { .. } => c.slots[si].synth.note_off(an.pitch)
                         .Sampler { params } => c.slots[si].sampler.note_off(an.pitch, params)
-                        .Vst { .. } => c.slots[si].synth.note_off(an.pitch)
+                        .Vst { .. } => {
+                            if c.slots[si].kit.has_kit() { c.slots[si].kit.note_off(an.pitch) } else { c.slots[si].synth.note_off(an.pitch) }
+                        }
                     }
                 } else {
                     keep.push(an)
@@ -237,11 +246,8 @@ pub fn RenderCore.render_block(mut c: RenderCore, mut out_l: [f32], mut out_r: [
             }
             c.slots[si].active_notes = move keep
 
-            // Trigger new notes
             for cl in c.project.tracks[ti].clips {
-                if cl.start_beat + cl.length_beats <= b0 || cl.start_beat >= b1 {
-                    continue
-                }
+                if cl.start_beat + cl.length_beats <= b0 || cl.start_beat >= b1 { continue }
                 if c.project.pattern_index(cl.pattern_id) is .Some(pix) {
                     let pat_len = std.f64.max(c.project.patterns[pix].length_beats, 0.25)
                     let offset: f64 = 0.0
@@ -249,9 +255,7 @@ pub fn RenderCore.render_block(mut c: RenderCore, mut out_l: [f32], mut out_r: [
                         for ni in 0..c.project.patterns[pix].notes.len() {
                             let note = c.project.patterns[pix].notes[ni]
                             let rel = offset + note.start_beat
-                            if rel >= cl.length_beats - 0.000001 {
-                                continue
-                            }
+                            if rel >= cl.length_beats - 0.000001 { continue }
                             let abs_s = cl.start_beat + rel
                             if abs_s >= b0 && abs_s < b1 {
                                 let dur = std.f64.min(note.duration_beats, cl.length_beats - rel)
@@ -259,7 +263,13 @@ pub fn RenderCore.render_block(mut c: RenderCore, mut out_l: [f32], mut out_r: [
                                 match c.project.tracks[ti].instrument {
                                     .Synth { params } => c.slots[si].synth.note_on(note.pitch, note.velocity, params)
                                     .Sampler { params } => c.slots[si].sampler.note_on(note.pitch, note.velocity, params)
-                                    .Vst { .. } => c.slots[si].synth.note_on(note.pitch, note.velocity, requiem_core.SynthParams.preset_cyber_lead())
+                                    .Vst { .. } => {
+                                        if c.slots[si].kit.has_kit() {
+                                            c.slots[si].kit.note_on(note.pitch, note.velocity)
+                                        } else {
+                                            c.slots[si].synth.note_on(note.pitch, note.velocity, requiem_core.SynthParams.preset_cyber_lead())
+                                        }
+                                    }
                                 }
                                 c.slots[si].active_notes.push(ActiveSeqNote { pitch: note.pitch, end_beat: abs_e })
                             }
@@ -279,63 +289,117 @@ pub fn RenderCore.render_block(mut c: RenderCore, mut out_l: [f32], mut out_r: [
         }
     }
 
-    // Check solo state
     let any_solo = false
     for tr in c.project.tracks {
-        if tr.solo {
-            any_solo = true
-            break
-        }
+        if tr.solo { any_solo = true; break }
     }
 
-    // Mix each track into stereo bus + track peak meters
+    let cur_beat = c.playhead_beat
+    let bpm = c.project.bpm
+
+    // Mix each track with automation + per-track FX rack
     for ti in 0..c.project.tracks.len() {
         let tr_mute = c.project.tracks[ti].mute || (any_solo && !c.project.tracks[ti].solo)
         let tid = c.project.tracks[ti].id
-        let .Some(si) = c.slot_index(tid) else {
-            continue
-        }
+        let .Some(si) = c.slot_index(tid) else { continue }
 
         for fi in 0..frames {
             c.scratch_l[fi] = 0.0
             c.scratch_r[fi] = 0.0
         }
 
-        let pan = std.f32.clamp(c.project.tracks[ti].pan, -1.0, 1.0)
+        // Apply automation lane override for this block if enabled
+        let eff_vol = c.project.tracks[ti].volume
+        let eff_pan = c.project.tracks[ti].pan
+        let eff_fx = c.project.tracks[ti].fx
+        let auto_val = c.project.tracks[ti].auto_lane.eval(cur_beat)
+        let auto_target = c.project.tracks[ti].auto_lane.target
+        if auto_val is .Some(av) {
+            match auto_target {
+                .Volume => eff_vol = av * 1.25
+                .Pan => eff_pan = av * 2.0 - 1.0
+                .Drive => {
+                    if eff_fx.amp_enabled { eff_fx.amp_gain = av }
+                }
+                .ReverbMix => eff_fx.reverb_mix = av
+                .FilterCutoff => {}
+            }
+        }
+
+        let pan = std.f32.clamp(eff_pan, -1.0, 1.0)
         let angle = (pan + 1.0) * 0.25 * std.f32.PI
-        let vol = if tr_mute { 0.0 } else { std.f32.clamp(c.project.tracks[ti].volume, 0.0, 2.0) }
+        let vol = if tr_mute { 0.0 } else { std.f32.clamp(eff_vol, 0.0, 2.0) }
         let gl = std.f32.cos(angle) * 1.4142135 * vol
         let gr = std.f32.sin(angle) * 1.4142135 * vol
 
         match c.project.tracks[ti].instrument {
-            .Synth { params } => c.slots[si].synth.render_block(
-                params,
-                mut c.scratch_l.items.slice_mut(0u64, frames),
-                mut c.scratch_r.items.slice_mut(0u64, frames),
-                gl,
-                gr,
-            )
+            .Synth { params } => {
+                if auto_val is .Some(av) && (auto_target == .FilterCutoff || auto_target == .Drive) {
+                    let mod_p = params.clone()
+                    if auto_target == .FilterCutoff {
+                        mod_p.filter_cutoff = 80.0 * std.f32.exp2(av * 7.8)
+                    } else {
+                        mod_p.drive = av
+                    }
+                    c.slots[si].synth.render_block(
+                        mod_p,
+                        mut c.scratch_l.items.slice_mut(0u64, frames),
+                        mut c.scratch_r.items.slice_mut(0u64, frames),
+                        1.0,
+                        1.0,
+                    )
+                } else {
+                    c.slots[si].synth.render_block(
+                        params,
+                        mut c.scratch_l.items.slice_mut(0u64, frames),
+                        mut c.scratch_r.items.slice_mut(0u64, frames),
+                        1.0,
+                        1.0,
+                    )
+                }
+            }
             .Sampler { params } => c.slots[si].sampler.render_block(
                 params,
                 mut c.scratch_l.items.slice_mut(0u64, frames),
                 mut c.scratch_r.items.slice_mut(0u64, frames),
-                gl,
-                gr,
+                1.0,
+                1.0,
             )
-            .Vst { .. } => c.slots[si].synth.render_block(
-                requiem_core.SynthParams.preset_cyber_lead(),
+            .Vst { .. } => {
+                if c.slots[si].kit.has_kit() {
+                    c.slots[si].kit.render_block(
+                        mut c.scratch_l.items.slice_mut(0u64, frames),
+                        mut c.scratch_r.items.slice_mut(0u64, frames),
+                        1.0,
+                        1.0,
+                    )
+                } else {
+                    c.slots[si].synth.render_block(
+                        requiem_core.SynthParams.preset_cyber_lead(),
+                        mut c.scratch_l.items.slice_mut(0u64, frames),
+                        mut c.scratch_r.items.slice_mut(0u64, frames),
+                        1.0,
+                        1.0,
+                    )
+                }
+            }
+        }
+
+        // Run per-track homemade FX rack (CryptAmp, VGM Crusher, Drum Smash, EQ, Tempo Delay, Reverb)
+        if !tr_mute && eff_fx.any_active() {
+            c.slots[si].fx.process_block(
+                eff_fx,
+                bpm,
                 mut c.scratch_l.items.slice_mut(0u64, frames),
                 mut c.scratch_r.items.slice_mut(0u64, frames),
-                gl,
-                gr,
             )
         }
 
         let pk_l: f32 = 0.0
         let pk_r: f32 = 0.0
         for fi in 0..frames {
-            let sl = c.scratch_l[fi]
-            let sr_v = c.scratch_r[fi]
+            let sl = c.scratch_l[fi] * gl
+            let sr_v = c.scratch_r[fi] * gr
             out_l[fi] += sl
             out_r[fi] += sr_v
             let al = std.f32.abs(sl)
@@ -349,18 +413,19 @@ pub fn RenderCore.render_block(mut c: RenderCore, mut out_l: [f32], mut out_r: [
         }
     }
 
-    // Mix Browser audition sampler
     c.preview_sampler.render_block(c.preview_params, mut out_l, mut out_r, 0.90, 0.90)
 
-    // Master volume + smooth soft-clip limiter + master meters
+    // Master bus soft-clip limiter + stereo peaks + momentary LUFS estimate
     let mv = std.f32.clamp(c.project.master_volume, 0.0, 1.5)
     let mpk_l: f32 = 0.0
     let mpk_r: f32 = 0.0
+    let sq_sum: f32 = 0.0
     for fi in 0..frames {
         let l = std.f32.tanh(out_l[fi] * mv * 0.85) * 0.96
         let r = std.f32.tanh(out_r[fi] * mv * 0.85) * 0.96
         out_l[fi] = l
         out_r[fi] = r
+        sq_sum += l * l + r * r
         let al = std.f32.abs(l)
         let ar = std.f32.abs(r)
         if al > mpk_l { mpk_l = al }
@@ -368,6 +433,13 @@ pub fn RenderCore.render_block(mut c: RenderCore, mut out_l: [f32], mut out_r: [
     }
     c.master_peak_l = std.f32.max(mpk_l, c.master_peak_l * 0.82)
     c.master_peak_r = std.f32.max(mpk_r, c.master_peak_r * 0.82)
+    let mean_sq = sq_sum / std.f32.max((frames * 2u64).to_f32(), 1.0)
+    c.lufs_energy_sq = c.lufs_energy_sq * 0.88 + mean_sq * 0.12
+    c.master_lufs = if c.lufs_energy_sq > 0.000001 {
+        std.f32.clamp(10.0 * std.f32.log10(c.lufs_energy_sq) - 0.691, -60.0, 0.0)
+    } else {
+        -60.0
+    }
 }
 
 /// Encode stereo float buffers [-1, 1] into a standard 16-bit PCM stereo RIFF WAVE file.
@@ -381,22 +453,20 @@ pub fn encode_wav_pcm16(left: [f32], right: [f32], sample_rate: u32) -> Vec<u8> 
     out.push_str("WAVE")
     out.push_str("fmt ")
     out.push_u32_le(16u32)
-    out.push_u16_le(1u16)          // PCM
-    out.push_u16_le(2u16)          // Stereo
+    out.push_u16_le(1u16)
+    out.push_u16_le(2u16)
     out.push_u32_le(sample_rate)
     out.push_u32_le(sample_rate * 4u32)
-    out.push_u16_le(4u16)          // Block align
-    out.push_u16_le(16u16)         // Bits per sample
+    out.push_u16_le(4u16)
+    out.push_u16_le(16u16)
     out.push_str("data")
     out.push_u32_le(data_bytes)
 
     for i in 0..frames {
         let l = std.f32.clamp(left[i], -1.0, 1.0)
         let r = std.f32.clamp(right[i], -1.0, 1.0)
-        let li = std.f32.round(l * 32767.0).to_i16()
-        let ri = std.f32.round(r * 32767.0).to_i16()
-        out.push_u16_le(li.to_u16())
-        out.push_u16_le(ri.to_u16())
+        out.push_u16_le(std.f32.round(l * 32767.0).to_i16().to_u16())
+        out.push_u16_le(std.f32.round(r * 32767.0).to_i16().to_u16())
     }
     std.bytes.Bytes.into_vec(move out)
 }
@@ -433,4 +503,29 @@ pub fn render_project_to_wav(
 
     let wav = encode_wav_pcm16(left.view_of(), right.view_of(), sample_rate)
     std.sys.Fs.write(path, wav)?
+}
+
+/// Multi-Track Stem Export: renders `00_Master.wav` plus one isolated stereo WAV per unmuted track into `out_dir`.
+pub fn export_project_stems(
+    project: requiem_core.Project,
+    sample_rate: u32,
+    max_seconds: f64,
+    out_dir: str,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(out_dir)?
+    render_project_to_wav(project, sample_rate, max_seconds, std.path.join(out_dir, "00_Master.wav"))?
+    let exported: u64 = 1u64
+    for ti in 0..project.tracks.len() {
+        if project.tracks[ti].mute { continue }
+        let solo_proj = project.clone()
+        for j in 0..solo_proj.tracks.len() {
+            solo_proj.tracks[j].mute = j != ti
+            solo_proj.tracks[j].solo = false
+        }
+        let clean = solo_proj.tracks[ti].name.replace(" ", "_").replace("/", "_")
+        let fname = "${ti + 1u64}_${clean}.wav"
+        render_project_to_wav(solo_proj, sample_rate, max_seconds, std.path.join(out_dir, fname))?
+        exported += 1u64
+    }
+    exported
 }

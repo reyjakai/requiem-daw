@@ -69,11 +69,13 @@ pub fn draw_header(s: DawState, mut v: ui.View<Msg>) {
             v.button_styled("m_add", "Add", if s.open_menu == .Add { menu_act_st } else { menu_st }, .SetMenu { menu: .Add })
             v.button_styled("m_view", "View", if s.open_menu == .View { menu_act_st } else { menu_st }, .SetMenu { menu: .View })
 
-            // Transport Cluster
+            // Transport Cluster (Play, Stop, Loop, Record, Typing Piano)
             v.row("transport", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
                 draw_transport_play_btn(mut v, s.core.playing, .TogglePlay)
                 draw_transport_stop_btn(mut v, .StopRewind)
                 draw_transport_loop_btn(mut v, s.core.project.loop_enabled, .ToggleLoop)
+                draw_pill(mut v, "tr_rec", "REC", s.recording, c_crimson_hi(), .ToggleRecord)
+                draw_pill(mut v, "tr_keys", "Keys", s.typing_piano, c_amber(), .ToggleTypingPiano)
             }
 
             // Bars & BPM Steppers
@@ -128,31 +130,35 @@ pub fn draw_open_menu(s: DawState, mut v: ui.View<Msg>) {
     v.row("menu_strip", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, gap: 6.0, style: strip_st }) { mut v =>
         match s.open_menu {
             .File => {
-                draw_pill(mut v, "f_new", "New Project", false, c_crimson(), .NewProject)
-                draw_pill(mut v, "f_open", "Open Project / FLP / MIDI...", false, c_crimson(), .OpenFile)
-                draw_pill(mut v, "f_save", "Save Project (.requiem.json)...", false, c_crimson(), .SaveProject)
-                draw_pill(mut v, "f_flp", "Import FL Studio (.flp)...", false, c_crimson(), .ImportFlp)
-                draw_pill(mut v, "f_mid", "Export MIDI (.mid)...", false, c_crimson(), .ExportMidi)
-                draw_pill(mut v, "f_wav", "Export Stereo WAV (.wav)...", true, c_crimson(), .ExportWav)
-                draw_pill(mut v, "f_cyber", "Load Cyberspace Demo", false, c_crimson(), .LoadCyberspace)
-                draw_pill(mut v, "f_close", "Close", false, c_crimson(), .SetMenu { menu: .None })
+                draw_pill(mut v, "f_new", "New", false, c_crimson(), .NewProject)
+                draw_pill(mut v, "f_open", "Open / FLP / MIDI...", false, c_crimson(), .OpenFile)
+                draw_pill(mut v, "f_save", "Save Project...", false, c_crimson(), .SaveProject)
+                draw_pill(mut v, "f_mid", "Export MIDI...", false, c_crimson(), .ExportMidi)
+                draw_pill(mut v, "f_wav", "Export WAV...", true, c_crimson(), .ExportWav)
+                draw_pill(mut v, "f_stems", "Export Stems...", false, c_amber(), .ExportStems)
+                draw_pill(mut v, "f_boss", "Boss Metal Demo", false, c_crimson(), .LoadBossMetal)
+                draw_pill(mut v, "f_cyber", "Cyberspace Demo", false, c_crimson(), .LoadCyberspace)
+                draw_pill(mut v, "f_close", "x", false, c_crimson(), .SetMenu { menu: .None })
             }
             .Add => {
-                draw_pill(mut v, "a_synth", "+ RequiemSynth Track", false, c_crimson(), .AddSynthTrack { preset_idx: 0u64 })
-                draw_pill(mut v, "a_bass", "+ Cyber Bass Track", false, c_crimson(), .AddSynthTrack { preset_idx: 1u64 })
-                draw_pill(mut v, "a_pad", "+ Nocturne Pad Track", false, c_crimson(), .AddSynthTrack { preset_idx: 5u64 })
-                draw_pill(mut v, "a_bell", "+ Cathedral Bell Track", false, c_crimson(), .AddSynthTrack { preset_idx: 7u64 })
-                draw_pill(mut v, "a_kick", "+ Dance Kick", false, c_crimson(), .AddDrumTrack { drum: .DanceKick })
-                draw_pill(mut v, "a_snare", "+ Punch Snare", false, c_crimson(), .AddDrumTrack { drum: .PunchSnare })
-                draw_pill(mut v, "a_hat", "+ Closed Hat", false, c_crimson(), .AddDrumTrack { drum: .ClosedHat })
-                draw_pill(mut v, "a_vst", "+ VST2/VST3 Track", false, c_crimson(), .AddVstTrack)
+                draw_pill(mut v, "a_chug", "+ Metal Chug", false, c_crimson(), .AddSynthTrack { preset_idx: 2u64 })
+                draw_pill(mut v, "a_org", "+ Boss Organ", false, c_crimson(), .AddSynthTrack { preset_idx: 3u64 })
+                draw_pill(mut v, "a_shred", "+ Shred Lead", false, c_crimson(), .AddSynthTrack { preset_idx: 4u64 })
+                draw_pill(mut v, "a_8bit", "+ 8-Bit Pulse", false, c_crimson(), .AddSynthTrack { preset_idx: 5u64 })
+                draw_pill(mut v, "a_mk", "+ Metal Kick", false, c_crimson(), .AddDrumTrack { drum: .MetalKick })
+                draw_pill(mut v, "a_ms", "+ Metal Snare", false, c_crimson(), .AddDrumTrack { drum: .MetalSnare })
+                draw_pill(mut v, "a_ch", "+ China Cymbal", false, c_crimson(), .AddDrumTrack { drum: .ChinaCymbal })
+                draw_pill(mut v, "a_vst", "+ VST / Kit", false, c_crimson(), .AddVstTrack)
             }
             .View => {
-                draw_pill(mut v, "v_br", "Toggle Browser", s.show_browser, c_crimson(), .ToggleBrowser)
-                draw_pill(mut v, "v_pl", "Toggle Playlist", s.show_playlist, c_crimson(), .TogglePlaylist)
-                draw_pill(mut v, "v_mx", "Toggle Mixer", s.show_mixer, c_crimson(), .ToggleMixer)
-                draw_pill(mut v, "v_in", "Toggle Inspector", s.show_inspector, c_crimson(), .ToggleInspector)
-                draw_pill(mut v, "v_rk", "Toggle Synth Rack", s.show_synth_rack, c_crimson(), .ToggleSynthRack)
+                draw_pill(mut v, "v_br", "Browser", s.show_browser, c_crimson(), .ToggleBrowser)
+                draw_pill(mut v, "v_pl", "Playlist", s.show_playlist, c_crimson(), .TogglePlaylist)
+                draw_pill(mut v, "v_au", "Automation", s.show_automation, c_crimson(), .ToggleAutomation)
+                draw_pill(mut v, "v_mx", "Mixer", s.show_mixer, c_crimson(), .ToggleMixer)
+                draw_pill(mut v, "v_in", "Inspector", s.show_inspector, c_crimson(), .ToggleInspector)
+                draw_pill(mut v, "v_rk", "Synth Rack", s.show_synth_rack, c_crimson(), .ToggleSynthRack)
+                draw_pill(mut v, "v_un", "Undo", false, c_crimson(), .Undo)
+                draw_pill(mut v, "v_re", "Redo", false, c_crimson(), .Redo)
             }
             .None => {}
         }
@@ -337,6 +343,18 @@ pub fn draw_tracks_column(s: DawState, mut v: ui.View<Msg>) {
                                 }
                                 .Sampler { .. } => {}
                             }
+                            let fx_on = tr.fx.any_active()
+                            let fx_st = v.style(ui.Style {
+                                bg: .Some(if fx_on { c_amber_bg() } else { c_raised() }),
+                                hover_bg: .Some(c_hover()),
+                                border: .Some(if fx_on { c_amber() } else { c_border() }),
+                                border_w: 1.0,
+                                color: .Some(if fx_on { c_amber() } else { c_text_dim() }),
+                                font: f_micro(),
+                                pad: ui.Insets { left: 4.0, top: 2.0, right: 4.0, bottom: 2.0 },
+                                radius: 3.0,
+                            })
+                            v.button_styled("fx", "FX", fx_st, .OpenTrackFx { idx: ti })
                             v.button_styled("m", "M", m_st, .ToggleMute { idx: ti })
                             v.button_styled("s", "S", s_st, .ToggleSolo { idx: ti })
                             v.button_styled("x", "x", x_st, .DeleteTrack { idx: ti })
@@ -411,6 +429,18 @@ priv fn draw_param_row(mut v: ui.View<Msg>, key: str, label: str, val_str: str, 
     }
 }
 
+priv fn draw_fx_row(mut v: ui.View<Msg>, key: str, label: str, val_str: str, norm: f32, accent: ui.Color, param: FxParamId) {
+    let lbl_st = v.style(ui.Style { color: .Some(c_text_sec()), font: f_micro() })
+    let val_st = v.style(ui.Style { color: .Some(c_text_dim()), font: f_micro_mono() })
+    v.row(key, ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
+        v.text("l", label, lbl_st)
+        v.row("r", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+            draw_h_slider(mut v, "sl", 96.0, norm, accent) { vn => Msg.SetFxParam { param, norm: vn } }
+            v.text("v", val_str, val_st)
+        }
+    }
+}
+
 pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
     let col_st = v.style(ui.Style {
         bg: .Some(c_base()),
@@ -428,8 +458,76 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
             v.text("no_tr", "No track selected", dim_st)
         } else {
             let tr = s.core.project.tracks[s.selected_track]
-            v.text("insp_tr", tr.name, hdr_st)
+            v.row("insp_top", ui.Box { align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
+                v.text("insp_tr", tr.name, hdr_st)
+                v.row("insp_tabs", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+                    draw_pill(mut v, "tab_inst", "Inst", s.inspector_tab == .Instrument, c_crimson(), .SetInspectorTab { tab: .Instrument })
+                    draw_pill(mut v, "tab_fx", "FX Rack", s.inspector_tab == .FxRack, c_amber(), .SetInspectorTab { tab: .FxRack })
+                }
+            }
 
+            if s.inspector_tab == .FxRack {
+                let fx = tr.fx
+                v.scroll("fx_scroll", ui.Box { w: .Fill, h: .Fill, gap: 7.0 }) { mut v =>
+                    v.text("fx_p_lbl", "HOMEMADE FX PRESETS", sec_st)
+                    v.row("fx_p1", ui.Box { gap: 4.0 }) { mut v =>
+                        draw_pill(mut v, "fp_mr", "Metal Amp", false, c_crimson(), .ApplyFxPreset { kind: .MetalRhythm })
+                        draw_pill(mut v, "fp_sh", "Shred", false, c_crimson(), .ApplyFxPreset { kind: .LeadShred })
+                        draw_pill(mut v, "fp_8b", "8-Bit", false, c_amber(), .ApplyFxPreset { kind: .BitCrusher8 })
+                    }
+                    v.row("fx_p2", ui.Box { gap: 4.0 }) { mut v =>
+                        draw_pill(mut v, "fp_dr", "Metal Drums", false, c_emerald(), .ApplyFxPreset { kind: .MetalDrumBus })
+                        draw_pill(mut v, "fp_by", "Bypass All", false, c_crimson(), .ApplyFxPreset { kind: .BypassAll })
+                    }
+
+                    // 1. CryptAmp Metal High-Gain Amp + 4x12 Cab
+                    v.row("amp_h", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.text("t", "CRYPT AMP (METAL + 4x12)", sec_st)
+                        draw_pill(mut v, "amp_on", if fx.amp_enabled { "ON" } else { "OFF" }, fx.amp_enabled, c_crimson_hi(), .ToggleFx { which: .Amp })
+                    }
+                    draw_fx_row(mut v, "fx_ag", "Gain", fmt_f2(fx.amp_gain), fx.amp_gain, c_crimson_hi(), .AmpGain)
+                    draw_fx_row(mut v, "fx_ab", "Bass", fmt_f2(fx.amp_bass), (fx.amp_bass + 1.0) * 0.5, c_amber(), .AmpBass)
+                    draw_fx_row(mut v, "fx_am", "Mid Scoop", fmt_f2(fx.amp_mid), (fx.amp_mid + 1.0) * 0.5, c_amber(), .AmpMid)
+                    draw_fx_row(mut v, "fx_at", "Treble", fmt_f2(fx.amp_treble), (fx.amp_treble + 1.0) * 0.5, c_amber(), .AmpTreble)
+                    draw_fx_row(mut v, "fx_gt", "Noise Gate", fmt_f2(fx.amp_gate), fx.amp_gate, c_emerald(), .AmpGate)
+                    draw_pill(mut v, "amp_cab", if fx.amp_cab { "4x12 Metal Cab: ON" } else { "4x12 Metal Cab: OFF" }, fx.amp_cab, c_crimson(), .ToggleFx { which: .AmpCab })
+
+                    // 2. VGM Crusher
+                    v.row("cr_h", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.text("t", "VGM CRUSHER (RETRO 8-BIT)", sec_st)
+                        draw_pill(mut v, "cr_on", if fx.crush_enabled { "ON" } else { "OFF" }, fx.crush_enabled, c_amber(), .ToggleFx { which: .Crush })
+                    }
+                    draw_fx_row(mut v, "fx_cb", "Bit Depth", "${fx.crush_bits.to_u64()}b", (fx.crush_bits - 3.0) / 13.0, c_amber(), .CrushBits)
+                    draw_fx_row(mut v, "fx_cd", "Downsample", "${fx.crush_downsample.to_u64()}x", (fx.crush_downsample - 1.0) / 23.0, c_amber(), .CrushDownsample)
+                    draw_fx_row(mut v, "fx_cm", "Crush Mix", fmt_f2(fx.crush_mix), fx.crush_mix, c_amber(), .CrushMix)
+
+                    // 3. Drum Smash (Transient + Bus Comp + Room)
+                    v.row("ds_h", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.text("t", "DRUM SMASH (TRANSIENT/BUS)", sec_st)
+                        draw_pill(mut v, "ds_on", if fx.drum_fx_enabled { "ON" } else { "OFF" }, fx.drum_fx_enabled, c_emerald(), .ToggleFx { which: .DrumFx })
+                    }
+                    draw_fx_row(mut v, "fx_dp", "Attack Punch", fmt_f2(fx.drum_punch), fx.drum_punch, c_emerald(), .DrumPunch)
+                    draw_fx_row(mut v, "fx_ds", "Bus Smash", fmt_f2(fx.drum_smash), fx.drum_smash, c_crimson_hi(), .DrumSmash)
+                    draw_fx_row(mut v, "fx_dr", "Metal Room", fmt_f2(fx.drum_room), fx.drum_room, c_amber(), .DrumRoom)
+
+                    // 4. 3-Band EQ
+                    v.text("eq_h", "3-BAND STUDIO EQ", sec_st)
+                    draw_fx_row(mut v, "fx_el", "Low dB", fmt_f1(fx.eq_low_db), (fx.eq_low_db + 12.0) / 24.0, c_text_pri(), .EqLow)
+                    draw_fx_row(mut v, "fx_em", "Mid dB", fmt_f1(fx.eq_mid_db), (fx.eq_mid_db + 12.0) / 24.0, c_text_pri(), .EqMid)
+                    draw_fx_row(mut v, "fx_eh", "High dB", fmt_f1(fx.eq_high_db), (fx.eq_high_db + 12.0) / 24.0, c_text_pri(), .EqHigh)
+
+                    // 5. Tempo-Synced Stereo Ping-Pong Delay + Gothic Hall Reverb
+                    let div_lbl = match fx.delay_div { 0u8 => "1/8", 1u8 => "3/16.", 2u8 => "1/4", _ => "1/2" }
+                    v.row("dl_h", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.text("t", "PING-PONG DELAY & REVERB", sec_st)
+                        draw_pill(mut v, "dl_div", "Sync: ${div_lbl}", false, c_crimson(), .ToggleFx { which: .DelayDivCycle })
+                    }
+                    draw_fx_row(mut v, "fx_dm", "Delay Mix", fmt_f2(fx.delay_mix), fx.delay_mix, c_amber(), .DelayMix)
+                    draw_fx_row(mut v, "fx_df", "Feedback", fmt_f2(fx.delay_feedback), fx.delay_feedback / 0.84, c_amber(), .DelayFeedback)
+                    draw_fx_row(mut v, "fx_rm", "Hall Reverb", fmt_f2(fx.reverb_mix), fx.reverb_mix, c_emerald(), .ReverbMix)
+                    draw_fx_row(mut v, "fx_rs", "Hall Size", fmt_f2(fx.reverb_size), (fx.reverb_size - 0.2) / 0.8, c_emerald(), .ReverbSize)
+                }
+            } else {
             v.scroll("insp_scroll", ui.Box { w: .Fill, h: .Fill, gap: 7.0 }) { mut v =>
                 match tr.instrument {
                     .Synth { params } => {
@@ -530,8 +628,10 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                             v.text("vst_er2", "Binary could not be loaded — using fallback synth.", dim_st)
                         }
                         draw_pill(mut v, "vst_browse", "Browse VST2 / VST3...", false, c_crimson(), .BrowseTrackVst)
+                        draw_pill(mut v, "vst_kit", "Load Portable .prismkit...", false, c_emerald(), .LoadTrackKitDialog)
                     }
                 }
+            }
             }
         }
     }
@@ -623,6 +723,18 @@ pub fn draw_mixer(s: DawState, mut v: ui.View<Msg>) {
                                 pad: ui.Insets { left: 6.0, top: 1.5, right: 6.0, bottom: 1.5 },
                                 radius: 3.0,
                             })
+                            let fx_on = tr.fx.any_active()
+                            let fx_st = v.style(ui.Style {
+                                bg: .Some(if fx_on { c_amber_bg() } else { c_raised() }),
+                                hover_bg: .Some(c_hover()),
+                                border: .Some(if fx_on { c_amber() } else { c_border() }),
+                                border_w: 1.0,
+                                color: .Some(if fx_on { c_amber() } else { c_text_dim() }),
+                                font: f_micro(),
+                                pad: ui.Insets { left: 4.0, top: 2.0, right: 4.0, bottom: 2.0 },
+                                radius: 3.0,
+                            })
+                            v.button_styled("fx", "FX", fx_st, .OpenTrackFx { idx: ti })
                             v.button_styled("m", "M", m_st, .ToggleMute { idx: ti })
                             v.button_styled("s", "S", s_st, .ToggleSolo { idx: ti })
                         }
@@ -661,7 +773,7 @@ pub fn draw_mixer(s: DawState, mut v: ui.View<Msg>) {
                     draw_vu_meter(mut v, "mvu", 16.0, 68.0, s.core.master_peak_l, s.core.master_peak_r)
                 }
                 v.text("mdb", fmt_db(s.core.project.master_volume), db_st)
-                v.text("mlim", "* LIMIT", lim_st)
+                v.text("mlufs", "${fmt_f1(s.core.master_lufs)} LUFS", lim_st)
             }
         }
     }

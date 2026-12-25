@@ -37,8 +37,13 @@ pub struct PlaylistClip {
     pub length_beats: f64
 }
 
+// ============================================================================
+// 20 Built-in Procedural Drum & VGM/Metal SFX Voices
+// ============================================================================
+
 @derive(Copy, Eq)
 pub enum BuiltinDrum {
+    // Electronic / VGM
     DanceKick
     Sub808Kick
     AcousticKick
@@ -47,10 +52,31 @@ pub enum BuiltinDrum {
     Clap909
     ClosedHat
     OpenHat
+    // Metal Drum Kit
+    MetalKick
+    MetalSnare
+    RackTom
+    FloorTom
+    CrashCymbal
+    ChinaCymbal
+    RideBell
+    // Retro Chiptune & VGM SFX
+    ChipKick
+    ChipSnare
+    ChipHat
+    LaserZapper
+    BossImpact
 }
 
 pub fn BuiltinDrum.all() -> Vec<BuiltinDrum> {
     [
+        BuiltinDrum.MetalKick,
+        BuiltinDrum.MetalSnare,
+        BuiltinDrum.RackTom,
+        BuiltinDrum.FloorTom,
+        BuiltinDrum.CrashCymbal,
+        BuiltinDrum.ChinaCymbal,
+        BuiltinDrum.RideBell,
         BuiltinDrum.DanceKick,
         BuiltinDrum.Sub808Kick,
         BuiltinDrum.AcousticKick,
@@ -59,6 +85,11 @@ pub fn BuiltinDrum.all() -> Vec<BuiltinDrum> {
         BuiltinDrum.Clap909,
         BuiltinDrum.ClosedHat,
         BuiltinDrum.OpenHat,
+        BuiltinDrum.ChipKick,
+        BuiltinDrum.ChipSnare,
+        BuiltinDrum.ChipHat,
+        BuiltinDrum.LaserZapper,
+        BuiltinDrum.BossImpact,
     ]
 }
 
@@ -72,31 +103,41 @@ pub fn BuiltinDrum.label(d: BuiltinDrum) -> str {
         .Clap909 => "909 Clap"
         .ClosedHat => "Closed Hat"
         .OpenHat => "Open Hat"
+        .MetalKick => "Metal Trigger Kick"
+        .MetalSnare => "Metal Gunshot Snare"
+        .RackTom => "Metal Rack Tom"
+        .FloorTom => "Metal Floor Tom"
+        .CrashCymbal => "Metal Crash Cymbal"
+        .ChinaCymbal => "Trash China Cymbal"
+        .RideBell => "Heavy Ride Bell"
+        .ChipKick => "8-Bit NES Kick"
+        .ChipSnare => "8-Bit Noise Snare"
+        .ChipHat => "8-Bit Crisp Hat"
+        .LaserZapper => "VGM Laser SFX"
+        .BossImpact => "Boss Sub Impact"
     }
 }
 
 pub fn BuiltinDrum.from_key(s: str) -> BuiltinDrum {
-    if s == "Sub808Kick" || s == "808 Sub Kick" || s == "Kick808" {
-        return .Sub808Kick
-    }
-    if s == "AcousticKick" || s == "Acoustic Kick" || s == "KickAcoustic" {
-        return .AcousticKick
-    }
-    if s == "PunchSnare" || s == "Punch Snare" || s == "Snare" {
-        return .PunchSnare
-    }
-    if s == "ElectroSnare" || s == "Tight Electro Snare" || s == "TightSnare" {
-        return .ElectroSnare
-    }
-    if s == "Clap909" || s == "909 Clap" || s == "Clap" || s == "ClapSnare" {
-        return .Clap909
-    }
-    if s == "ClosedHat" || s == "Closed Hat" || s == "HiHatClosed" || s == "HatClosed" {
-        return .ClosedHat
-    }
-    if s == "OpenHat" || s == "Open Hat" || s == "HiHatOpen" || s == "HatOpen" {
-        return .OpenHat
-    }
+    if s == "Sub808Kick" || s == "808 Sub Kick" || s == "Kick808" { return .Sub808Kick }
+    if s == "AcousticKick" || s == "Acoustic Kick" || s == "KickAcoustic" { return .AcousticKick }
+    if s == "PunchSnare" || s == "Punch Snare" || s == "Snare" { return .PunchSnare }
+    if s == "ElectroSnare" || s == "Tight Electro Snare" || s == "TightSnare" { return .ElectroSnare }
+    if s == "Clap909" || s == "909 Clap" || s == "Clap" || s == "ClapSnare" { return .Clap909 }
+    if s == "ClosedHat" || s == "Closed Hat" || s == "HiHatClosed" || s == "HatClosed" { return .ClosedHat }
+    if s == "OpenHat" || s == "Open Hat" || s == "HiHatOpen" || s == "HatOpen" { return .OpenHat }
+    if s == "MetalKick" || s == "Metal Trigger Kick" { return .MetalKick }
+    if s == "MetalSnare" || s == "Metal Gunshot Snare" { return .MetalSnare }
+    if s == "RackTom" || s == "Metal Rack Tom" { return .RackTom }
+    if s == "FloorTom" || s == "Metal Floor Tom" { return .FloorTom }
+    if s == "CrashCymbal" || s == "Metal Crash Cymbal" { return .CrashCymbal }
+    if s == "ChinaCymbal" || s == "Trash China Cymbal" { return .ChinaCymbal }
+    if s == "RideBell" || s == "Heavy Ride Bell" { return .RideBell }
+    if s == "ChipKick" || s == "8-Bit NES Kick" { return .ChipKick }
+    if s == "ChipSnare" || s == "8-Bit Noise Snare" { return .ChipSnare }
+    if s == "ChipHat" || s == "8-Bit Crisp Hat" { return .ChipHat }
+    if s == "LaserZapper" || s == "VGM Laser SFX" { return .LaserZapper }
+    if s == "BossImpact" || s == "Boss Sub Impact" { return .BossImpact }
     .DanceKick
 }
 
@@ -110,8 +151,24 @@ pub fn BuiltinDrum.to_key(d: BuiltinDrum) -> str {
         .Clap909 => "Clap909"
         .ClosedHat => "ClosedHat"
         .OpenHat => "OpenHat"
+        .MetalKick => "MetalKick"
+        .MetalSnare => "MetalSnare"
+        .RackTom => "RackTom"
+        .FloorTom => "FloorTom"
+        .CrashCymbal => "CrashCymbal"
+        .ChinaCymbal => "ChinaCymbal"
+        .RideBell => "RideBell"
+        .ChipKick => "ChipKick"
+        .ChipSnare => "ChipSnare"
+        .ChipHat => "ChipHat"
+        .LaserZapper => "LaserZapper"
+        .BossImpact => "BossImpact"
     }
 }
+
+// ============================================================================
+// 64-Partial Harmor-Inspired Additive Synth + 14 VGM & Metal Presets
+// ============================================================================
 
 pub struct SynthParams {
     pub preset_name: str = "Requiem Lead"
@@ -149,9 +206,6 @@ pub fn SynthParams.preset_cyber_lead() -> SynthParams {
         timbre_morph: 0.72,
         even_odd: -0.26,
         harmonic_slope: 1.12,
-        resynth_profile: .None,
-        resynth_mix: 0.0,
-        resynth_source: .None,
         prism: 0.0,
         harmonizer: 0.0,
         pluck: 0.0,
@@ -181,9 +235,6 @@ pub fn SynthParams.preset_cyber_bass() -> SynthParams {
         timbre_morph: 0.22,
         even_odd: -0.18,
         harmonic_slope: 1.02,
-        resynth_profile: .None,
-        resynth_mix: 0.0,
-        resynth_source: .None,
         prism: 0.0,
         harmonizer: 0.04,
         pluck: 0.14,
@@ -207,9 +258,7 @@ pub fn SynthParams.preset_cyber_bass() -> SynthParams {
     }
 }
 
-pub fn SynthParams.preset_requiem_lead() -> SynthParams {
-    SynthParams {}
-}
+pub fn SynthParams.preset_requiem_lead() -> SynthParams { SynthParams {} }
 
 pub fn SynthParams.preset_punch_bass() -> SynthParams {
     SynthParams {
@@ -217,9 +266,6 @@ pub fn SynthParams.preset_punch_bass() -> SynthParams {
         timbre_morph: 0.28,
         even_odd: -0.25,
         harmonic_slope: 1.05,
-        resynth_profile: .None,
-        resynth_mix: 0.0,
-        resynth_source: .None,
         prism: 0.0,
         harmonizer: 0.10,
         pluck: 0.35,
@@ -249,9 +295,6 @@ pub fn SynthParams.preset_electric_piano() -> SynthParams {
         timbre_morph: 0.55,
         even_odd: 0.15,
         harmonic_slope: 1.75,
-        resynth_profile: .None,
-        resynth_mix: 0.0,
-        resynth_source: .None,
         prism: 0.14,
         harmonizer: 0.05,
         pluck: 0.62,
@@ -281,9 +324,6 @@ pub fn SynthParams.preset_nocturne_pad() -> SynthParams {
         timbre_morph: 0.35,
         even_odd: 0.0,
         harmonic_slope: 1.15,
-        resynth_profile: .None,
-        resynth_mix: 0.0,
-        resynth_source: .None,
         prism: 0.10,
         harmonizer: 0.38,
         pluck: 0.08,
@@ -313,9 +353,6 @@ pub fn SynthParams.preset_chiptune_square() -> SynthParams {
         timbre_morph: 1.0,
         even_odd: -1.0,
         harmonic_slope: 0.95,
-        resynth_profile: .None,
-        resynth_mix: 0.0,
-        resynth_source: .None,
         prism: 0.0,
         harmonizer: 0.0,
         pluck: 0.10,
@@ -345,9 +382,6 @@ pub fn SynthParams.preset_cathedral_bell() -> SynthParams {
         timbre_morph: 0.45,
         even_odd: 0.25,
         harmonic_slope: 1.25,
-        resynth_profile: .None,
-        resynth_mix: 0.0,
-        resynth_source: .None,
         prism: 0.58,
         harmonizer: 0.32,
         pluck: 0.78,
@@ -371,10 +405,196 @@ pub fn SynthParams.preset_cathedral_bell() -> SynthParams {
     }
 }
 
+/// Castlevania / gothic pipe organ with cathedral shimmer.
+pub fn SynthParams.preset_boss_organ() -> SynthParams {
+    SynthParams {
+        preset_name: "Boss Organ",
+        timbre_morph: 0.42,
+        even_odd: 0.32,
+        harmonic_slope: 0.88,
+        prism: 0.03,
+        harmonizer: 0.65,
+        pluck: 0.0,
+        filter_cutoff: 5200.0,
+        filter_resonance: 0.20,
+        filter_env_amt: 0.35,
+        filter_decay: 0.30,
+        phaser_mix: 0.10,
+        phaser_rate: 0.25,
+        phaser_width: 2.5,
+        unison_voices: 3u8,
+        unison_detune: 8.5,
+        unison_pan: 0.68,
+        attack: 0.012,
+        decay: 0.12,
+        sustain: 0.94,
+        release: 0.34,
+        drive: 0.18,
+        chorus_mix: 0.28,
+        reverb_mix: 0.46,
+    }
+}
+
+/// Aggressive palm-muted rhythm synth designed to slam into CryptAmp!
+pub fn SynthParams.preset_metal_chug() -> SynthParams {
+    SynthParams {
+        preset_name: "Metal Chug Synth",
+        timbre_morph: 0.18,
+        even_odd: -0.15,
+        harmonic_slope: 0.82,
+        prism: 0.0,
+        harmonizer: 0.14,
+        pluck: 0.52,
+        filter_cutoff: 2400.0,
+        filter_resonance: 0.32,
+        filter_env_amt: 2.4,
+        filter_decay: 0.11,
+        phaser_mix: 0.0,
+        phaser_rate: 0.30,
+        phaser_width: 2.0,
+        unison_voices: 3u8,
+        unison_detune: 11.0,
+        unison_pan: 0.85,
+        attack: 0.002,
+        decay: 0.16,
+        sustain: 0.62,
+        release: 0.045,
+        drive: 0.55,
+        chorus_mix: 0.04,
+        reverb_mix: 0.04,
+    }
+}
+
+/// Authentic 25% pulse NES / Famicom VGM lead.
+pub fn SynthParams.preset_8bit_pulse() -> SynthParams {
+    SynthParams {
+        preset_name: "8-Bit Pulse Lead",
+        timbre_morph: 0.88,
+        even_odd: -0.45,
+        harmonic_slope: 0.78,
+        prism: 0.0,
+        harmonizer: 0.0,
+        pluck: 0.18,
+        filter_cutoff: 14000.0,
+        filter_resonance: 0.08,
+        filter_env_amt: 0.0,
+        filter_decay: 0.15,
+        phaser_mix: 0.0,
+        phaser_rate: 0.50,
+        phaser_width: 2.0,
+        unison_voices: 1u8,
+        unison_detune: 0.0,
+        unison_pan: 0.0,
+        attack: 0.002,
+        decay: 0.14,
+        sustain: 0.72,
+        release: 0.04,
+        drive: 0.18,
+        chorus_mix: 0.0,
+        reverb_mix: 0.06,
+    }
+}
+
+/// Sega Genesis / 16-bit boss-battle FM-style metallic brass.
+pub fn SynthParams.preset_fm_brass() -> SynthParams {
+    SynthParams {
+        preset_name: "FM Synth Brass",
+        timbre_morph: 0.25,
+        even_odd: 0.12,
+        harmonic_slope: 0.85,
+        prism: 0.12,
+        harmonizer: 0.28,
+        pluck: 0.22,
+        filter_cutoff: 1650.0,
+        filter_resonance: 0.42,
+        filter_env_amt: 3.1,
+        filter_decay: 0.22,
+        phaser_mix: 0.08,
+        phaser_rate: 0.40,
+        phaser_width: 2.2,
+        unison_voices: 3u8,
+        unison_detune: 14.0,
+        unison_pan: 0.60,
+        attack: 0.014,
+        decay: 0.26,
+        sustain: 0.76,
+        release: 0.14,
+        drive: 0.28,
+        chorus_mix: 0.18,
+        reverb_mix: 0.20,
+    }
+}
+
+/// Haunting gothic choir pad for RPG dungeons & boss intros.
+pub fn SynthParams.preset_dark_choir() -> SynthParams {
+    SynthParams {
+        preset_name: "Dark Choir Pad",
+        timbre_morph: 0.58,
+        even_odd: 0.20,
+        harmonic_slope: 1.48,
+        prism: 0.08,
+        harmonizer: 0.48,
+        pluck: 0.0,
+        filter_cutoff: 1850.0,
+        filter_resonance: 0.52,
+        filter_env_amt: 0.85,
+        filter_decay: 0.90,
+        phaser_mix: 0.34,
+        phaser_rate: 0.22,
+        phaser_width: 3.4,
+        unison_voices: 4u8,
+        unison_detune: 20.0,
+        unison_pan: 0.88,
+        attack: 0.26,
+        decay: 0.70,
+        sustain: 0.88,
+        release: 0.85,
+        drive: 0.06,
+        chorus_mix: 0.38,
+        reverb_mix: 0.52,
+    }
+}
+
+/// Screaming high-gain solo shred lead for metal & VGM guitar-synth solos.
+pub fn SynthParams.preset_shred_lead() -> SynthParams {
+    SynthParams {
+        preset_name: "Shred Lead",
+        timbre_morph: 0.36,
+        even_odd: -0.22,
+        harmonic_slope: 0.76,
+        prism: 0.04,
+        harmonizer: 0.20,
+        pluck: 0.12,
+        filter_cutoff: 4400.0,
+        filter_resonance: 0.38,
+        filter_env_amt: 1.6,
+        filter_decay: 0.18,
+        phaser_mix: 0.16,
+        phaser_rate: 0.55,
+        phaser_width: 2.2,
+        unison_voices: 4u8,
+        unison_detune: 17.0,
+        unison_pan: 0.76,
+        attack: 0.004,
+        decay: 0.18,
+        sustain: 0.92,
+        release: 0.11,
+        drive: 0.62,
+        chorus_mix: 0.22,
+        reverb_mix: 0.24,
+    }
+}
+
 pub fn SynthParams.presets() -> Vec<SynthParams> {
     [
         SynthParams.preset_cyber_lead(),
         SynthParams.preset_cyber_bass(),
+        SynthParams.preset_metal_chug(),
+        SynthParams.preset_boss_organ(),
+        SynthParams.preset_shred_lead(),
+        SynthParams.preset_8bit_pulse(),
+        SynthParams.preset_fm_brass(),
+        SynthParams.preset_dark_choir(),
         SynthParams.preset_requiem_lead(),
         SynthParams.preset_punch_bass(),
         SynthParams.preset_electric_piano(),
@@ -383,6 +603,10 @@ pub fn SynthParams.presets() -> Vec<SynthParams> {
         SynthParams.preset_cathedral_bell(),
     ]
 }
+
+// ============================================================================
+// Sampler, VST, Homemade Per-Track FX Rack & Automation
+// ============================================================================
 
 pub struct SamplerParams {
     pub sample_path: Option<str> = Option.None
@@ -413,12 +637,129 @@ pub struct VstPluginParams {
     pub state_bytes: Option<Vec<u8>> = Option.None
 }
 
+/// Homemade Per-Track Studio FX Rack (CryptAmp Metal Amp/Cab, VGM Bitcrusher, Drum Smash, 3-Band EQ, Tempo Delay, Gothic Reverb).
 @derive(Copy)
 pub struct TrackFxParams {
-    pub multiband_punch: f32 = 0.0
-    pub low_punch_db: f32 = 0.0
-    pub high_air_db: f32 = 0.0
+    // 1. CryptAmp (Metal High-Gain Guitar/Bass Amp + 4x12 Cab)
+    pub amp_enabled: bool = false
+    pub amp_gain: f32 = 0.65
+    pub amp_bass: f32 = 0.15
+    pub amp_mid: f32 = -0.25
+    pub amp_treble: f32 = 0.30
+    pub amp_gate: f32 = 0.12
+    pub amp_cab: bool = true
+    // 2. VGM Crusher (Retro Chiptune Bitcrusher & Sample-Rate Decimator)
+    pub crush_enabled: bool = false
+    pub crush_bits: f32 = 8.0
+    pub crush_downsample: f32 = 4.0
+    pub crush_mix: f32 = 0.70
+    // 3. Drum Smash (Metal Drum Transient Puncher + Bus Compressor + Room)
+    pub drum_fx_enabled: bool = false
+    pub drum_punch: f32 = 0.55
+    pub drum_smash: f32 = 0.45
+    pub drum_room: f32 = 0.20
+    // 4. 3-Band Parametric EQ
+    pub eq_low_db: f32 = 0.0
+    pub eq_mid_db: f32 = 0.0
+    pub eq_high_db: f32 = 0.0
+    // 5. Tempo-Synced Stereo Ping-Pong Delay (delay_div: 0=1/8, 1=3/16 dotted, 2=1/4, 3=1/2)
+    pub delay_mix: f32 = 0.0
+    pub delay_div: u8 = 1u8
+    pub delay_feedback: f32 = 0.38
+    // 6. Gothic Hall Reverb
     pub reverb_mix: f32 = 0.0
+    pub reverb_size: f32 = 0.72
+}
+
+pub fn TrackFxParams.any_active(fx: TrackFxParams) -> bool {
+    fx.amp_enabled || fx.crush_enabled || fx.drum_fx_enabled ||
+    std.f32.abs(fx.eq_low_db) > 0.1 || std.f32.abs(fx.eq_mid_db) > 0.1 || std.f32.abs(fx.eq_high_db) > 0.1 ||
+    fx.delay_mix > 0.005 || fx.reverb_mix > 0.005
+}
+
+@derive(Copy, Eq)
+pub enum AutoTarget {
+    Volume
+    Pan
+    FilterCutoff
+    Drive
+    ReverbMix
+}
+
+pub fn AutoTarget.label(t: AutoTarget) -> str {
+    match t {
+        .Volume => "Volume"
+        .Pan => "Pan"
+        .FilterCutoff => "Filter Cutoff"
+        .Drive => "Drive / Amp"
+        .ReverbMix => "Reverb Mix"
+    }
+}
+
+pub fn AutoTarget.next(t: AutoTarget) -> AutoTarget {
+    match t {
+        .Volume => .FilterCutoff
+        .FilterCutoff => .Drive
+        .Drive => .ReverbMix
+        .ReverbMix => .Pan
+        .Pan => .Volume
+    }
+}
+
+@derive(Copy)
+pub struct AutoPoint {
+    pub beat: f64
+    pub value: f32   // normalized 0.0..=1.0
+}
+
+pub struct AutomationLane {
+    pub enabled: bool = false
+    pub target: AutoTarget = AutoTarget.FilterCutoff
+    pub points: Vec<AutoPoint> = []
+}
+
+/// Evaluate piecewise-linear normalized automation value (0..1) at `beat`.
+pub fn AutomationLane.eval(lane: AutomationLane, beat: f64) -> Option<f32> {
+    if !lane.enabled || lane.points.is_empty() {
+        return .None
+    }
+    if lane.points.len() == 1u64 || beat <= lane.points[0u64].beat {
+        return .Some(std.f32.clamp(lane.points[0u64].value, 0.0, 1.0))
+    }
+    let last = lane.points.len() - 1u64
+    if beat >= lane.points[last].beat {
+        return .Some(std.f32.clamp(lane.points[last].value, 0.0, 1.0))
+    }
+    for i in 0..last {
+        let a = lane.points[i]
+        let b = lane.points[i + 1u64]
+        if beat >= a.beat && beat <= b.beat {
+            let span = b.beat - a.beat
+            if span <= 0.00001 {
+                return .Some(std.f32.clamp(b.value, 0.0, 1.0))
+            }
+            let t = ((beat - a.beat) / span).to_f32()
+            return .Some(std.f32.clamp(a.value + (b.value - a.value) * t, 0.0, 1.0))
+        }
+    }
+    .Some(std.f32.clamp(lane.points[last].value, 0.0, 1.0))
+}
+
+pub fn AutomationLane.set_point(mut lane: AutomationLane, beat: f64, value: f32) {
+    let b = std.f64.max(beat, 0.0)
+    let v = std.f32.clamp(value, 0.0, 1.0)
+    lane.enabled = true
+    for i in 0..lane.points.len() {
+        if std.f64.abs(lane.points[i].beat - b) < 0.25 {
+            lane.points[i].beat = b
+            lane.points[i].value = v
+            return
+        }
+    }
+    lane.points.push(AutoPoint { beat: b, value: v })
+    lane.points.sort_by { (a: AutoPoint, c: AutoPoint) -> Ordering =>
+        if a.beat < c.beat { .Less } else if a.beat > c.beat { .Greater } else { .Equal }
+    }
 }
 
 pub enum Instrument {
@@ -458,6 +799,7 @@ pub struct Track {
     pub mute: bool = false
     pub solo: bool = false
     pub fx: TrackFxParams = TrackFxParams {}
+    pub auto_lane: AutomationLane = AutomationLane {}
     pub clips: Vec<PlaylistClip> = []
 }
 
@@ -486,9 +828,7 @@ pub fn Project.total_beats(p: Project) -> f64 {
     for tr in p.tracks {
         for cl in tr.clips {
             let end_b = cl.start_beat + cl.length_beats
-            if end_b > best {
-                best = end_b
-            }
+            if end_b > best { best = end_b }
         }
     }
     let bars = std.f64.ceil(best / 4.0)
@@ -497,17 +837,13 @@ pub fn Project.total_beats(p: Project) -> f64 {
 
 pub fn Project.pattern_index(p: Project, pat_id: u64) -> Option<u64> {
     for i in 0..p.patterns.len() {
-        if p.patterns[i].id == pat_id {
-            return .Some(i)
-        }
+        if p.patterns[i].id == pat_id { return .Some(i) }
     }
     .None
 }
 
 pub fn Project.first_pattern_for_track(p: Project, track_ix: u64) -> Option<u64> {
-    if track_ix >= p.tracks.len() {
-        return .None
-    }
+    if track_ix >= p.tracks.len() { return .None }
     if p.tracks[track_ix].clips.len() > 0u64 {
         return .Some(p.tracks[track_ix].clips[0u64].pattern_id)
     }
@@ -543,28 +879,31 @@ pub fn is_black_key(pitch: u8) -> bool {
 pub enum ScaleKind {
     NaturalMinor
     HarmonicMinor
+    Phrygian
+    PhrygianDom
     Major
     Dorian
-    Phrygian
 }
 
 pub fn ScaleKind.label(s: ScaleKind) -> str {
     match s {
         .NaturalMinor => "Natural Minor"
         .HarmonicMinor => "Harmonic Minor"
+        .Phrygian => "Phrygian (Metal)"
+        .PhrygianDom => "Phrygian Dom"
         .Major => "Major"
         .Dorian => "Dorian"
-        .Phrygian => "Phrygian"
     }
 }
 
 pub fn ScaleKind.next(s: ScaleKind) -> ScaleKind {
     match s {
         .NaturalMinor => .HarmonicMinor
-        .HarmonicMinor => .Major
+        .HarmonicMinor => .Phrygian
+        .Phrygian => .PhrygianDom
+        .PhrygianDom => .Major
         .Major => .Dorian
-        .Dorian => .Phrygian
-        .Phrygian => .NaturalMinor
+        .Dorian => .NaturalMinor
     }
 }
 
@@ -573,9 +912,10 @@ pub fn is_in_scale(pitch: u8, root: u8, scale: ScaleKind) -> bool {
     match scale {
         .NaturalMinor => rel == 0u8 || rel == 2u8 || rel == 3u8 || rel == 5u8 || rel == 7u8 || rel == 8u8 || rel == 10u8
         .HarmonicMinor => rel == 0u8 || rel == 2u8 || rel == 3u8 || rel == 5u8 || rel == 7u8 || rel == 8u8 || rel == 11u8
+        .Phrygian => rel == 0u8 || rel == 1u8 || rel == 3u8 || rel == 5u8 || rel == 7u8 || rel == 8u8 || rel == 10u8
+        .PhrygianDom => rel == 0u8 || rel == 1u8 || rel == 4u8 || rel == 5u8 || rel == 7u8 || rel == 8u8 || rel == 10u8
         .Major => rel == 0u8 || rel == 2u8 || rel == 4u8 || rel == 5u8 || rel == 7u8 || rel == 9u8 || rel == 11u8
         .Dorian => rel == 0u8 || rel == 2u8 || rel == 3u8 || rel == 5u8 || rel == 7u8 || rel == 9u8 || rel == 10u8
-        .Phrygian => rel == 0u8 || rel == 1u8 || rel == 3u8 || rel == 5u8 || rel == 7u8 || rel == 8u8 || rel == 10u8
     }
 }
 
@@ -583,9 +923,7 @@ pub fn file_basename(path: str) -> str {
     let last_sep: i64 = -1
     for i in 0..path.len() {
         let b = path.byte(i)
-        if b == 47u8 || b == 92u8 {
-            last_sep = i.to_i64()
-        }
+        if b == 47u8 || b == 92u8 { last_sep = i.to_i64() }
     }
     if last_sep >= 0 && (last_sep + 1).to_u64() < path.len() {
         let start = (last_sep + 1).to_u64()
@@ -595,7 +933,7 @@ pub fn file_basename(path: str) -> str {
 }
 
 pub fn Project.new_empty() -> Project {
-    let p = Project { name: "New Requiem", bpm: 136.0, loop_end_beat: 16.0 }
+    let p = Project { name: "New Requiem", bpm: 140.0, loop_end_beat: 16.0 }
     let pat_id = p.alloc_id()
     let clip_id = p.alloc_id()
     let tr_id = p.alloc_id()
@@ -610,20 +948,15 @@ pub fn Project.new_empty() -> Project {
     p
 }
 
-/// Built-in dark gothic synthwave starter beat (4 bars, 136 BPM, A minor) so Requiem always plays music out of the box!
+/// Built-in dark gothic synthwave starter beat (4 bars, 136 BPM, A minor).
 pub fn Project.default_starter_beat() -> Project {
     let p = Project {
         name: "Nocturne Starter Beat",
         bpm: 136.0,
-        time_sig_num: 4u8,
-        time_sig_den: 4u8,
-        loop_enabled: true,
-        loop_start_beat: 0.0,
         loop_end_beat: 16.0,
         master_volume: 0.90,
     }
 
-    // Track 1: Cyber Lead (A minor arpeggiated melody)
     let lead_pat_id = p.alloc_id()
     let lead_pat = Pattern.new(lead_pat_id, "Lead Motif", 16.0)
     let lead_notes: [(u8, f64, f64, f32)] = [
@@ -645,10 +978,10 @@ pub fn Project.default_starter_beat() -> Project {
         color: track_palette(0u64),
         instrument: .Synth { params: SynthParams.preset_cyber_lead() },
         volume: 0.78,
+        fx: TrackFxParams { delay_mix: 0.16, delay_div: 1u8, delay_feedback: 0.32 },
         clips: [PlaylistClip { id: lc, pattern_id: lead_pat_id, start_beat: 0.0, length_beats: 16.0 }],
     })
 
-    // Track 2: Cyber Bass (driving 8th-note dark bassline)
     let bass_pat_id = p.alloc_id()
     let bass_pat = Pattern.new(bass_pat_id, "Bass Pulse", 16.0)
     let roots = [45u8, 45u8, 41u8, 43u8]
@@ -674,7 +1007,6 @@ pub fn Project.default_starter_beat() -> Project {
         clips: [PlaylistClip { id: bc, pattern_id: bass_pat_id, start_beat: 0.0, length_beats: 16.0 }],
     })
 
-    // Track 3: Cathedral Pad (dark sustained minor chords)
     let pad_pat_id = p.alloc_id()
     let pad_pat = Pattern.new(pad_pat_id, "Nocturne Pad", 16.0)
     let chord_notes: [(u8, f64, f64)] = [
@@ -698,7 +1030,6 @@ pub fn Project.default_starter_beat() -> Project {
         clips: [PlaylistClip { id: pc, pattern_id: pad_pat_id, start_beat: 0.0, length_beats: 16.0 }],
     })
 
-    // Track 4: Kick (4-on-the-floor)
     let kick_pat_id = p.alloc_id()
     let kick_pat = Pattern.new(kick_pat_id, "Kick Pat", 16.0)
     for beat in 0..16u64 {
@@ -714,10 +1045,10 @@ pub fn Project.default_starter_beat() -> Project {
         color: track_palette(3u64),
         instrument: .Sampler { params: SamplerParams.drum(.DanceKick, .None) },
         volume: 0.88,
+        fx: TrackFxParams { drum_fx_enabled: true, drum_punch: 0.45, drum_smash: 0.25, drum_room: 0.08 },
         clips: [PlaylistClip { id: kc, pattern_id: kick_pat_id, start_beat: 0.0, length_beats: 16.0 }],
     })
 
-    // Track 5: Snare (backbeat on 2 & 4)
     let sn_pat_id = p.alloc_id()
     let sn_pat = Pattern.new(sn_pat_id, "Snare Pat", 16.0)
     for bar in 0..4u64 {
@@ -736,10 +1067,10 @@ pub fn Project.default_starter_beat() -> Project {
         instrument: .Sampler { params: SamplerParams.drum(.PunchSnare, .None) },
         volume: 0.78,
         pan: 0.05,
+        fx: TrackFxParams { drum_fx_enabled: true, drum_punch: 0.50, drum_smash: 0.35, drum_room: 0.22 },
         clips: [PlaylistClip { id: sc, pattern_id: sn_pat_id, start_beat: 0.0, length_beats: 16.0 }],
     })
 
-    // Track 6: Hi-Hat (driving 16th-note pulse)
     let hat_pat_id = p.alloc_id()
     let hat_pat = Pattern.new(hat_pat_id, "Hi-Hat Pat", 16.0)
     for step in 0..32u64 {
@@ -763,8 +1094,208 @@ pub fn Project.default_starter_beat() -> Project {
     p
 }
 
+/// Brand-new 180 BPM Gothic Metal + VGM Boss Battle showcase (showcases CryptAmp, VGM Crusher, Drum Smash, Metal Kit & Automation!).
+pub fn Project.boss_battle_metal() -> Project {
+    let p = Project {
+        name: "Crimson Citadel Boss (180 BPM)",
+        bpm: 180.0,
+        loop_end_beat: 32.0,
+        master_volume: 0.90,
+    }
+
+    // Track 1: Metal Chug Rhythm (E minor / Phrygian power-chord gallop through CryptAmp + 4x12 Cab!)
+    let chug_pat_id = p.alloc_id()
+    let chug_pat = Pattern.new(chug_pat_id, "Gallop Chugs", 32.0)
+    let bar_roots = [40u8, 40u8, 41u8, 43u8, 40u8, 40u8, 45u8, 47u8]
+    for bar in 0..8u64 {
+        let r = bar_roots[bar]
+        let base_b = bar.to_f64() * 4.0
+        let offsets: [f64] = [0.0, 0.5, 0.75, 1.0, 1.5, 1.75, 2.0, 2.5, 3.0, 3.5]
+        for off in offsets {
+            let n1 = p.alloc_id()
+            let n2 = p.alloc_id()
+            chug_pat.notes.push(Note { id: n1, pitch: r, start_beat: base_b + off, duration_beats: 0.22, velocity: 0.95 })
+            chug_pat.notes.push(Note { id: n2, pitch: r + 7u8, start_beat: base_b + off, duration_beats: 0.22, velocity: 0.88 })
+        }
+    }
+    p.patterns.push(move chug_pat)
+    let cc = p.alloc_id()
+    let ct = p.alloc_id()
+    let chug_auto = AutomationLane {
+        enabled: true,
+        target: .FilterCutoff,
+        points: [
+            AutoPoint { beat: 0.0, value: 0.55 },
+            AutoPoint { beat: 16.0, value: 0.82 },
+            AutoPoint { beat: 28.0, value: 0.95 },
+            AutoPoint { beat: 32.0, value: 0.60 },
+        ],
+    }
+    p.tracks.push(Track {
+        id: ct,
+        name: "CryptAmp Rhythm",
+        color: track_palette(0u64),
+        instrument: .Synth { params: SynthParams.preset_metal_chug() },
+        volume: 0.66,
+        pan: -0.18,
+        fx: TrackFxParams { amp_enabled: true, amp_gain: 0.68, amp_bass: 0.28, amp_mid: -0.22, amp_treble: 0.14, amp_gate: 0.14, amp_cab: true, eq_low_db: 2.5, eq_high_db: -1.5 },
+        auto_lane: move chug_auto,
+        clips: [PlaylistClip { id: cc, pattern_id: chug_pat_id, start_beat: 0.0, length_beats: 32.0 }],
+    })
+
+    // Track 2: Gothic Boss Organ (Castlevania E harmonic minor lead!)
+    let org_pat_id = p.alloc_id()
+    let org_pat = Pattern.new(org_pat_id, "Cathedral Lead", 32.0)
+    let melody: [(u8, f64, f64)] = [
+        (64u8, 0.0, 1.0), (67u8, 1.0, 0.5), (71u8, 1.5, 1.0), (72u8, 2.5, 0.5), (71u8, 3.0, 1.0),
+        (67u8, 4.0, 1.0), (66u8, 5.0, 1.0), (64u8, 6.0, 1.5), (63u8, 7.5, 0.5),
+        (64u8, 8.0, 1.0), (69u8, 9.0, 0.5), (72u8, 9.5, 1.0), (76u8, 10.5, 1.5), (75u8, 12.0, 1.0), (71u8, 13.0, 1.0), (72u8, 14.0, 2.0),
+        (76u8, 16.0, 0.75), (75u8, 16.75, 0.75), (76u8, 17.5, 0.5), (79u8, 18.0, 1.0), (76u8, 19.0, 1.0),
+        (72u8, 20.0, 1.0), (71u8, 21.0, 1.0), (69u8, 22.0, 1.5), (71u8, 23.5, 0.5),
+        (72u8, 24.0, 1.0), (76u8, 25.0, 1.0), (75u8, 26.0, 1.0), (79u8, 27.0, 1.0), (83u8, 28.0, 2.0), (76u8, 30.0, 2.0),
+    ]
+    for m in melody {
+        let nid = p.alloc_id()
+        org_pat.notes.push(Note { id: nid, pitch: m.0, start_beat: m.1, duration_beats: m.2, velocity: 0.90 })
+    }
+    p.patterns.push(move org_pat)
+    let oc = p.alloc_id()
+    let ot = p.alloc_id()
+    p.tracks.push(Track {
+        id: ot,
+        name: "Boss Organ",
+        color: track_palette(2u64),
+        instrument: .Synth { params: SynthParams.preset_boss_organ() },
+        volume: 0.76,
+        pan: 0.14,
+        fx: TrackFxParams { delay_mix: 0.20, delay_div: 1u8, delay_feedback: 0.34, reverb_mix: 0.26, reverb_size: 0.80 },
+        clips: [PlaylistClip { id: oc, pattern_id: org_pat_id, start_beat: 0.0, length_beats: 32.0 }],
+    })
+
+    // Track 3: 8-Bit Chiptune Counter-Arp (through VGM Bitcrusher!)
+    let arp_pat_id = p.alloc_id()
+    let arp_pat = Pattern.new(arp_pat_id, "8-Bit Arp", 32.0)
+    let arp_seq = [76u8, 79u8, 83u8, 79u8, 76u8, 79u8, 84u8, 83u8]
+    for s_idx in 0..64u64 {
+        let nid = p.alloc_id()
+        arp_pat.notes.push(Note { id: nid, pitch: arp_seq[s_idx % 8u64], start_beat: s_idx.to_f64() * 0.5, duration_beats: 0.35, velocity: 0.72 })
+    }
+    p.patterns.push(move arp_pat)
+    let ac = p.alloc_id()
+    let at = p.alloc_id()
+    p.tracks.push(Track {
+        id: at,
+        name: "8-Bit Counter-Arp",
+        color: track_palette(6u64),
+        instrument: .Synth { params: SynthParams.preset_8bit_pulse() },
+        volume: 0.30,
+        pan: 0.32,
+        fx: TrackFxParams { crush_enabled: true, crush_bits: 7.5, crush_downsample: 2.5, crush_mix: 0.45, delay_mix: 0.16, delay_div: 0u8, delay_feedback: 0.28 },
+        clips: [PlaylistClip { id: ac, pattern_id: arp_pat_id, start_beat: 0.0, length_beats: 32.0 }],
+    })
+
+    // Track 4: Heavy Metal Bass
+    let mb_pat_id = p.alloc_id()
+    let mb_pat = Pattern.new(mb_pat_id, "Metal Bass", 32.0)
+    for bar in 0..8u64 {
+        let r = bar_roots[bar] - 12u8
+        for step in 0..8u64 {
+            let nid = p.alloc_id()
+            mb_pat.notes.push(Note { id: nid, pitch: r, start_beat: bar.to_f64() * 4.0 + step.to_f64() * 0.5, duration_beats: 0.42, velocity: 0.92 })
+        }
+    }
+    p.patterns.push(move mb_pat)
+    let mbc = p.alloc_id()
+    let mbt = p.alloc_id()
+    p.tracks.push(Track {
+        id: mbt,
+        name: "Metal Bass",
+        color: track_palette(1u64),
+        instrument: .Synth { params: SynthParams.preset_punch_bass() },
+        volume: 0.84,
+        fx: TrackFxParams { eq_low_db: 3.5, eq_high_db: 1.0 },
+        clips: [PlaylistClip { id: mbc, pattern_id: mb_pat_id, start_beat: 0.0, length_beats: 32.0 }],
+    })
+
+    // Track 5: Double-Bass Metal Trigger Kick (Drum Smash ON!)
+    let mk_pat_id = p.alloc_id()
+    let mk_pat = Pattern.new(mk_pat_id, "Double Kick", 32.0)
+    for bar in 0..8u64 {
+        let bb = bar.to_f64() * 4.0
+        for st in 0..8u64 {
+            let nid = p.alloc_id()
+            mk_pat.notes.push(Note { id: nid, pitch: 60u8, start_beat: bb + st.to_f64() * 0.5, duration_beats: 0.25, velocity: 0.96 })
+        }
+        // Double-kick 16th fill at end of every 2nd bar
+        if bar % 2u64 == 1u64 {
+            let f1 = p.alloc_id()
+            let f2 = p.alloc_id()
+            mk_pat.notes.push(Note { id: f1, pitch: 60u8, start_beat: bb + 3.25, duration_beats: 0.20, velocity: 0.92 })
+            mk_pat.notes.push(Note { id: f2, pitch: 60u8, start_beat: bb + 3.75, duration_beats: 0.20, velocity: 0.95 })
+        }
+    }
+    p.patterns.push(move mk_pat)
+    let mkc = p.alloc_id()
+    let mkt = p.alloc_id()
+    p.tracks.push(Track {
+        id: mkt,
+        name: "Double Kick",
+        color: track_palette(3u64),
+        instrument: .Sampler { params: SamplerParams.drum(.MetalKick, .None) },
+        volume: 1.0,
+        fx: TrackFxParams { drum_fx_enabled: true, drum_punch: 0.72, drum_smash: 0.48, drum_room: 0.10, eq_low_db: 3.5 },
+        clips: [PlaylistClip { id: mkc, pattern_id: mk_pat_id, start_beat: 0.0, length_beats: 32.0 }],
+    })
+
+    // Track 6: Metal Gunshot Snare (Drum Smash + Room!)
+    let ms_pat_id = p.alloc_id()
+    let ms_pat = Pattern.new(ms_pat_id, "Metal Snare", 32.0)
+    for bar in 0..8u64 {
+        let n1 = p.alloc_id()
+        let n2 = p.alloc_id()
+        ms_pat.notes.push(Note { id: n1, pitch: 60u8, start_beat: bar.to_f64() * 4.0 + 1.0, duration_beats: 0.25, velocity: 0.96 })
+        ms_pat.notes.push(Note { id: n2, pitch: 60u8, start_beat: bar.to_f64() * 4.0 + 3.0, duration_beats: 0.25, velocity: 0.98 })
+    }
+    p.patterns.push(move ms_pat)
+    let msc = p.alloc_id()
+    let mst = p.alloc_id()
+    p.tracks.push(Track {
+        id: mst,
+        name: "Metal Snare",
+        color: track_palette(4u64),
+        instrument: .Sampler { params: SamplerParams.drum(.MetalSnare, .None) },
+        volume: 0.94,
+        fx: TrackFxParams { drum_fx_enabled: true, drum_punch: 0.75, drum_smash: 0.55, drum_room: 0.28, eq_low_db: 2.0 },
+        clips: [PlaylistClip { id: msc, pattern_id: ms_pat_id, start_beat: 0.0, length_beats: 32.0 }],
+    })
+
+    // Track 7: Trash China Cymbal
+    let mc_pat_id = p.alloc_id()
+    let mc_pat = Pattern.new(mc_pat_id, "China Cymbal", 32.0)
+    for beat in 0..32u64 {
+        if beat % 2u64 == 0u64 {
+            let nid = p.alloc_id()
+            mc_pat.notes.push(Note { id: nid, pitch: 60u8, start_beat: beat.to_f64(), duration_beats: 0.5, velocity: if beat % 8u64 == 0u64 { 0.85 } else { 0.62 } })
+        }
+    }
+    p.patterns.push(move mc_pat)
+    let mcc = p.alloc_id()
+    let mct = p.alloc_id()
+    p.tracks.push(Track {
+        id: mct,
+        name: "China Cymbal",
+        color: track_palette(5u64),
+        instrument: .Sampler { params: SamplerParams.drum(.ChinaCymbal, .None) },
+        volume: 0.42,
+        pan: -0.22,
+        clips: [PlaylistClip { id: mcc, pattern_id: mc_pat_id, start_beat: 0.0, length_beats: 32.0 }],
+    })
+
+    p
+}
+
 // ============================================================================
-// JSON Serialization & Deserialization (supports .requiem.json AND .prism.json!)
+// JSON Serialization & Deserialization (backward-compatible with .prism.json!)
 // ============================================================================
 
 pub fn write_synth_json(mut w: std.json.Writer, s: SynthParams) {
@@ -776,9 +1307,7 @@ pub fn write_synth_json(mut w: std.json.Writer, s: SynthParams) {
     if s.resynth_profile is .Some(prof) {
         w.key("resynth_profile")
         w.begin_array()
-        for v in prof {
-            w.f32(v)
-        }
+        for v in prof { w.f32(v) }
         w.end_array()
     } else {
         w.field_null("resynth_profile")
@@ -854,11 +1383,7 @@ pub fn encode_project_json(p: Project) -> str {
             .Sampler { params } => {
                 w.key("Sampler")
                 w.begin_object()
-                if params.sample_path is .Some(sp) {
-                    w.field_str("sample_path", sp)
-                } else {
-                    w.field_null("sample_path")
-                }
+                if params.sample_path is .Some(sp) { w.field_str("sample_path", sp) } else { w.field_null("sample_path") }
                 w.field_str("builtin_drum", params.builtin_drum.to_key())
                 w.field_u64("root_note", params.root_note.to_u64())
                 w.field_bool("one_shot", params.one_shot)
@@ -872,15 +1397,8 @@ pub fn encode_project_json(p: Project) -> str {
                 w.begin_object()
                 w.field_str("plugin_name", params.plugin_name)
                 w.field_str("plugin_path", params.plugin_path)
-                if params.kit_path is .Some(kp) {
-                    w.field_str("kit_path", kp)
-                } else {
-                    w.field_null("kit_path")
-                }
-                let bm = match params.backend_mode {
-                    .NativeVst => "NativeVst"
-                    .PortableKit => "PortableKit"
-                }
+                if params.kit_path is .Some(kp) { w.field_str("kit_path", kp) } else { w.field_null("kit_path") }
+                let bm = match params.backend_mode { .NativeVst => "NativeVst", .PortableKit => "PortableKit" }
                 w.field_str("backend_mode", bm)
                 w.field_bool("is_drum_kit", params.is_drum_kit)
                 w.end_object()
@@ -895,10 +1413,29 @@ pub fn encode_project_json(p: Project) -> str {
 
         w.key("fx")
         w.begin_object()
-        w.field_f32("multiband_punch", tr.fx.multiband_punch)
-        w.field_f32("low_punch_db", tr.fx.low_punch_db)
-        w.field_f32("high_air_db", tr.fx.high_air_db)
+        w.field_bool("amp_enabled", tr.fx.amp_enabled)
+        w.field_f32("amp_gain", tr.fx.amp_gain)
+        w.field_f32("amp_bass", tr.fx.amp_bass)
+        w.field_f32("amp_mid", tr.fx.amp_mid)
+        w.field_f32("amp_treble", tr.fx.amp_treble)
+        w.field_f32("amp_gate", tr.fx.amp_gate)
+        w.field_bool("amp_cab", tr.fx.amp_cab)
+        w.field_bool("crush_enabled", tr.fx.crush_enabled)
+        w.field_f32("crush_bits", tr.fx.crush_bits)
+        w.field_f32("crush_downsample", tr.fx.crush_downsample)
+        w.field_f32("crush_mix", tr.fx.crush_mix)
+        w.field_bool("drum_fx_enabled", tr.fx.drum_fx_enabled)
+        w.field_f32("drum_punch", tr.fx.drum_punch)
+        w.field_f32("drum_smash", tr.fx.drum_smash)
+        w.field_f32("drum_room", tr.fx.drum_room)
+        w.field_f32("eq_low_db", tr.fx.eq_low_db)
+        w.field_f32("eq_mid_db", tr.fx.eq_mid_db)
+        w.field_f32("eq_high_db", tr.fx.eq_high_db)
+        w.field_f32("delay_mix", tr.fx.delay_mix)
+        w.field_u64("delay_div", tr.fx.delay_div.to_u64())
+        w.field_f32("delay_feedback", tr.fx.delay_feedback)
         w.field_f32("reverb_mix", tr.fx.reverb_mix)
+        w.field_f32("reverb_size", tr.fx.reverb_size)
         w.end_object()
 
         w.key("clips")
@@ -945,65 +1482,36 @@ pub fn encode_project_json(p: Project) -> str {
 
 priv fn j_f64(v: std.json.Value, key: str, fb: f64) -> f64 {
     if v.get_view(key) is .Some(sub) {
-        if sub.as_f64() is .Some(x) {
-            return x
-        }
-        if sub.as_i64() is .Some(x) {
-            return x.to_f64()
-        }
-        if sub.as_u64() is .Some(x) {
-            return x.to_f64()
-        }
+        if sub.as_f64() is .Some(x) { return x }
+        if sub.as_i64() is .Some(x) { return x.to_f64() }
+        if sub.as_u64() is .Some(x) { return x.to_f64() }
     }
     fb
 }
-
-priv fn j_f32(v: std.json.Value, key: str, fb: f32) -> f32 {
-    j_f64(v, key, fb.to_f64()).to_f32()
-}
-
+priv fn j_f32(v: std.json.Value, key: str, fb: f32) -> f32 { j_f64(v, key, fb.to_f64()).to_f32() }
 priv fn j_u64(v: std.json.Value, key: str, fb: u64) -> u64 {
     if v.get_view(key) is .Some(sub) {
-        if sub.as_u64() is .Some(x) {
-            return x
-        }
-        if sub.as_i64() is .Some(x) {
-            if x >= 0 {
-                return x.to_u64()
-            }
-        }
-        if sub.as_f64() is .Some(x) {
-            if x >= 0.0 {
-                return x.to_u64()
-            }
-        }
+        if sub.as_u64() is .Some(x) { return x }
+        if sub.as_i64() is .Some(x) { if x >= 0 { return x.to_u64() } }
+        if sub.as_f64() is .Some(x) { if x >= 0.0 { return x.to_u64() } }
     }
     fb
 }
-
 priv fn j_bool(v: std.json.Value, key: str, fb: bool) -> bool {
     if v.get_view(key) is .Some(sub) {
-        if sub.as_bool() is .Some(x) {
-            return x
-        }
+        if sub.as_bool() is .Some(x) { return x }
     }
     fb
 }
-
 priv fn j_str(v: std.json.Value, key: str, fb: str) -> str {
     if v.get_view(key) is .Some(sub) {
-        if sub.as_str() is .Some(s) {
-            return move s
-        }
+        if sub.as_str() is .Some(s) { return move s }
     }
     fb.clone()
 }
-
 priv fn j_opt_str(v: std.json.Value, key: str) -> Option<str> {
     if v.get_view(key) is .Some(sub) {
-        if sub.as_str() is .Some(s) {
-            return .Some(move s)
-        }
+        if sub.as_str() is .Some(s) { return .Some(move s) }
     }
     .None
 }
@@ -1015,8 +1523,7 @@ pub fn decode_synth_value(v: std.json.Value) -> SynthParams {
             let prof: Vec<f32> = []
             for i in 0..arr.len() {
                 if arr.at_view(i) is .Some(el) {
-                    let x = el.as_f64() ?? 0.0
-                    prof.push(x.to_f32())
+                    prof.push((el.as_f64() ?? 0.0).to_f32())
                 }
             }
             profile = .Some(move prof)
@@ -1123,10 +1630,29 @@ pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
                 let fx = TrackFxParams {}
                 if tv.get_view("fx") is .Some(fv) {
                     fx = TrackFxParams {
-                        multiband_punch: j_f32(fv, "multiband_punch", 0.0),
-                        low_punch_db: j_f32(fv, "low_punch_db", 0.0),
-                        high_air_db: j_f32(fv, "high_air_db", 0.0),
+                        amp_enabled: j_bool(fv, "amp_enabled", false),
+                        amp_gain: j_f32(fv, "amp_gain", 0.65),
+                        amp_bass: j_f32(fv, "amp_bass", 0.15),
+                        amp_mid: j_f32(fv, "amp_mid", -0.25),
+                        amp_treble: j_f32(fv, "amp_treble", 0.30),
+                        amp_gate: j_f32(fv, "amp_gate", 0.12),
+                        amp_cab: j_bool(fv, "amp_cab", true),
+                        crush_enabled: j_bool(fv, "crush_enabled", false),
+                        crush_bits: j_f32(fv, "crush_bits", 8.0),
+                        crush_downsample: j_f32(fv, "crush_downsample", 4.0),
+                        crush_mix: j_f32(fv, "crush_mix", 0.70),
+                        drum_fx_enabled: j_bool(fv, "drum_fx_enabled", false),
+                        drum_punch: j_f32(fv, "drum_punch", 0.55),
+                        drum_smash: j_f32(fv, "drum_smash", 0.45),
+                        drum_room: j_f32(fv, "drum_room", 0.20),
+                        eq_low_db: j_f32(fv, "eq_low_db", j_f32(fv, "low_punch_db", 0.0)),
+                        eq_mid_db: j_f32(fv, "eq_mid_db", 0.0),
+                        eq_high_db: j_f32(fv, "eq_high_db", j_f32(fv, "high_air_db", 0.0)),
+                        delay_mix: j_f32(fv, "delay_mix", 0.0),
+                        delay_div: std.num.clamp(j_u64(fv, "delay_div", 1u64), 0u64, 3u64).to_u8(),
+                        delay_feedback: j_f32(fv, "delay_feedback", 0.38),
                         reverb_mix: j_f32(fv, "reverb_mix", 0.0),
+                        reverb_size: j_f32(fv, "reverb_size", 0.72),
                     }
                 }
 

@@ -212,6 +212,9 @@ int32_t req_dialog_file(int32_t is_save, int32_t filter_kind, uint8_t *out, size
     } else if (filter_kind == 5) {
         filter = L"MIDI File (*.mid)\0*.mid\0";
         def_ext = L"mid";
+    } else if (filter_kind == 6) {
+        filter = L"Portable Kit (*.prismkit;*.requiemkit)\0*.prismkit;*.requiemkit\0All Files (*.*)\0*.*\0";
+        def_ext = L"prismkit";
     }
 
     OPENFILENAMEW ofn;
@@ -488,4 +491,130 @@ int32_t req_poll_right_click(float *out_xy, size_t out_len) {
     out_xy[0] = (float)pt.x / scale;
     out_xy[1] = (float)pt.y / scale;
     return 1;
+}
+
+// ============================================================================
+// 6. Live Hardware USB MIDI Keyboard Input (winmm midiInOpen + Lock-Free Ring)
+// ============================================================================
+
+#define REQ_MIDI_CAP  256u
+#define REQ_MIDI_MASK (REQ_MIDI_CAP - 1u)
+static uint32_t       g_midi_ring[REQ_MIDI_CAP];
+static volatile LONG  g_midi_w = 0;
+static volatile LONG  g_midi_r = 0;
+static HMIDIIN        g_midi_in = NULL;
+
+static void CALLBACK req_midi_cb(HMIDIIN hmi, UINT msg, DWORD_PTR inst, DWORD_PTR p1, DWORD_PTR p2) {
+    (void)hmi; (void)inst; (void)p2;
+    if (msg == MIM_DATA) {
+        LONG w = InterlockedCompareExchange(&g_midi_w, 0, 0);
+        LONG r = InterlockedCompareExchange(&g_midi_r, 0, 0);
+        if ((uint32_t)(w - r) < REQ_MIDI_CAP - 1u) {
+            g_midi_ring[(uint32_t)w & REQ_MIDI_MASK] = (uint32_t)p1;
+            InterlockedExchange(&g_midi_w, w + 1);
+        }
+    }
+}
+
+int32_t req_midi_start(void) {
+    if (g_midi_in) return 1;
+    if (midiInGetNumDevs() == 0) return 0;
+    if (midiInOpen(&g_midi_in, 0, (DWORD_PTR)req_midi_cb, 0, CALLBACK_FUNCTION) != MMSYSERR_NOERROR) {
+        g_midi_in = NULL;
+        return 0;
+    }
+    midiInStart(g_midi_in);
+    return 1;
+}
+
+void req_midi_stop(void) {
+    if (!g_midi_in) return;
+    midiInStop(g_midi_in);
+    midiInReset(g_midi_in);
+    midiInClose(g_midi_in);
+    g_midi_in = NULL;
+}
+
+uint32_t req_midi_poll(void) {
+    LONG r = InterlockedCompareExchange(&g_midi_r, 0, 0);
+    LONG w = InterlockedCompareExchange(&g_midi_w, 0, 0);
+    if (r == w) return 0;
+    uint32_t ev = g_midi_ring[(uint32_t)r & REQ_MIDI_MASK];
+    InterlockedExchange(&g_midi_r, r + 1);
+    return ev;
+}
+
+// ============================================================================
+// 7. Smooth Middle-Mouse Drag Panning + Window Maximize Persistence
+// ============================================================================
+
+static int   g_mbtn_prev = 0;
+static float g_mbtn_last_x = 0.0f;
+static float g_mbtn_last_y = 0.0f;
+
+// out_vals: [0]=x, [1]=y, [2]=dx, [3]=dy. Returns 1 while dragging with middle mouse.
+int32_t req_poll_middle_drag(float *out_vals, size_t out_len) {
+    if (!out_vals || out_len < 4) return 0;
+    int down = (GetAsyncKeyState(VK_MBUTTON) & 0x8000) ? 1 : 0;
+    if (!down) {
+        g_mbtn_prev = 0;
+        return 0;
+    }
+    HWND fg = GetForegroundWindow();
+    if (!fg) { g_mbtn_prev = 0; return 0; }
+    DWORD pid = 0;
+    GetWindowThreadProcessId(fg, &pid);
+    if (pid != GetCurrentProcessId()) { g_mbtn_prev = 0; return 0; }
+
+    POINT pt;
+    if (!GetCursorPos(&pt) || !ScreenToClient(fg, &pt)) return 0;
+
+    UINT dpi = 96;
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    if (u32) {
+        typedef UINT (WINAPI *get_dpi_fn)(HWND);
+        get_dpi_fn fn = (get_dpi_fn)(void *)GetProcAddress(u32, "GetDpiForWindow");
+        if (fn) {
+            UINT d = fn(fg);
+            if (d >= 72 && d <= 480) dpi = d;
+        }
+    }
+    float scale = (float)dpi / 96.0f;
+    float lx = (float)pt.x / scale;
+    float ly = (float)pt.y / scale;
+    if (!g_mbtn_prev) {
+        g_mbtn_prev = 1;
+        g_mbtn_last_x = lx;
+        g_mbtn_last_y = ly;
+        return 0;
+    }
+    float dx = lx - g_mbtn_last_x;
+    float dy = ly - g_mbtn_last_y;
+    g_mbtn_last_x = lx;
+    g_mbtn_last_y = ly;
+    if (fabsf(dx) < 0.05f && fabsf(dy) < 0.05f) return 0;
+    out_vals[0] = lx;
+    out_vals[1] = ly;
+    out_vals[2] = dx;
+    out_vals[3] = dy;
+    return 1;
+}
+
+void req_maximize_window(void) {
+    HWND fg = GetForegroundWindow();
+    if (!fg) return;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(fg, &pid);
+    if (pid == GetCurrentProcessId()) {
+        ShowWindow(fg, SW_MAXIMIZE);
+    }
+}
+
+int32_t req_is_maximized(void) {
+    HWND fg = GetForegroundWindow();
+    if (!fg) return 0;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(fg, &pid);
+    if (pid != GetCurrentProcessId()) return 0;
+    return IsZoomed(fg) ? 1 : 0;
 }
