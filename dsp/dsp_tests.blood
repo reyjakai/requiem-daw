@@ -65,6 +65,7 @@ test "homemade fx rack (CryptAmp, VGM Crusher, Drum Smash, Delay, Reverb)" {
 }
 
 test "crimson citadel boss metal project renders with automation and lufs" {
+    provide { requiem_core.VstHost.Null } {
     let proj = requiem_core.Project.boss_battle_metal()
     let core = RenderCore.new(44100.0, move proj)
     core.playing = true
@@ -82,9 +83,11 @@ test "crimson citadel boss metal project renders with automation and lufs" {
     let wav = encode_wav_pcm16(l.view_of(), r.view_of(), 44100u32)
     let decoded = decode_wav_bytes(wav.view_of(), "mem.wav") catch { _ => LoadedSample { path: "", sample_rate: 44100.0, left: [], right: [] } }
     assert(decoded.left.len() == 22050u64)
+    }
 }
 
 test "seamless loop boundary fires downbeat with zero skipped beat-0 notes" {
+    provide { requiem_core.VstHost.Null } {
     // 1-bar (4 beat) loop with a single beat-0 Metal Kick; seek to beat 3.98 so the 512-sample block
     // straddles loop_end (4.0) and wraps to 0.0 — beat 0.0 MUST fire right on the wrap sample!
     let p = requiem_core.Project.new_empty()
@@ -122,6 +125,7 @@ test "seamless loop boundary fires downbeat with zero skipped beat-0 notes" {
     let post_rms = rms_stereo(l.view_of()[450..2048], r.view_of()[450..2048])
     assert(pre_rms < 0.001)
     assert(post_rms > 0.10)
+    }
 }
 
 test "fl studio style slide note glides pitch smoothly without retriggering" {

@@ -2,6 +2,28 @@ namespace requiem_core
 
 pub const NUM_PARTIALS: u64 = 64u64
 
+/// Pure-Blood live VST2/VST3 host service — answered by `VstHost.Null` in headless/unit tests
+/// and by `requiem_native.LiveVstHost` in the full studio app.
+pub service VstHost default VstHost.Null {
+    fn vst_status(handle: i32) -> i32
+    fn vst_note_on(handle: i32, pitch: u8, velocity: f32)
+    fn vst_note_off(handle: i32, pitch: u8)
+    fn vst_all_notes_off(handle: i32)
+    fn vst_destroy(handle: i32)
+    fn vst_destroy_all()
+    fn vst_process(handle: i32, bpm: f64, beat: f64, playing: bool, mut out_l: [f32], mut out_r: [f32]) -> bool
+}
+
+pub layer VstHost.Null: VstHost {
+    fn vst_status(handle: i32) -> i32 { 0 }
+    fn vst_note_on(handle: i32, pitch: u8, velocity: f32) {}
+    fn vst_note_off(handle: i32, pitch: u8) {}
+    fn vst_all_notes_off(handle: i32) {}
+    fn vst_destroy(handle: i32) {}
+    fn vst_destroy_all() {}
+    fn vst_process(handle: i32, bpm: f64, beat: f64, playing: bool, mut out_l: [f32], mut out_r: [f32]) -> bool { false }
+}
+
 @derive(Copy, Eq)
 pub struct Rgb {
     pub r: u8

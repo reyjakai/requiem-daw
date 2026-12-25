@@ -83,7 +83,7 @@ fn draw_studio(s: DawState, mut v: ui.View<Msg>) {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, requiem_native.NativeSys } {
+    provide { std.sys.Host, ui.WindowHost, requiem_native.NativeSys, requiem_native.LiveVstHost } {
         let args = std.os.args()
         for i in 0..args.len() {
             if args[i] == "--render-wav" && i + 1u64 < args.len() {
@@ -98,6 +98,57 @@ pub fn main() -> u8 {
                 let proj = requiem_core.Project.boss_battle_metal()
                 let _ = requiem_dsp.render_project_to_wav(proj, 44100u32, 12.0, out_path) catch { _ => return 1u8 }
                 let _ = std.sys.Stdio.write_out(std.bytes.of_str("Rendered Boss Metal WAV: ${out_path}\n").view_of()) catch { _ => () }
+                return 0u8
+            }
+            if args[i] == "--test-vst" && i + 2u64 < args.len() {
+                let vpath = args[i + 1u64]
+                let out_path = args[i + 2u64]
+                let empty: Vec<u8> = []
+                let h = requiem_native.vst_create(vpath, empty.view_of())
+                if h <= 0 { return 2u8 }
+                defer requiem_native.vst_destroy(h)
+                // Wait up to 8s for STA async load
+                let st: i32 = 1
+                let wait_i: u64 = 0u64
+                while st == 1 && wait_i < 800u64 {
+                    std.time.sleep(std.time.millis(10))
+                    st = requiem_native.vst_status(h)
+                    wait_i += 1u64
+                }
+                if st != 2 {
+                    let _ = std.sys.Stdio.write_out(std.bytes.of_str("VST load failed (status=${st}): ${vpath}\n").view_of()) catch { _ => () }
+                    return 3u8
+                }
+                // Allow sample-streaming plugins (Ample Bass, Odin III, MLDrums, Opus) to finish async sample preload
+                std.time.sleep(std.time.millis(1200))
+                // Play a 2-second test riff (E2, G2, A2, B2) through the live VST!
+                let total: u64 = 88200u64
+                let l = Vec.filled(total, 0.0f32)
+                let r = Vec.filled(total, 0.0f32)
+                let notes = [40u8, 43u8, 45u8, 47u8]
+                let pos: u64 = 0u64
+                let blk: u64 = 512u64
+                let cur_n: u64 = 99u64
+                while pos < total {
+                    let seg = pos / 22050u64
+                    if seg != cur_n && seg < 4u64 {
+                        if cur_n < 4u64 { requiem_native.vst_note_off(h, notes[cur_n]) }
+                        requiem_native.vst_note_on(h, notes[seg], 0.92)
+                        cur_n = seg
+                    }
+                    let n = std.num.min(blk, total - pos)
+                    let beat = (pos.to_f64() / 44100.0) * 2.0
+                    let _ = requiem_native.vst_process(h, 120.0, beat, true, mut l.items.slice_mut(pos, pos + n), mut r.items.slice_mut(pos, pos + n))
+                    pos += n
+                }
+                let wav = requiem_dsp.encode_wav_pcm16(l.view_of(), r.view_of(), 44100u32)
+                let _ = std.sys.Fs.write(out_path, wav) catch { _ => return 4u8 }
+                let pk: f32 = 0.0
+                for fi in 0..total {
+                    let a = std.f32.max(std.f32.abs(l[fi]), std.f32.abs(r[fi]))
+                    if a > pk { pk = a }
+                }
+                let _ = std.sys.Stdio.write_out(std.bytes.of_str("Live VST OK! peak=${fmt_f2(pk)} -> ${out_path}\n").view_of()) catch { _ => () }
                 return 0u8
             }
         }
@@ -117,6 +168,7 @@ pub fn main() -> u8 {
         }
         defer {
             save_window_config(requiem_native.is_maximized())
+            requiem_native.vst_destroy_all()
             requiem_native.midi_stop()
             requiem_native.audio_stop()
         }

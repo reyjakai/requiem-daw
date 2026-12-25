@@ -10,6 +10,13 @@ pub extern service NativeSys {
     fn dialog_file(is_save: i32, filter_kind: i32, mut out: [u8]) -> i32 = "req_dialog_file"
     fn vst_open_editor(path: [u8], title: [u8]) -> i32 = "req_vst_open_editor"
     fn vst_probe(path: [u8]) -> i32 = "req_vst_probe"
+    fn vst_create(path: [u8], state: [u8]) -> i32 = "req_vst_create"
+    fn vst_status(handle: i32) -> i32 = "req_vst_status"
+    fn vst_destroy(handle: i32) = "req_vst_destroy"
+    fn vst_destroy_all() = "req_vst_destroy_all"
+    fn vst_midi(handle: i32, status: u32, data1: u32, data2: u32) = "req_vst_midi"
+    fn vst_show_gui(handle: i32, title: [u8]) -> i32 = "req_vst_show_gui"
+    fn vst_process(handle: i32, bpm: f64, beat: f64, playing: i32, mut out_l: [f32], mut out_r: [f32]) -> i32 = "req_vst_process"
     fn reveal_in_explorer(path: [u8]) -> i32 = "req_reveal_in_explorer"
     fn poll_right_click(mut out_xy: [f32]) -> i32 = "req_poll_right_click"
     fn poll_middle_drag(mut out_vals: [f32]) -> i32 = "req_poll_middle_drag"
@@ -77,6 +84,63 @@ pub fn open_vst_editor(dll_path: str, title: str) -> bool needs { NativeSys } {
 pub fn vst_probe(path: str) -> i32 needs { NativeSys } {
     let pb = std.bytes.of_str(path)
     NativeSys.vst_probe(pb.view_of())
+}
+
+pub fn vst_create(path: str, state: [u8]) -> i32 needs { NativeSys } {
+    let pb = std.bytes.of_str(path)
+    NativeSys.vst_create(pb.view_of(), state)
+}
+
+/// 0=none, 1=loading, 2=ready, 3=error
+pub fn vst_status(handle: i32) -> i32 needs { NativeSys } {
+    NativeSys.vst_status(handle)
+}
+
+pub fn vst_destroy(handle: i32) needs { NativeSys } {
+    if handle > 0 { NativeSys.vst_destroy(handle) }
+}
+
+pub fn vst_destroy_all() needs { NativeSys } {
+    NativeSys.vst_destroy_all()
+}
+
+pub fn vst_note_on(handle: i32, pitch: u8, velocity: f32) needs { NativeSys } {
+    if handle <= 0 { return }
+    let v = std.num.clamp((velocity * 127.0).to_i32(), 1, 127).to_u32()
+    NativeSys.vst_midi(handle, 0x90u32, pitch.to_u32() & 0x7Fu32, v)
+}
+
+pub fn vst_note_off(handle: i32, pitch: u8) needs { NativeSys } {
+    if handle <= 0 { return }
+    NativeSys.vst_midi(handle, 0x80u32, pitch.to_u32() & 0x7Fu32, 0u32)
+}
+
+pub fn vst_all_notes_off(handle: i32) needs { NativeSys } {
+    if handle <= 0 { return }
+    NativeSys.vst_midi(handle, 0xB0u32, 123u32, 0u32)
+}
+
+pub fn vst_show_gui(handle: i32, title: str) -> bool needs { NativeSys } {
+    if handle <= 0 { return false }
+    let tb = std.bytes.of_str(title)
+    NativeSys.vst_show_gui(handle, tb.view_of()) != 0
+}
+
+pub fn vst_process(handle: i32, bpm: f64, beat: f64, playing: bool, mut out_l: [f32], mut out_r: [f32]) -> bool needs { NativeSys } {
+    if handle <= 0 { return false }
+    NativeSys.vst_process(handle, bpm, beat, if playing { 1 } else { 0 }, mut out_l, mut out_r) != 0
+}
+
+pub layer LiveVstHost: requiem_core.VstHost needs { NativeSys } {
+    fn vst_status(handle: i32) -> i32 { vst_status(handle) }
+    fn vst_note_on(handle: i32, pitch: u8, velocity: f32) { vst_note_on(handle, pitch, velocity) }
+    fn vst_note_off(handle: i32, pitch: u8) { vst_note_off(handle, pitch) }
+    fn vst_all_notes_off(handle: i32) { vst_all_notes_off(handle) }
+    fn vst_destroy(handle: i32) { vst_destroy(handle) }
+    fn vst_destroy_all() { vst_destroy_all() }
+    fn vst_process(handle: i32, bpm: f64, beat: f64, playing: bool, mut out_l: [f32], mut out_r: [f32]) -> bool {
+        vst_process(handle, bpm, beat, playing, mut out_l, mut out_r)
+    }
 }
 
 pub fn reveal_in_explorer(path: str) -> bool needs { NativeSys } {

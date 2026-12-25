@@ -54,3 +54,13 @@ int32_t req_poll_wheel(float *out_vals, size_t out_len) {
     (void)out_vals; (void)out_len;
     return 0;
 }
+int32_t req_vst_create(const uint8_t *p, size_t pl, const uint8_t *s, size_t sl) { (void)p;(void)pl;(void)s;(void)sl; return 0; }
+int32_t req_vst_status(int32_t h) { (void)h; return 0; }
+void req_vst_destroy(int32_t h) { (void)h; }
+void req_vst_destroy_all(void) {}
+void req_vst_midi(int32_t h, uint32_t st, uint32_t d1, uint32_t d2) { (void)h;(void)st;(void)d1;(void)d2; }
+int32_t req_vst_show_gui(int32_t h, const uint8_t *t, size_t tl) { (void)h;(void)t;(void)tl; return 0; }
+int32_t req_vst_process(int32_t h, double bpm, double beat, int32_t playing, float *l, size_t ll, float *r, size_t rl) {
+    (void)h;(void)bpm;(void)beat;(void)playing;(void)l;(void)ll;(void)r;(void)rl;
+    return 0;
+}
