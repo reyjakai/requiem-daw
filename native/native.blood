@@ -18,6 +18,7 @@ pub extern service NativeSys {
     fn midi_poll() -> u32 = "req_midi_poll"
     fn maximize_window() = "req_maximize_window"
     fn is_maximized() -> i32 = "req_is_maximized"
+    fn poll_wheel(mut out_vals: [f32]) -> i32 = "req_poll_wheel"
     fn get_env_path(kind: i32, mut out: [u8]) -> i32 = "req_get_env_path"
 }
 
@@ -107,6 +108,32 @@ pub fn midi_stop() needs { NativeSys } { NativeSys.midi_stop() }
 pub fn midi_poll() -> u32 needs { NativeSys } { NativeSys.midi_poll() }
 pub fn maximize_window() needs { NativeSys } { NativeSys.maximize_window() }
 pub fn is_maximized() -> bool needs { NativeSys } { NativeSys.is_maximized() != 0 }
+
+/// Returns (x, y, v_notches, h_notches, mods_mask, win_w, win_h) on Windows WM_MOUSEWHEEL.
+pub fn poll_wheel() -> Option<(f32, f32, f32, f32, u32, f32, f32)> needs { NativeSys } {
+    let vals = Vec.filled(7u64, 0.0f32)
+    let hit = NativeSys.poll_wheel(mut vals.items.slice_mut(0u64, 7u64))
+    if hit != 0 {
+        return .Some((vals[0u64], vals[1u64], vals[2u64], vals[3u64], vals[4u64].to_u32(), vals[5u64], vals[6u64]))
+    }
+    .None
+}
+
+pub fn env_fl_install_dir() -> Option<str> needs { NativeSys } {
+    let buf = Vec.filled(1024u64, 0u8)
+    let n = NativeSys.get_env_path(2, mut buf.items.slice_mut(0u64, 1024u64))
+    if n <= 0 { return .None }
+    let s = std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()]) catch { _ => "" }
+    if s.is_empty() { .None } else { .Some(move s) }
+}
+
+pub fn env_fl_data_dir() -> Option<str> needs { NativeSys } {
+    let buf = Vec.filled(1024u64, 0u8)
+    let n = NativeSys.get_env_path(3, mut buf.items.slice_mut(0u64, 1024u64))
+    if n <= 0 { return .None }
+    let s = std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()]) catch { _ => "" }
+    if s.is_empty() { .None } else { .Some(move s) }
+}
 
 pub fn env_appdata() -> Option<str> needs { NativeSys } {
     let buf = Vec.filled(1024u64, 0u8)

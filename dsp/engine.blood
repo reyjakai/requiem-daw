@@ -233,7 +233,7 @@ pub fn RenderCore.render_block(mut c: RenderCore, mut out_l: [f32], mut out_r: [
         }
 
         let rem = frames - pos
-        let n = std.num.min(rem, 64u64)
+        let n = rem
         let hit_loop = false
 
         if c.project.loop_enabled {

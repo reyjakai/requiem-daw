@@ -8,7 +8,7 @@ Package {
             c_sources: ["c/requiem_win.c"]
             include_dirs: ["c"]
             c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE"]
-            libs: ["winmm", "comdlg32", "ole32", "user32", "shell32"]
+            libs: ["winmm", "comdlg32", "ole32", "user32", "shell32", "advapi32"]
         }
         linux: Link {
             c_sources: ["c/requiem_unix.c"]
