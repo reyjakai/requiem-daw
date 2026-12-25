@@ -753,7 +753,10 @@ static volatile LONG g_wheel_mods = 0;
 static LRESULT CALLBACK req_wheel_getmsg_proc(int code, WPARAM wp, LPARAM lp) {
     if (code == HC_ACTION && wp == PM_REMOVE && lp) {
         MSG *m = (MSG *)lp;
-        if (m->message == WM_MOUSEWHEEL) {
+        if (m->message == WM_LBUTTONDBLCLK) {
+            // Convert rapid second clicks into normal WM_LBUTTONDOWN so fast button tapping never drops!
+            m->message = WM_LBUTTONDOWN;
+        } else if (m->message == WM_MOUSEWHEEL) {
             int16_t d = (int16_t)HIWORD(m->wParam);
             InterlockedExchangeAdd(&g_wheel_delta, (LONG)d);
             LONG mods = 0;
