@@ -1,0 +1,252 @@
+namespace requiem_core
+
+// Curated Verified Free & Open-Source Sound Packs Catalog + Pure-Blood FIPS 180-4 SHA-256.
+// Every direct-download pack uses an immutable pinned GitHub commit archive URL over HTTPS
+// and MUST pass cryptographic SHA-256 verification BEFORE any audio file is extracted.
+// Users can also freely add any local folder (`+ Folder`) or browse official external hubs.
+
+@derive(Copy, Eq)
+pub enum PackCategory {
+    Drums
+    GuitarBass
+    VgmSynth
+    Orchestra
+    NeuralAmps
+    CabIrs
+}
+
+pub fn PackCategory.label(c: PackCategory) -> str {
+    match c {
+        .Drums => "DRUMS"
+        .GuitarBass => "GUITAR / BASS"
+        .VgmSynth => "VGM / ORGAN"
+        .Orchestra => "ORCHESTRA"
+        .NeuralAmps => "NAM AMPS"
+        .CabIrs => "CAB IRs"
+    }
+}
+
+pub struct CuratedPack {
+    pub id: str
+    pub name: str
+    pub author: str
+    pub license: str
+    pub size_label: str
+    pub category: PackCategory
+    pub description: str
+    pub page_url: str
+    pub download_url: str   // Empty for external browse-only hubs (use page_url safely)
+    pub sha256: str         // Exact 64-char lowercase hex SHA-256 for immutable archive verification
+}
+
+pub fn CuratedPack.is_direct_verified(p: CuratedPack) -> bool {
+    !p.download_url.is_empty() && p.sha256.len() == 64u64
+}
+
+pub fn curated_sound_packs() -> Vec<CuratedPack> {
+    [
+        // === DIRECT 1-CLICK SHA-256 VERIFIED DOWNLOADS (Pure WAV + SFZ, Immutable Pinned Commits) ===
+        CuratedPack {
+            id: "tictokmen_retro_drums",
+            name: "RetroDrums 1 (VGM Kit)",
+            author: "TicTokMen / sfzinstruments",
+            license: "Open SFZ",
+            size_label: "1.9 MB",
+            category: .Drums,
+            description: "Crisp retro electronic & arcade VGM drum kit in native SFZ + WAV.",
+            page_url: "https://github.com/sfzinstruments/TicTokMen.RetroDrums1",
+            download_url: "https://codeload.github.com/sfzinstruments/TicTokMen.RetroDrums1/zip/0d1ba0a79f7616b302deb762f7390ba3c3cd1662",
+            sha256: "84a1743ce653fdcc6b8f7dda03248882f632087d57b9990f58d9496c450d56e7",
+        },
+        CuratedPack {
+            id: "karoryfer_cowsynth",
+            name: "Karoryfer Cowsynth (17 Patches)",
+            author: "Karoryfer Samples",
+            license: "CC0-1.0",
+            size_label: "14 MB",
+            category: .VgmSynth,
+            description: "17 gritty retro synth, organ, pad, and lead SFZ instruments for VGM.",
+            page_url: "https://github.com/sfzinstruments/karoryfer.cowsynth",
+            download_url: "https://codeload.github.com/sfzinstruments/karoryfer.cowsynth/zip/5a5b5afc2dabbe54cf9d75ab64711ce01862b42c",
+            sha256: "7406ae9c39cbc0a6d072d6fc8676f910096faec84e1325eda777c936d7e198cb",
+        },
+        CuratedPack {
+            id: "orgue_eglise",
+            name: "Orgue Eglise (Gothic Pipe Organ)",
+            author: "sfzinstruments",
+            license: "Open SFZ",
+            size_label: "28 MB",
+            category: .VgmSynth,
+            description: "Authentic cathedral pipe organ (5 stops) for Castlevania & symphonic metal.",
+            page_url: "https://github.com/sfzinstruments/OrgueEglise",
+            download_url: "https://codeload.github.com/sfzinstruments/OrgueEglise/zip/cd027185ed418b6c38783420da4648fad34947ce",
+            sha256: "2509a9455e0ecb562a96e24a22677f87d9dd7738f8bd3b2c95494b3041264a26",
+        },
+        CuratedPack {
+            id: "karoryfer_emilyguitar",
+            name: "Karoryfer Emily Guitar (DI SFZ)",
+            author: "Karoryfer Samples",
+            license: "CC0-1.0",
+            size_label: "103 MB",
+            category: .GuitarBass,
+            description: "Clean electric guitar DI samples (6 SFZ presets) — run straight into CryptAmp 4x!",
+            page_url: "https://github.com/sfzinstruments/karoryfer.emilyguitar",
+            download_url: "https://codeload.github.com/sfzinstruments/karoryfer.emilyguitar/zip/b4920dc662fd9cad6dcaccdeecffdd91c8725d8c",
+            sha256: "66d8bdf802842df23ee56edb265b8a1e5f8ac2686616b5d0a22eb5e85e5183f1",
+        },
+
+        // === OFFICIAL COMMUNITY HUBS (Large Multi-GB Packs & Custom Capture Directories) ===
+        CuratedPack {
+            id: "sm_drums",
+            name: "SM Drums (2.2 GB Collector Kit)",
+            author: "sfzinstruments",
+            license: "Public Domain",
+            size_label: "2.2 GB",
+            category: .Drums,
+            description: "Massive multi-velocity & round-robin acoustic kit (WAV + SFZ). Crushes with Drum Smash.",
+            page_url: "https://sfzinstruments.github.io/drums/sm_drums/",
+            download_url: "",
+            sha256: "",
+        },
+        CuratedPack {
+            id: "muldjord_kit",
+            name: "MuldjordKit (Metal Double-Kick)",
+            author: "DrumGizmo / sfzinstruments",
+            license: "CC-BY-4.0",
+            size_label: "337 MB",
+            category: .Drums,
+            description: "Tight metal & punk drum kit with alternating L/R double-kick and biting snare.",
+            page_url: "https://sfzinstruments.github.io/drums/muldjord_kit/",
+            download_url: "",
+            sha256: "",
+        },
+        CuratedPack {
+            id: "karoryfer_growlybass",
+            name: "Karoryfer Growly Bass (Metal DI)",
+            author: "Karoryfer Samples",
+            license: "CC0-1.0",
+            size_label: "160 MB",
+            category: .GuitarBass,
+            description: "Aggressive rock/metal electric bass DI (7 SFZ presets) — slam into CryptBass Grit!",
+            page_url: "https://github.com/sfzinstruments/karoryfer.growlybass",
+            download_url: "https://codeload.github.com/sfzinstruments/karoryfer.growlybass/zip/4f483268fc66b5a6d5781d421c0d11b8d08d3fc6",
+            sha256: "3571f2132189b0ab1f526f18d79b92c2cbc6774bb3dbd910b15f77ef1b5a53fe",
+        },
+        CuratedPack {
+            id: "vsco2_ce",
+            name: "VSCO 2 Community Orchestra (SFZ)",
+            author: "Versilian Studios / sgossner",
+            license: "CC0-1.0",
+            size_label: "2.3 GB",
+            category: .Orchestra,
+            description: "Chamber strings, brass, choir, harp & folk instruments (SFZ branch) for RPG VGM.",
+            page_url: "https://github.com/sgossner/VSCO-2-CE/tree/SFZ",
+            download_url: "",
+            sha256: "",
+        },
+        CuratedPack {
+            id: "tone3000_nam",
+            name: "TONE3000 Free .nam Metal Amps",
+            author: "TONE3000 Community",
+            license: "Community Free",
+            size_label: "Browse",
+            category: .NeuralAmps,
+            description: "Thousands of free 5150, Dual Rectifier, ENGL Savage & Darkglass .nam captures.",
+            page_url: "https://www.tone3000.com/",
+            download_url: "",
+            sha256: "",
+        },
+        CuratedPack {
+            id: "sfz_hub",
+            name: "SFZ Instruments Open Directory",
+            author: "sfzinstruments.github.io",
+            license: "CC0 / CC-BY",
+            size_label: "Browse",
+            category: .CabIrs,
+            description: "Full open-source catalog of free SFZ kits, pianos, strings, and world instruments.",
+            page_url: "https://sfzinstruments.github.io/",
+            download_url: "",
+            sha256: "",
+        },
+    ]
+}
+
+// ============================================================================
+// Pure-Blood FIPS 180-4 SHA-256 (for unit tests & pure-Blood integrity checks)
+// ============================================================================
+
+priv fn rotr32(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32u32 - n))
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let k: [u32] = [
+        0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32, 0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+        0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32, 0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+        0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32, 0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+        0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32, 0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+        0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32, 0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+        0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32, 0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+        0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32, 0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+        0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32, 0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+    ]
+    let h0: u32 = 0x6a09e667u32
+    let h1: u32 = 0xbb67ae85u32
+    let h2: u32 = 0x3c6ef372u32
+    let h3: u32 = 0xa54ff53au32
+    let h4: u32 = 0x510e527fu32
+    let h5: u32 = 0x9b05688cu32
+    let h6: u32 = 0x1f83d9abu32
+    let h7: u32 = 0x5be0cd19u32
+
+    let bit_len: u64 = data.len() * 8u64
+    let pad = Vec.with_capacity(data.len() + 72u64)
+    for b in data { pad.push(b) }
+    pad.push(0x80u8)
+    while (pad.len() % 64u64) != 56u64 { pad.push(0u8) }
+    for j in 0..8u64 {
+        let sh = (7u64 - j) * 8u64
+        pad.push(((bit_len >> sh) & 0xFFu64).to_u8())
+    }
+
+    let w = Vec.filled(64u64, 0u32)
+    let off: u64 = 0u64
+    while off < pad.len() {
+        for i in 0..16u64 {
+            let p = off + i * 4u64
+            w[i] = (pad[p].to_u32() << 24u32) | (pad[p + 1u64].to_u32() << 16u32) | (pad[p + 2u64].to_u32() << 8u32) | pad[p + 3u64].to_u32()
+        }
+        for i in 16..64u64 {
+            let s0 = rotr32(w[i - 15u64], 7u32) ^ rotr32(w[i - 15u64], 18u32) ^ (w[i - 15u64] >> 3u32)
+            let s1 = rotr32(w[i - 2u64], 17u32) ^ rotr32(w[i - 2u64], 19u32) ^ (w[i - 2u64] >> 10u32)
+            w[i] = w[i - 16u64].wrapping_add(s0).wrapping_add(w[i - 7u64]).wrapping_add(s1)
+        }
+        let a = h0; let b = h1; let c = h2; let d = h3
+        let e = h4; let f = h5; let g = h6; let h = h7
+        for i in 0..64u64 {
+            let s1 = rotr32(e, 6u32) ^ rotr32(e, 11u32) ^ rotr32(e, 25u32)
+            let ch = (e & f) ^ ((e ^ 0xFFFFFFFFu32) & g)
+            let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(k[i]).wrapping_add(w[i])
+            let s0 = rotr32(a, 2u32) ^ rotr32(a, 13u32) ^ rotr32(a, 22u32)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let t2 = s0.wrapping_add(maj)
+            h = g; g = f; f = e; e = d.wrapping_add(t1)
+            d = c; c = b; b = a; a = t1.wrapping_add(t2)
+        }
+        h0 = h0.wrapping_add(a); h1 = h1.wrapping_add(b); h2 = h2.wrapping_add(c); h3 = h3.wrapping_add(d)
+        h4 = h4.wrapping_add(e); h5 = h5.wrapping_add(f); h6 = h6.wrapping_add(g); h7 = h7.wrapping_add(h)
+        off += 64u64
+    }
+
+    let hex_chars: [u8] = [48u8,49u8,50u8,51u8,52u8,53u8,54u8,55u8,56u8,57u8,97u8,98u8,99u8,100u8,101u8,102u8]
+    let words: [u32] = [h0, h1, h2, h3, h4, h5, h6, h7]
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for wd in words {
+        for b in 0..4u64 {
+            let v = ((wd >> ((3u64 - b).to_u32() * 8u32)) & 0xFFu32).to_u64()
+            out.push_byte(hex_chars[v >> 4u64])
+            out.push_byte(hex_chars[v & 0x0Fu64])
+        }
+    }
+    out.to_str() catch { _ => "" }
+}

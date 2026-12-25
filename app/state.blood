@@ -86,6 +86,15 @@ pub enum MasterParamId {
     HighDb
     StereoWidth
     CeilingDb
+    DrumBusGlue
+    DrumBusVol
+    GuitarBusGlue
+    GuitarBusVol
+    SynthBusGlue
+    SynthBusVol
+    AuxRevSize
+    AuxDlyFb
+    RefGainDb
 }
 
 @derive(Copy, Eq)
@@ -140,45 +149,67 @@ pub enum SamplerParamId {
 
 @derive(Copy, Eq)
 pub enum FxParamId {
+    PreGainDb
+    StereoWidth
     AmpGain
     AmpBass
     AmpMid
     AmpTreble
     AmpGate
+    BassGritDrive
+    BassGritBlend
+    BassGritTone
     CrushBits
     CrushDownsample
     CrushMix
     DrumPunch
     DrumSmash
     DrumRoom
+    EqHpfHz
     EqLow
+    EqMidFreq
     EqMid
     EqHigh
+    EqLpfHz
     DelayMix
     DelayFeedback
     ReverbMix
     ReverbSize
     DoubleTrack
+    SidechainDepth
+    SidechainRelease
+    SendReverb
+    SendDelay
 }
 
 @derive(Copy, Eq)
 pub enum FxToggleId {
+    PhaseInvert
+    MonoBass
     Amp
     AmpBoost
     AmpCab
     CabModelCycle
     NamToggle
+    BassGrit
     Crush
     DrumFx
     DelayDivCycle
+    CycleSidechainSource
+    CycleBus
 }
 
 @derive(Copy, Eq)
 pub enum FxPresetKind {
     MetalRhythm
     LeadShred
+    MetalBassGrit
     BitCrusher8
     MetalDrumBus
+    EqGuitarCarve
+    EqBassPocket
+    EqVgmSparkle
+    EqFlat
     BypassAll
 }
 
@@ -258,11 +289,20 @@ pub enum Msg {
     // Homemade FX Rack & Master Bus editing
     ToggleFx { which: FxToggleId }
     SetFxParam { param: FxParamId, norm: f32 }
+    SetEqMidPoint { freq_norm: f32, gain_norm: f32 }
     ApplyFxPreset { kind: FxPresetKind }
     LoadCabIrDialog
     LoadNamDialog
     SetMasterParam { param: MasterParamId, norm: f32 }
     ApplyMasterPreset { kind: MasterPresetKind }
+    CycleAuxDelayDiv
+    LoadRefTrackDialog
+    ToggleRefAB
+    ClearRefTrack
+    OpenPacksModal
+    ClosePacksModal
+    DownloadVerifiedPack { idx: u64 }
+    OpenPackUrl { url: str }
 
     // Automation editing
     ToggleTrackAuto
@@ -394,6 +434,11 @@ pub struct DawState {
     pub show_inspector: bool = true
     pub show_synth_rack: bool = false
     pub show_export_modal: bool = false
+    pub show_packs_modal: bool = false
+    pub pack_dl_id: str = ""
+    pub pack_dl_status: i32 = 0
+    pub pack_dl_pct: i32 = 0
+    pub pack_dl_msg: str = ""
     pub export_fmt: ExportFormat = ExportFormat.Wav24
     pub export_sr: u32 = 44100u32
     pub export_vgm_loop: bool = false
@@ -656,6 +701,7 @@ pub fn DawState.init() -> DawState needs { std.sys.Fs, requiem_native.NativeSys,
         scan_ext_files(std.path.join(ad, "RequiemDAW/kits"), ".prismkit", mut kits)
         scan_ext_files(std.path.join(ad, "RequiemDAW/kits"), ".sfz", mut kits)
         scan_ext_files(std.path.join(ad, "RequiemDAW/sfz"), ".sfz", mut kits)
+        scan_custom_folder(std.path.join(ad, "RequiemDAW/packs"), 3u64, 96u64, mut kits)
         scan_ext_files(std.path.join(ad, "PrismDAW/kits"), ".prismkit", mut kits)
     }
     let want_max = load_saved_maximized()
@@ -927,6 +973,28 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             s.pump_audio()
             s.load_anim_tick += 1u64
             s.step_track_loader()
+
+            // Poll background SHA-256 Verified Sound Pack download progress!
+            if s.pack_dl_status == 1 || s.pack_dl_status == 2 || s.pack_dl_status == 3 {
+                let ps = requiem_native.pack_poll_status()
+                s.pack_dl_status = ps.0
+                s.pack_dl_pct = ps.1
+                s.pack_dl_msg = ps.2.clone()
+                if ps.0 == 4 {
+                    s.status_msg = "Pack verified (SHA-256) & installed! Refreshing Browser..."
+                    if requiem_native.env_appdata() is .Some(ad) {
+                        let pdir = std.path.join(ad, "RequiemDAW/packs")
+                        s.portable_kits.clear()
+                        scan_ext_files(std.path.join(ad, "RequiemDAW/kits"), ".prismkit", mut s.portable_kits)
+                        scan_ext_files(std.path.join(ad, "RequiemDAW/kits"), ".sfz", mut s.portable_kits)
+                        scan_ext_files(std.path.join(ad, "RequiemDAW/sfz"), ".sfz", mut s.portable_kits)
+                        scan_custom_folder(pdir, 3u64, 96u64, mut s.portable_kits)
+                        scan_ext_files(std.path.join(ad, "PrismDAW/kits"), ".prismkit", mut s.portable_kits)
+                    }
+                } else if ps.0 < 0 {
+                    s.status_msg = ps.2.clone()
+                }
+            }
 
             // Poll live hardware USB MIDI keyboard input!
             if s.midi_in_active && s.selected_track < s.core.project.tracks.len() {
@@ -1610,6 +1678,8 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
         .ToggleFx { which } => {
             if s.selected_track < s.core.project.tracks.len() {
                 match which {
+                    .PhaseInvert => s.core.project.tracks[s.selected_track].fx.phase_invert = !s.core.project.tracks[s.selected_track].fx.phase_invert
+                    .MonoBass => s.core.project.tracks[s.selected_track].fx.mono_bass = !s.core.project.tracks[s.selected_track].fx.mono_bass
                     .Amp => s.core.project.tracks[s.selected_track].fx.amp_enabled = !s.core.project.tracks[s.selected_track].fx.amp_enabled
                     .AmpBoost => s.core.project.tracks[s.selected_track].fx.amp_boost = !s.core.project.tracks[s.selected_track].fx.amp_boost
                     .AmpCab => s.core.project.tracks[s.selected_track].fx.amp_cab = !s.core.project.tracks[s.selected_track].fx.amp_cab
@@ -1629,9 +1699,28 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                             s.status_msg = "Load a .nam Neural Amp profile first!"
                         }
                     }
+                    .BassGrit => s.core.project.tracks[s.selected_track].fx.bass_grit_enabled = !s.core.project.tracks[s.selected_track].fx.bass_grit_enabled
                     .Crush => s.core.project.tracks[s.selected_track].fx.crush_enabled = !s.core.project.tracks[s.selected_track].fx.crush_enabled
                     .DrumFx => s.core.project.tracks[s.selected_track].fx.drum_fx_enabled = !s.core.project.tracks[s.selected_track].fx.drum_fx_enabled
                     .DelayDivCycle => s.core.project.tracks[s.selected_track].fx.delay_div = (s.core.project.tracks[s.selected_track].fx.delay_div + 1u8) % 4u8
+                    .CycleBus => {
+                        let nb = (s.core.project.tracks[s.selected_track].bus + 1u8) % 4u8
+                        s.core.project.tracks[s.selected_track].bus = nb
+                        s.status_msg = "Routed track -> ${requiem_core.mix_bus_label(nb)}"
+                    }
+                    .CycleSidechainSource => {
+                        let cur_id = s.core.project.tracks[s.selected_track].fx.sidechain_source_id
+                        let self_id = s.core.project.tracks[s.selected_track].id
+                        let next_id: u64 = 0u64
+                        let found_cur = cur_id == 0u64
+                        for tr in s.core.project.tracks {
+                            if tr.id == self_id { continue }
+                            if found_cur { next_id = tr.id; break }
+                            if tr.id == cur_id { found_cur = true }
+                        }
+                        s.core.project.tracks[s.selected_track].fx.sidechain_source_id = next_id
+                        s.status_msg = if next_id == 0u64 { "Sidechain Ducking OFF" } else { "Sidechain Ducking armed from track #${next_id}" }
+                    }
                 }
             }
         }
@@ -1673,38 +1762,91 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             if s.selected_track < s.core.project.tracks.len() {
                 let v = std.f32.clamp(norm, 0.0, 1.0)
                 match param {
+                    .PreGainDb => s.core.project.tracks[s.selected_track].fx.pre_gain_db = v * 36.0 - 18.0
+                    .StereoWidth => s.core.project.tracks[s.selected_track].fx.stereo_width = v * 1.8
                     .AmpGain => s.core.project.tracks[s.selected_track].fx.amp_gain = v
                     .AmpBass => s.core.project.tracks[s.selected_track].fx.amp_bass = v * 2.0 - 1.0
                     .AmpMid => s.core.project.tracks[s.selected_track].fx.amp_mid = v * 2.0 - 1.0
                     .AmpTreble => s.core.project.tracks[s.selected_track].fx.amp_treble = v * 2.0 - 1.0
                     .AmpGate => s.core.project.tracks[s.selected_track].fx.amp_gate = v
+                    .BassGritDrive => s.core.project.tracks[s.selected_track].fx.bass_grit_drive = v
+                    .BassGritBlend => s.core.project.tracks[s.selected_track].fx.bass_grit_blend = v
+                    .BassGritTone => s.core.project.tracks[s.selected_track].fx.bass_grit_tone = v
                     .CrushBits => s.core.project.tracks[s.selected_track].fx.crush_bits = 3.0 + v * 13.0
                     .CrushDownsample => s.core.project.tracks[s.selected_track].fx.crush_downsample = 1.0 + v * 23.0
                     .CrushMix => s.core.project.tracks[s.selected_track].fx.crush_mix = v
                     .DrumPunch => s.core.project.tracks[s.selected_track].fx.drum_punch = v
                     .DrumSmash => s.core.project.tracks[s.selected_track].fx.drum_smash = v
                     .DrumRoom => s.core.project.tracks[s.selected_track].fx.drum_room = v
+                    .EqHpfHz => s.core.project.tracks[s.selected_track].fx.eq_hpf_hz = 20.0 + v * 280.0
                     .EqLow => s.core.project.tracks[s.selected_track].fx.eq_low_db = v * 24.0 - 12.0
+                    .EqMidFreq => s.core.project.tracks[s.selected_track].fx.eq_mid_freq = 180.0 * std.f32.exp2(v * 5.05)
                     .EqMid => s.core.project.tracks[s.selected_track].fx.eq_mid_db = v * 24.0 - 12.0
                     .EqHigh => s.core.project.tracks[s.selected_track].fx.eq_high_db = v * 24.0 - 12.0
+                    .EqLpfHz => s.core.project.tracks[s.selected_track].fx.eq_lpf_hz = 2500.0 + v * 17500.0
                     .DelayMix => s.core.project.tracks[s.selected_track].fx.delay_mix = v
                     .DelayFeedback => s.core.project.tracks[s.selected_track].fx.delay_feedback = v * 0.84
                     .ReverbMix => s.core.project.tracks[s.selected_track].fx.reverb_mix = v
                     .ReverbSize => s.core.project.tracks[s.selected_track].fx.reverb_size = 0.2 + v * 0.8
                     .DoubleTrack => s.core.project.tracks[s.selected_track].fx.double_track = v
+                    .SidechainDepth => s.core.project.tracks[s.selected_track].fx.sidechain_depth = v
+                    .SidechainRelease => s.core.project.tracks[s.selected_track].fx.sidechain_release = 0.04 + v * 0.36
+                    .SendReverb => s.core.project.tracks[s.selected_track].send_reverb = v
+                    .SendDelay => s.core.project.tracks[s.selected_track].send_delay = v
                 }
+            }
+        }
+        .SetEqMidPoint { freq_norm, gain_norm } => {
+            if s.selected_track < s.core.project.tracks.len() {
+                let hz = std.f32.clamp(30.0 * std.f32.exp2(std.f32.clamp(freq_norm, 0.0, 1.0) * 9.23), 180.0, 6000.0)
+                let db = std.f32.clamp((std.f32.clamp(gain_norm, 0.0, 1.0) - 0.5) * 24.0, -12.0, 12.0)
+                s.core.project.tracks[s.selected_track].fx.eq_mid_freq = hz
+                s.core.project.tracks[s.selected_track].fx.eq_mid_db = db
             }
         }
         .ApplyFxPreset { kind } => {
             if s.selected_track < s.core.project.tracks.len() {
-                s.core.project.tracks[s.selected_track].fx = match kind {
-                    .MetalRhythm => requiem_core.TrackFxParams { amp_enabled: true, amp_gain: 0.80, amp_bass: 0.22, amp_mid: -0.30, amp_treble: 0.36, amp_gate: 0.16, amp_cab: true, eq_high_db: 2.0, double_track: 0.65 }
-                    .LeadShred => requiem_core.TrackFxParams { amp_enabled: true, amp_gain: 0.72, amp_bass: 0.05, amp_mid: 0.25, amp_treble: 0.35, amp_gate: 0.10, amp_cab: true, delay_mix: 0.28, delay_div: 1u8, delay_feedback: 0.42, reverb_mix: 0.22, reverb_size: 0.78 }
-                    .BitCrusher8 => requiem_core.TrackFxParams { crush_enabled: true, crush_bits: 6.0, crush_downsample: 4.5, crush_mix: 0.80, delay_mix: 0.15, delay_div: 0u8, delay_feedback: 0.28 }
-                    .MetalDrumBus => requiem_core.TrackFxParams { drum_fx_enabled: true, drum_punch: 0.72, drum_smash: 0.55, drum_room: 0.24, eq_low_db: 2.5, eq_high_db: 3.0 }
-                    .BypassAll => requiem_core.TrackFxParams {}
+                match kind {
+                    .MetalRhythm => s.core.project.tracks[s.selected_track].fx = requiem_core.TrackFxParams { amp_enabled: true, amp_gain: 0.80, amp_bass: 0.22, amp_mid: -0.30, amp_treble: 0.36, amp_gate: 0.14, amp_cab: true, eq_hpf_hz: 90.0, eq_high_db: 1.5, eq_lpf_hz: 11500.0, double_track: 0.65 }
+                    .LeadShred => s.core.project.tracks[s.selected_track].fx = requiem_core.TrackFxParams { amp_enabled: true, amp_gain: 0.72, amp_bass: 0.05, amp_mid: 0.25, amp_treble: 0.35, amp_gate: 0.08, amp_cab: true, cab_model: 1u8, eq_hpf_hz: 110.0, eq_mid_freq: 1600.0, eq_mid_db: 2.5, delay_mix: 0.28, delay_div: 1u8, delay_feedback: 0.42, reverb_mix: 0.22, reverb_size: 0.78 }
+                    .MetalBassGrit => s.core.project.tracks[s.selected_track].fx = requiem_core.TrackFxParams { mono_bass: true, bass_grit_enabled: true, bass_grit_drive: 0.72, bass_grit_blend: 0.58, bass_grit_tone: 0.68, eq_hpf_hz: 36.0, eq_low_db: 2.5, eq_mid_freq: 900.0, eq_mid_db: 3.0 }
+                    .BitCrusher8 => s.core.project.tracks[s.selected_track].fx = requiem_core.TrackFxParams { crush_enabled: true, crush_bits: 6.0, crush_downsample: 4.5, crush_mix: 0.80, delay_mix: 0.15, delay_div: 0u8, delay_feedback: 0.28 }
+                    .MetalDrumBus => s.core.project.tracks[s.selected_track].fx = requiem_core.TrackFxParams { drum_fx_enabled: true, drum_punch: 0.72, drum_smash: 0.55, drum_room: 0.24, eq_low_db: 2.5, eq_high_db: 3.0 }
+                    .EqGuitarCarve => {
+                        s.core.project.tracks[s.selected_track].fx.eq_hpf_hz = 95.0
+                        s.core.project.tracks[s.selected_track].fx.eq_low_db = -1.0
+                        s.core.project.tracks[s.selected_track].fx.eq_mid_freq = 4000.0
+                        s.core.project.tracks[s.selected_track].fx.eq_mid_db = -4.5
+                        s.core.project.tracks[s.selected_track].fx.eq_high_db = 1.5
+                        s.core.project.tracks[s.selected_track].fx.eq_lpf_hz = 11000.0
+                    }
+                    .EqBassPocket => {
+                        s.core.project.tracks[s.selected_track].fx.eq_hpf_hz = 35.0
+                        s.core.project.tracks[s.selected_track].fx.eq_low_db = 3.0
+                        s.core.project.tracks[s.selected_track].fx.eq_mid_freq = 320.0
+                        s.core.project.tracks[s.selected_track].fx.eq_mid_db = -3.5
+                        s.core.project.tracks[s.selected_track].fx.eq_high_db = 2.0
+                        s.core.project.tracks[s.selected_track].fx.eq_lpf_hz = 8500.0
+                    }
+                    .EqVgmSparkle => {
+                        s.core.project.tracks[s.selected_track].fx.eq_hpf_hz = 120.0
+                        s.core.project.tracks[s.selected_track].fx.eq_low_db = 0.0
+                        s.core.project.tracks[s.selected_track].fx.eq_mid_freq = 2400.0
+                        s.core.project.tracks[s.selected_track].fx.eq_mid_db = 2.5
+                        s.core.project.tracks[s.selected_track].fx.eq_high_db = 3.5
+                        s.core.project.tracks[s.selected_track].fx.eq_lpf_hz = 18500.0
+                    }
+                    .EqFlat => {
+                        s.core.project.tracks[s.selected_track].fx.eq_hpf_hz = 20.0
+                        s.core.project.tracks[s.selected_track].fx.eq_low_db = 0.0
+                        s.core.project.tracks[s.selected_track].fx.eq_mid_freq = 950.0
+                        s.core.project.tracks[s.selected_track].fx.eq_mid_db = 0.0
+                        s.core.project.tracks[s.selected_track].fx.eq_high_db = 0.0
+                        s.core.project.tracks[s.selected_track].fx.eq_lpf_hz = 20000.0
+                    }
+                    .BypassAll => s.core.project.tracks[s.selected_track].fx = requiem_core.TrackFxParams {}
                 }
-                s.status_msg = "Applied FX Rack preset to active track"
+                s.status_msg = "Applied FX / EQ preset to active track"
             }
         }
         .SetMasterParam { param, norm } => {
@@ -1715,15 +1857,94 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 .HighDb => s.core.project.master_fx.high_db = v * 12.0 - 6.0
                 .StereoWidth => s.core.project.master_fx.stereo_width = v * 1.6
                 .CeilingDb => s.core.project.master_fx.ceiling_db = -3.0 + v * 2.9
+                .DrumBusGlue => s.core.project.master_fx.drum_bus_glue = v
+                .DrumBusVol => s.core.project.master_fx.drum_bus_vol = v * 1.5
+                .GuitarBusGlue => s.core.project.master_fx.guitar_bus_glue = v
+                .GuitarBusVol => s.core.project.master_fx.guitar_bus_vol = v * 1.5
+                .SynthBusGlue => s.core.project.master_fx.synth_bus_glue = v
+                .SynthBusVol => s.core.project.master_fx.synth_bus_vol = v * 1.5
+                .AuxRevSize => s.core.project.master_fx.aux_reverb_size = 0.2 + v * 0.8
+                .AuxDlyFb => s.core.project.master_fx.aux_delay_fb = v * 0.84
+                .RefGainDb => s.core.project.master_fx.ref_gain_db = -18.0 + v * 24.0
             }
         }
         .ApplyMasterPreset { kind } => {
+            let prev = s.core.project.master_fx
             s.core.project.master_fx = match kind {
-                .MetalMaster => requiem_core.MasterFxParams { glue_comp: 0.55, low_db: 1.8, high_db: 1.5, stereo_width: 1.18, ceiling_db: -0.2 }
-                .VgmArcade => requiem_core.MasterFxParams { glue_comp: 0.38, low_db: 1.2, high_db: 2.2, stereo_width: 1.25, ceiling_db: -0.3 }
-                .CleanFlat => requiem_core.MasterFxParams { glue_comp: 0.0, low_db: 0.0, high_db: 0.0, stereo_width: 1.0, ceiling_db: -0.3 }
+                .MetalMaster => requiem_core.MasterFxParams { glue_comp: 0.55, low_db: 1.8, high_db: 1.5, stereo_width: 1.18, ceiling_db: -0.2, drum_bus_glue: prev.drum_bus_glue, drum_bus_vol: prev.drum_bus_vol, guitar_bus_glue: prev.guitar_bus_glue, guitar_bus_vol: prev.guitar_bus_vol, synth_bus_glue: prev.synth_bus_glue, synth_bus_vol: prev.synth_bus_vol, aux_reverb_size: prev.aux_reverb_size, aux_delay_div: prev.aux_delay_div, aux_delay_fb: prev.aux_delay_fb, ref_active: prev.ref_active, ref_gain_db: prev.ref_gain_db }
+                .VgmArcade => requiem_core.MasterFxParams { glue_comp: 0.38, low_db: 1.2, high_db: 2.2, stereo_width: 1.25, ceiling_db: -0.3, drum_bus_glue: prev.drum_bus_glue, drum_bus_vol: prev.drum_bus_vol, guitar_bus_glue: prev.guitar_bus_glue, guitar_bus_vol: prev.guitar_bus_vol, synth_bus_glue: prev.synth_bus_glue, synth_bus_vol: prev.synth_bus_vol, aux_reverb_size: prev.aux_reverb_size, aux_delay_div: prev.aux_delay_div, aux_delay_fb: prev.aux_delay_fb, ref_active: prev.ref_active, ref_gain_db: prev.ref_gain_db }
+                .CleanFlat => requiem_core.MasterFxParams { glue_comp: 0.0, low_db: 0.0, high_db: 0.0, stereo_width: 1.0, ceiling_db: -0.3, drum_bus_glue: prev.drum_bus_glue, drum_bus_vol: prev.drum_bus_vol, guitar_bus_glue: prev.guitar_bus_glue, guitar_bus_vol: prev.guitar_bus_vol, synth_bus_glue: prev.synth_bus_glue, synth_bus_vol: prev.synth_bus_vol, aux_reverb_size: prev.aux_reverb_size, aux_delay_div: prev.aux_delay_div, aux_delay_fb: prev.aux_delay_fb, ref_active: prev.ref_active, ref_gain_db: prev.ref_gain_db }
             }
             s.status_msg = "Applied Master Bus mastering preset"
+        }
+        .CycleAuxDelayDiv => {
+            s.core.project.master_fx.aux_delay_div = (s.core.project.master_fx.aux_delay_div + 1u8) % 4u8
+        }
+        .LoadRefTrackDialog => {
+            if requiem_native.open_file_dialog(1) is .Some(path) {
+                let loaded: Option<requiem_dsp.LoadedSample> = try requiem_dsp.load_wav_file(path)
+                if move loaded is .Some(smp) {
+                    let bname = requiem_core.file_basename(path)
+                    s.core.set_reference_track(move smp, bname.clone())
+                    s.status_msg = "Loaded Master Reference Track: ${bname} (toggle A/B in Master tab!)"
+                } else {
+                    s.status_msg = "Failed to decode reference WAV file"
+                }
+            }
+        }
+        .ToggleRefAB => {
+            if s.core.has_reference_track() {
+                s.core.project.master_fx.ref_active = !s.core.project.master_fx.ref_active
+                s.status_msg = if s.core.project.master_fx.ref_active {
+                    "A/B Reference: Listening to REF (${s.core.ref_name})"
+                } else {
+                    "A/B Reference: Listening to YOUR MIX"
+                }
+            } else {
+                s.status_msg = "Load a Reference WAV track first!"
+            }
+        }
+        .ClearRefTrack => {
+            s.core.clear_reference_track()
+            s.status_msg = "Cleared Master Reference Track"
+        }
+        .OpenPacksModal => {
+            s.open_menu = .None
+            s.show_packs_modal = true
+        }
+        .ClosePacksModal => {
+            s.show_packs_modal = false
+            requiem_native.pack_reset_status()
+        }
+        .DownloadVerifiedPack { idx } => {
+            let packs = requiem_core.curated_sound_packs()
+            if idx < packs.len() {
+                let pk = packs[idx]
+                if pk.is_direct_verified() {
+                    if requiem_native.env_appdata() is .Some(ad) {
+                        let dest = std.path.join(ad, "RequiemDAW/packs/${pk.id}")
+                        if requiem_native.pack_start_download(pk.download_url, dest, pk.sha256) {
+                            s.pack_dl_id = pk.id.clone()
+                            s.pack_dl_status = 1
+                            s.pack_dl_pct = 0
+                            s.pack_dl_msg = "Downloading ${pk.name} over verified HTTPS..."
+                            s.status_msg = s.pack_dl_msg.clone()
+                        } else {
+                            s.status_msg = "A pack download is already running — please wait"
+                        }
+                    }
+                } else {
+                    let _ = requiem_native.open_https_url(pk.page_url)
+                    s.status_msg = "Opened official pack page: ${pk.name}"
+                }
+            }
+        }
+        .OpenPackUrl { url } => {
+            if requiem_native.open_https_url(url) {
+                s.status_msg = "Opened verified HTTPS link in browser"
+            } else {
+                s.status_msg = "Blocked non-HTTPS URL"
+            }
         }
 
         // Automation controls

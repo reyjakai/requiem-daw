@@ -489,3 +489,125 @@ pub fn draw_spectrum_graph<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, width:
         }
     }
 }
+
+/// Live Real-Time 32-Band FFT Spectrum Analyzer + Interactive 4-Band Parametric EQ Curve!
+/// Dragging directly on the graph sweeps the Parametric Mid Bell frequency (200 Hz..5.5 kHz) and gain (-12..+12 dB).
+pub fn draw_fft_eq_graph<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    width: f32,
+    height: f32,
+    fft_bands: [f32],
+    fx: requiem_core.TrackFxParams,
+    show_eq_curve: bool,
+    on_drag: fn(f32, f32) -> Msg,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(9u8, 11u8, 16u8, 1.0)),
+        border: .Some(c_border()),
+        border_w: 1.0,
+        radius: 4.0,
+        clip_children: true,
+    })
+    v.row(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: height }, style: st }) { mut v =>
+        // Grid lines (0 dB horizontal + 100 Hz / 1 kHz / 10 kHz vertical log markers)
+        let mid_y = height * 0.50
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect { x: 1.0, y: mid_y - 0.5, w: width - 2.0, h: 1.0 },
+            fill: ui.Color.srgb(44u8, 52u8, 68u8, 0.70),
+        })
+        let ticks: [f32] = [0.19, 0.55, 0.90]
+        for tf in ticks {
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: tf * width, y: 1.0, w: 1.0, h: height - 2.0 },
+                fill: ui.Color.srgb(30u8, 36u8, 48u8, 0.75),
+            })
+        }
+
+        // 1. Live 32-band logarithmic FFT spectrum bars (glowing translucent crimson/amber)
+        let n = std.num.min(fft_bands.len(), 32u64)
+        if n > 0u64 {
+            let step = (width - 4.0) / n.to_f32()
+            let bw = std.f32.max(step - 1.4, 2.0)
+            for i in 0..n {
+                let amp = std.f32.clamp(fft_bands[i], 0.0, 1.0)
+                let bh = std.f32.max(amp * (height - 6.0), 1.0)
+                let x = 2.0 + i.to_f32() * step
+                let y = (height - 2.0) - bh
+                let col = if i < 8u64 {
+                    ui.Color.srgb(225u8, 55u8, 72u8, 0.52)
+                } else if i < 20u64 {
+                    ui.Color.srgb(240u8, 152u8, 56u8, 0.48)
+                } else {
+                    ui.Color.srgb(52u8, 211u8, 153u8, 0.46)
+                }
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y, w: bw, h: bh }, fill: col, radius: 0.8 })
+            }
+        }
+
+        // 2. Crisp Composite 4-Band Parametric EQ Curve (36 samples across 30 Hz..18 kHz)
+        if show_eq_curve {
+            let segs: u64 = 36u64
+            let dx = (width - 4.0) / segs.to_f32()
+            for i in 0..segs {
+                let f0 = i.to_f32() / segs.to_f32()
+                let hz = 30.0 * std.f32.exp2(f0 * 9.23)
+                let db = requiem_dsp.eval_eq_curve_db(fx, hz)
+                let cy = std.f32.clamp(mid_y - (db / 14.0) * (height * 0.44), 3.0, height - 4.0)
+                let cx = 2.0 + f0 * (width - 4.0)
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x: cx, y: cy - 1.1, w: std.f32.max(dx + 0.8, 2.5), h: 2.2 },
+                    fill: c_amber(),
+                    radius: 1.0,
+                })
+            }
+            // Interactive Mid-Bell Control Dot
+            let mf_norm = std.f32.clamp(std.f32.log2(std.f32.clamp(fx.eq_mid_freq, 180.0, 6000.0) / 30.0) / 9.23, 0.04, 0.96)
+            let mg_y = std.f32.clamp(mid_y - (fx.eq_mid_db / 14.0) * (height * 0.44), 5.0, height - 5.0)
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: 2.0 + mf_norm * (width - 4.0) - 4.0, y: mg_y - 4.0, w: 8.0, h: 8.0 },
+                fill: c_crimson_hi(),
+                radius: 4.0,
+            })
+            v.on_drag { ev =>
+                let nx = std.f32.clamp((ev.x - 2.0) / std.f32.max(ev.rect.w - 4.0, 1.0), 0.0, 1.0)
+                let ny = std.f32.clamp(1.0 - (ev.y / std.f32.max(ev.rect.h, 1.0)), 0.0, 1.0)
+                .Some(on_drag(nx, ny))
+            }
+            v.on_input { move ev =>
+                match ev.kind {
+                    .Down { button: .Left, .. } => {
+                        let nx = std.f32.clamp((ev.x - 2.0) / std.f32.max(ev.rect.w - 4.0, 1.0), 0.0, 1.0)
+                        let ny = std.f32.clamp(1.0 - (ev.y / std.f32.max(ev.rect.h, 1.0)), 0.0, 1.0)
+                        .Send(on_drag(nx, ny))
+                    }
+                    _ => .Pass
+                }
+            }
+        }
+    }
+}
+
+/// Master Bus Stereo Phase Correlation Meter (-1.0 Out-of-Phase Red .. 0.0 Wide Amber .. +1.0 Mono-Safe Emerald).
+pub fn draw_phase_corr_meter<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, width: f32, height: f32, corr: f32) {
+    let st = v.style(ui.Style {
+        bg: .Some(c_well()),
+        border: .Some(c_border()),
+        border_w: 1.0,
+        radius: 3.0,
+        clip_children: true,
+    })
+    v.row(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: height }, style: st }) { mut v =>
+        let mid = width * 0.5
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: mid - 0.5, y: 1.0, w: 1.0, h: height - 2.0 }, fill: c_border_hi() })
+        let c_val = std.f32.clamp(corr, -1.0, 1.0)
+        let col = if c_val < -0.15 { c_crimson_hi() } else if c_val < 0.25 { c_amber() } else { c_emerald() }
+        if c_val >= 0.0 {
+            let bw = std.f32.max(c_val * (mid - 2.0), 2.0)
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: mid, y: 2.0, w: bw, h: height - 4.0 }, fill: col, radius: 1.5 })
+        } else {
+            let bw = std.f32.max((-c_val) * (mid - 2.0), 2.0)
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: mid - bw, y: 2.0, w: bw, h: height - 4.0 }, fill: col, radius: 1.5 })
+        }
+    }
+}
