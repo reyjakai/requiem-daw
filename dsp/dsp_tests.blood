@@ -10,9 +10,9 @@ priv fn rms_stereo(l: [f32], r: [f32]) -> f32 {
     std.f64.sqrt(sum / std.f64.max((l.len() * 2u64).to_f64(), 1.0)).to_f32()
 }
 
-test "all 14 synth presets produce clean stereo audio" {
+test "all 16 synth presets (including 16-bit genesis fm) produce clean stereo audio" {
     let presets = requiem_core.SynthParams.presets()
-    assert(presets.len() == 14u64)
+    assert(presets.len() == 16u64)
     for pr in presets {
         let synth = RequiemSynth.new(44100.0)
         synth.note_on(60u8, 0.90, pr)
@@ -240,5 +240,40 @@ test "audio track streams waveform clip and live monitor through cryptamp fx" {
         let mr = Vec.filled(512u64, 0.0f32)
         core.render_block(mut ml.items.slice_mut(0u64, 512u64), mut mr.items.slice_mut(0u64, 512u64))
         assert(rms_stereo(ml.view_of(), mr.view_of()) > 0.05)
+    }
+}
+
+test "stereo metal double-tracker widens mono signal and master bus populates live scope" {
+    provide { requiem_core.VstHost.Null } {
+        // 1. Verify Double-Tracker produces genuine L/R stereo decorrelation from mono input
+        let l = Vec.filled(2048u64, 0.0f32)
+        let r = Vec.filled(2048u64, 0.0f32)
+        for i in 0..2048u64 {
+            let v = std.f32.sin(i.to_f32() * 165.0 * std.f32.TAU / 44100.0) * 0.5
+            l[i] = v
+            r[i] = v
+        }
+        let fx_proc = TrackFxProcessor.new(44100.0)
+        let fx = requiem_core.TrackFxParams { double_track: 0.85 }
+        fx_proc.process_block(fx, 180.0, mut l.items.slice_mut(0u64, 2048u64), mut r.items.slice_mut(0u64, 2048u64))
+        let diff_sum: f32 = 0.0
+        for i in 800..2048u64 { diff_sum += std.f32.abs(l[i] - r[i]) }
+        assert(diff_sum > 40.0)
+
+        // 2. Verify Master Bus Chain (Glue + Tilt EQ + Stereo Width + Ceiling) populates live 64-pt oscilloscope
+        let proj = requiem_core.Project.boss_battle_metal()
+        proj.master_fx = requiem_core.MasterFxParams { glue_comp: 0.55, low_db: 2.0, high_db: 1.5, stereo_width: 1.25, ceiling_db: -0.5 }
+        let core = RenderCore.new(44100.0, move proj)
+        core.playing = true
+        let ol = Vec.filled(512u64, 0.0f32)
+        let or_b = Vec.filled(512u64, 0.0f32)
+        for _ in 0..4u64 {
+            core.render_block(mut ol.items.slice_mut(0u64, 512u64), mut or_b.items.slice_mut(0u64, 512u64))
+        }
+        let sc_pk: f32 = 0.0
+        for s in core.scope_samples {
+            if std.f32.abs(s) > sc_pk { sc_pk = std.f32.abs(s) }
+        }
+        assert(sc_pk > 0.05)
     }
 }

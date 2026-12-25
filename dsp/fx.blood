@@ -63,6 +63,10 @@ pub struct TrackFxProcessor {
     rev_i1: u64 = 0u64
     rev_lp_l: f32 = 0.0
     rev_lp_r: f32 = 0.0
+    // Stereo Metal Double-Tracker (14 ms Haas wall-of-sound delay + subtle cab variance)
+    dt_buf: Vec<f32>
+    dt_idx: u64 = 0u64
+    dt_lp: OnePole = OnePole {}
 }
 
 pub fn TrackFxProcessor.new(sample_rate: f32) -> TrackFxProcessor {
@@ -78,6 +82,7 @@ pub fn TrackFxProcessor.new(sample_rate: f32) -> TrackFxProcessor {
         rev_l1: Vec.filled(std.num.max((1933.0 * sc).to_u64(), 256u64), 0.0f32),
         rev_r0: Vec.filled(std.num.max((1617.0 * sc).to_u64(), 256u64), 0.0f32),
         rev_r1: Vec.filled(std.num.max((2011.0 * sc).to_u64(), 256u64), 0.0f32),
+        dt_buf: Vec.filled(std.num.max((620.0 * sc).to_u64(), 128u64), 0.0f32),
     }
 }
 
@@ -93,6 +98,7 @@ pub fn TrackFxProcessor.reset(mut p: TrackFxProcessor) {
     for x in mut p.rev_l1 { x = 0.0 }
     for x in mut p.rev_r0 { x = 0.0 }
     for x in mut p.rev_r1 { x = 0.0 }
+    for x in mut p.dt_buf { x = 0.0 }
 }
 
 priv fn db_to_lin(db: f32) -> f32 {
@@ -153,6 +159,8 @@ pub fn TrackFxProcessor.process_block(
 
     let rev_fb = 0.55 + std.f32.clamp(fx.reverb_size, 0.1, 1.0) * 0.34
     let rev_mix = std.f32.clamp(fx.reverb_mix, 0.0, 1.0)
+    let dt_amt = std.f32.clamp(fx.double_track, 0.0, 1.0)
+    let dt_lp_c = std.f32.clamp(2.0 * std.f32.PI * 3600.0 / sr, 0.05, 0.75)
 
     for i in 0..frames {
         let l = buf_l[i]
@@ -287,6 +295,19 @@ pub fn TrackFxProcessor.process_block(
             p.rev_i1 += 1u64
             l = l * (1.0 - rev_mix * 0.28) + o_l * rev_mix * 0.85
             r = r * (1.0 - rev_mix * 0.28) + o_r * rev_mix * 0.85
+        }
+
+        // 7. Stereo Metal Double-Tracker (14 ms Haas wall-of-sound guitar/lead widener!)
+        if dt_amt > 0.005 {
+            let dt_len = p.dt_buf.len()
+            let mono_in = (l + r) * 0.5
+            let delayed = p.dt_buf[p.dt_idx]
+            p.dt_buf[p.dt_idx] = mono_in
+            p.dt_idx = (p.dt_idx + 1u64) % dt_len
+            // Subtle tone shift on the right-side double-track prevents mono comb-hollowing
+            let tone_r = p.dt_lp.lp(delayed, dt_lp_c) * 1.06
+            l = l * (1.0 - dt_amt * 0.22) + mono_in * (dt_amt * 0.22)
+            r = r * (1.0 - dt_amt) + tone_r * dt_amt
         }
 
         buf_l[i] = l

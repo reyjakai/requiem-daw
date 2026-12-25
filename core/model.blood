@@ -613,6 +613,8 @@ pub struct SynthParams {
     pub drive: f32 = 0.22
     pub chorus_mix: f32 = 0.20
     pub reverb_mix: f32 = 0.16
+    pub fm_amount: f32 = 0.0
+    pub fm_ratio: f32 = 2.0
 }
 
 pub fn SynthParams.preset_cyber_lead() -> SynthParams {
@@ -1000,6 +1002,70 @@ pub fn SynthParams.preset_shred_lead() -> SynthParams {
     }
 }
 
+/// Classic 16-bit Sega Genesis / YM2612 FM Slap Bass for VGM action stages.
+pub fn SynthParams.preset_genesis_slap_bass() -> SynthParams {
+    SynthParams {
+        preset_name: "Genesis FM Bass",
+        timbre_morph: 0.10,
+        even_odd: 0.15,
+        harmonic_slope: 1.35,
+        prism: 0.0,
+        harmonizer: 0.0,
+        pluck: 0.45,
+        filter_cutoff: 3800.0,
+        filter_resonance: 0.22,
+        filter_env_amt: 2.0,
+        filter_decay: 0.16,
+        phaser_mix: 0.0,
+        phaser_rate: 0.30,
+        phaser_width: 2.0,
+        unison_voices: 1u8,
+        unison_detune: 4.0,
+        unison_pan: 0.20,
+        attack: 0.002,
+        decay: 0.22,
+        sustain: 0.48,
+        release: 0.07,
+        drive: 0.18,
+        chorus_mix: 0.04,
+        reverb_mix: 0.04,
+        fm_amount: 0.82,
+        fm_ratio: 2.0,
+    }
+}
+
+/// Screaming 16-bit FM metal lead inspired by Castlevania Bloodlines & Thunder Force IV.
+pub fn SynthParams.preset_bloodlines_fm_lead() -> SynthParams {
+    SynthParams {
+        preset_name: "Bloodlines FM Lead",
+        timbre_morph: 0.30,
+        even_odd: -0.15,
+        harmonic_slope: 0.90,
+        prism: 0.04,
+        harmonizer: 0.15,
+        pluck: 0.18,
+        filter_cutoff: 5200.0,
+        filter_resonance: 0.30,
+        filter_env_amt: 1.4,
+        filter_decay: 0.22,
+        phaser_mix: 0.08,
+        phaser_rate: 0.40,
+        phaser_width: 2.2,
+        unison_voices: 3u8,
+        unison_detune: 12.0,
+        unison_pan: 0.72,
+        attack: 0.003,
+        decay: 0.24,
+        sustain: 0.84,
+        release: 0.12,
+        drive: 0.36,
+        chorus_mix: 0.16,
+        reverb_mix: 0.18,
+        fm_amount: 0.68,
+        fm_ratio: 3.0,
+    }
+}
+
 pub fn SynthParams.presets() -> Vec<SynthParams> {
     [
         SynthParams.preset_cyber_lead(),
@@ -1008,6 +1074,8 @@ pub fn SynthParams.presets() -> Vec<SynthParams> {
         SynthParams.preset_boss_organ(),
         SynthParams.preset_shred_lead(),
         SynthParams.preset_8bit_pulse(),
+        SynthParams.preset_genesis_slap_bass(),
+        SynthParams.preset_bloodlines_fm_lead(),
         SynthParams.preset_fm_brass(),
         SynthParams.preset_dark_choir(),
         SynthParams.preset_requiem_lead(),
@@ -1089,12 +1157,24 @@ pub struct TrackFxParams {
     // 6. Gothic Hall Reverb
     pub reverb_mix: f32 = 0.0
     pub reverb_size: f32 = 0.72
+    // 7. Stereo Metal Double-Tracker (14 ms Haas wall-of-sound rhythm widener)
+    pub double_track: f32 = 0.0
 }
 
 pub fn TrackFxParams.any_active(fx: TrackFxParams) -> bool {
     fx.amp_enabled || fx.crush_enabled || fx.drum_fx_enabled ||
     std.f32.abs(fx.eq_low_db) > 0.1 || std.f32.abs(fx.eq_mid_db) > 0.1 || std.f32.abs(fx.eq_high_db) > 0.1 ||
-    fx.delay_mix > 0.005 || fx.reverb_mix > 0.005
+    fx.delay_mix > 0.005 || fx.reverb_mix > 0.005 || fx.double_track > 0.005
+}
+
+/// Master Bus Mastering Chain (Glue Comp, Tilt/Low-High EQ, M/S Stereo Width, True-Peak Ceiling).
+@derive(Copy)
+pub struct MasterFxParams {
+    pub glue_comp: f32 = 0.25
+    pub low_db: f32 = 0.0
+    pub high_db: f32 = 0.0
+    pub stereo_width: f32 = 1.0
+    pub ceiling_db: f32 = -0.3
 }
 
 @derive(Copy, Eq)
@@ -1239,6 +1319,7 @@ pub struct Project {
     pub loop_start_beat: f64 = 0.0
     pub loop_end_beat: f64 = 16.0
     pub master_volume: f32 = 0.90
+    pub master_fx: MasterFxParams = MasterFxParams {}
     pub next_id: u64 = 1u64
     pub tempo_markers: Vec<TempoMarker> = []
     pub tracks: Vec<Track> = []
@@ -1685,7 +1766,7 @@ pub fn Project.boss_battle_metal() -> Project {
         instrument: .Synth { params: SynthParams.preset_metal_chug() },
         volume: 0.66,
         pan: -0.18,
-        fx: TrackFxParams { amp_enabled: true, amp_gain: 0.68, amp_bass: 0.28, amp_mid: -0.22, amp_treble: 0.14, amp_gate: 0.14, amp_cab: true, eq_low_db: 2.5, eq_high_db: -1.5 },
+        fx: TrackFxParams { amp_enabled: true, amp_gain: 0.68, amp_bass: 0.28, amp_mid: -0.22, amp_treble: 0.14, amp_gate: 0.14, amp_cab: true, eq_low_db: 2.5, eq_high_db: -1.5, double_track: 0.62 },
         auto_lane: move chug_auto,
         clips: [PlaylistClip { id: cc, pattern_id: chug_pat_id, start_beat: 0.0, length_beats: 32.0 }],
     })
@@ -1885,6 +1966,10 @@ pub fn write_synth_json(mut w: std.json.Writer, s: SynthParams) {
     w.field_f32("drive", s.drive)
     w.field_f32("chorus_mix", s.chorus_mix)
     w.field_f32("reverb_mix", s.reverb_mix)
+    if s.fm_amount > 0.001 {
+        w.field_f32("fm_amount", s.fm_amount)
+        w.field_f32("fm_ratio", s.fm_ratio)
+    }
     w.end_object()
 }
 
@@ -1905,6 +1990,14 @@ pub fn encode_project_json(p: Project) -> str {
     w.field_f64("loop_start_beat", p.loop_start_beat)
     w.field_f64("loop_end_beat", p.loop_end_beat)
     w.field_f32("master_volume", p.master_volume)
+    w.key("master_fx")
+    w.begin_object()
+    w.field_f32("glue_comp", p.master_fx.glue_comp)
+    w.field_f32("low_db", p.master_fx.low_db)
+    w.field_f32("high_db", p.master_fx.high_db)
+    w.field_f32("stereo_width", p.master_fx.stereo_width)
+    w.field_f32("ceiling_db", p.master_fx.ceiling_db)
+    w.end_object()
     w.field_u64("next_id", p.next_id)
 
     if !p.tempo_markers.is_empty() {
@@ -2004,6 +2097,7 @@ pub fn encode_project_json(p: Project) -> str {
         w.field_f32("delay_feedback", tr.fx.delay_feedback)
         w.field_f32("reverb_mix", tr.fx.reverb_mix)
         w.field_f32("reverb_size", tr.fx.reverb_size)
+        if tr.fx.double_track > 0.001 { w.field_f32("double_track", tr.fx.double_track) }
         w.end_object()
 
         w.key("clips")
@@ -2151,6 +2245,8 @@ pub fn decode_synth_value(v: std.json.Value) -> SynthParams {
         drive: j_f32(v, "drive", 0.10),
         chorus_mix: j_f32(v, "chorus_mix", 0.10),
         reverb_mix: j_f32(v, "reverb_mix", 0.08),
+        fm_amount: j_f32(v, "fm_amount", 0.0),
+        fm_ratio: j_f32(v, "fm_ratio", 2.0),
     }
 }
 
@@ -2170,6 +2266,15 @@ pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
         loop_start_beat: j_f64(root, "loop_start_beat", 0.0),
         loop_end_beat: std.f64.max(j_f64(root, "loop_end_beat", 16.0), 4.0),
         master_volume: j_f32(root, "master_volume", 0.90),
+        master_fx: if root.get_view("master_fx") is .Some(mfv) {
+            MasterFxParams {
+                glue_comp: j_f32(mfv, "glue_comp", 0.25),
+                low_db: j_f32(mfv, "low_db", 0.0),
+                high_db: j_f32(mfv, "high_db", 0.0),
+                stereo_width: j_f32(mfv, "stereo_width", 1.0),
+                ceiling_db: j_f32(mfv, "ceiling_db", -0.3),
+            }
+        } else { MasterFxParams {} },
         next_id: std.num.max(j_u64(root, "next_id", 1u64), 1u64),
     }
 
@@ -2263,6 +2368,7 @@ pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
                         delay_feedback: j_f32(fv, "delay_feedback", 0.38),
                         reverb_mix: j_f32(fv, "reverb_mix", 0.0),
                         reverb_size: j_f32(fv, "reverb_size", 0.72),
+                        double_track: j_f32(fv, "double_track", 0.0),
                     }
                 }
 

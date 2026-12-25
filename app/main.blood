@@ -282,6 +282,43 @@ pub fn main() -> u8 {
                 state.reset_view_for_project()
             }
         }
+        if std.sys.Env.var("REQUIEM_OPEN_FINAL") is .Some(v) {
+            if v == "1" {
+                let bp = requiem_core.Project.boss_battle_metal()
+                bp.master_fx = requiem_core.MasterFxParams { glue_comp: 0.55, low_db: 1.8, high_db: 1.5, stereo_width: 1.18, ceiling_db: -0.2 }
+                bp.set_tempo_marker(0.0, 180.0, 4u8, 4u8)
+                bp.set_tempo_marker(16.0, 120.0, 7u8, 8u8)
+                // Add a Genesis FM Slap Bass track so all 5 milestones are live on screen!
+                let fmp = bp.alloc_id()
+                let fmc = bp.alloc_id()
+                let fmt = bp.alloc_id()
+                let pat = requiem_core.Pattern.new(fmp, "Genesis FM Bass", 32.0)
+                for step in 0..32u64 {
+                    let nid = bp.alloc_id()
+                    pat.notes.push(requiem_core.Note { id: nid, pitch: if step % 4u64 == 0u64 { 40u8 } else { 47u8 }, start_beat: step.to_f64(), duration_beats: 0.5, velocity: 0.90 })
+                }
+                bp.patterns.push(move pat)
+                bp.tracks.push(requiem_core.Track {
+                    id: fmt,
+                    name: "Genesis FM Bass",
+                    color: requiem_core.track_palette(6u64),
+                    instrument: .Synth { params: requiem_core.SynthParams.preset_genesis_slap_bass() },
+                    volume: 0.78,
+                    clips: [requiem_core.PlaylistClip { id: fmc, pattern_id: fmp, start_beat: 0.0, length_beats: 32.0 }],
+                })
+                state.core.set_project(move bp)
+                state.core.playing = true
+                // Pre-render 4 audio blocks so Live Header Oscilloscope, LUFS, and VU meters are active!
+                let tl = Vec.filled(512u64, 0.0f32)
+                let tr = Vec.filled(512u64, 0.0f32)
+                for _ in 0..8u64 {
+                    state.core.render_block(mut tl.items.slice_mut(0u64, 512u64), mut tr.items.slice_mut(0u64, 512u64))
+                }
+                state.queue_track_loads()
+                state.inspector_tab = .Master
+                state.reset_view_for_project()
+            }
+        }
         defer {
             save_window_config(requiem_native.is_maximized())
             requiem_native.vst_destroy_all()

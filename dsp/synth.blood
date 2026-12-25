@@ -223,6 +223,10 @@ priv struct AdditiveVoice {
     active_k: Vec<u8>
     active_amps: Vec<f32>
     active_incs: Vec<u32>
+    // 16-bit Sega Genesis / YM2612-style 2-Op + Feedback FM Synthesizer core
+    fm_car_ph: u32 = 0u32
+    fm_mod_ph: u32 = 0u32
+    fm_mod_prev: f32 = 0.0
 }
 
 priv fn AdditiveVoice.new() -> AdditiveVoice {
@@ -265,6 +269,9 @@ priv fn AdditiveVoice.trigger(
     v.env_val = 0.0
     v.filter_env = 1.0
     v.control_counter = 0u64
+    v.fm_car_ph = 0u32
+    v.fm_mod_ph = 0u32
+    v.fm_mod_prev = 0.0
 
     let u_count = std.num.clamp(params.unison_voices.to_u64(), 1u64, MAX_UNISON)
     v.unison = u_count
@@ -582,6 +589,8 @@ pub fn RequiemSynth.render_block(
     let drive = std.f32.clamp(params.drive, 0.0, 1.0)
     let drive_gain = 1.0 + drive * 4.5
     let drive_norm = 1.0 / std.f32.tanh(drive_gain)
+    let fm_amt = std.f32.clamp(params.fm_amount, 0.0, 1.0)
+    let fm_ratio = std.f32.clamp(params.fm_ratio, 0.5, 8.0)
 
     for fi in 0..frames {
         s.phaser_phase = std.f32.rem_euclid(s.phaser_phase + phaser_inc, std.f32.TAU)
@@ -695,6 +704,26 @@ pub fn RequiemSynth.render_block(
                 let scaled = u_sum * vg
                 sum_l += scaled * s.voices[vi].unison_pan_l[u] * s.voices[vi].note_pan_l
                 sum_r += scaled * s.voices[vi].unison_pan_r[u] * s.voices[vi].note_pan_r
+            }
+
+            // 16-bit Sega Genesis / YM2612 Phase-Modulation FM Core (blended cleanly with additive engine!)
+            if fm_amt > 0.005 {
+                let f_hz = s.voices[vi].f0.to_f64()
+                let car_inc = (f_hz * hz_to_u32).to_u32()
+                let mod_inc = (f_hz * fm_ratio.to_f64() * hz_to_u32).to_u32()
+                let cph = wrap_add_u32(s.voices[vi].fm_car_ph, car_inc)
+                let mph = wrap_add_u32(s.voices[vi].fm_mod_ph, mod_inc)
+                s.voices[vi].fm_car_ph = cph
+                s.voices[vi].fm_mod_ph = mph
+                // Self-feedback on modulator for authentic gritty YM2612 slap bass / metallic lead harmonics
+                let fb_off = (s.voices[vi].fm_mod_prev * 110000000.0).to_i32().to_u32()
+                let m_val = fast_sin_u32(wrap_add_u32(mph, fb_off), s.lut.view_of())
+                s.voices[vi].fm_mod_prev = m_val
+                let mod_idx = fm_amt * (0.45 + 2.4 * s.voices[vi].filter_env)
+                let pm_off = (m_val * mod_idx * 420000000.0).to_i32().to_u32()
+                let fm_sig = fast_sin_u32(wrap_add_u32(cph, pm_off), s.lut.view_of()) * s.voices[vi].env_val * s.voices[vi].velocity * 0.48 * fm_amt
+                sum_l += fm_sig * s.voices[vi].note_pan_l
+                sum_r += fm_sig * s.voices[vi].note_pan_r
             }
         }
 
