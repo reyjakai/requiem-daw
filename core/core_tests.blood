@@ -1,0 +1,48 @@
+namespace requiem_core
+
+test "default starter beat has 6 tracks and valid notes" {
+    let p = Project.default_starter_beat()
+    assert(p.tracks.len() == 6u64)
+    assert(p.patterns.len() == 6u64)
+    assert(p.bpm == 136.0)
+    assert(p.total_beats() == 16.0)
+}
+
+test "project json round-trip preserves tracks and notes" {
+    let p = Project.default_starter_beat()
+    let encoded = encode_project_json(p)
+    let decoded = decode_project_json(encoded) catch { _ => Project.new_empty() }
+    assert(decoded.name == "Nocturne Starter Beat")
+    assert(decoded.tracks.len() == 6u64)
+    assert(decoded.patterns.len() == 6u64)
+    assert(decoded.patterns[0u64].notes.len() == p.patterns[0u64].notes.len())
+}
+
+test "cyberspace prism json decodes cleanly" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("assets/cyberspace.requiem.json") catch { _ => "" }
+        assert(text.len() > 1000u64)
+        let proj = decode_project_json(text) catch { _ => Project.new_empty() }
+        assert(proj.name == "Cyberspace (DP3Softworks)")
+        assert(proj.tracks.len() == 6u64)
+        assert(proj.bpm == 140.0)
+    }
+}
+
+test "midi export and import round-trip" {
+    let p = Project.default_starter_beat()
+    let bytes = export_midi_bytes(p)
+    assert(bytes.len() > 64u64)
+    let imp = import_midi_bytes(bytes.view_of(), "RoundTrip") catch { _ => Project.new_empty() }
+    assert(imp.tracks.len() == 6u64)
+    assert(std.f64.abs(imp.bpm - 136.0) < 1.0)
+}
+
+test "note names and scales" {
+    assert(note_name(60u8) == "C4")
+    assert(note_name(69u8) == "A4")
+    assert(is_black_key(61u8))
+    assert(!is_black_key(60u8))
+    assert(is_in_scale(69u8, 9u8, .NaturalMinor))
+    assert(!is_in_scale(70u8, 9u8, .NaturalMinor))
+}

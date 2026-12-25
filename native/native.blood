@@ -1,0 +1,79 @@
+namespace requiem_native
+
+pub extern service NativeSys {
+    fn audio_start(sample_rate: u32) -> i32 = "req_audio_start"
+    fn audio_stop() = "req_audio_stop"
+    fn audio_queued_frames() -> u32 = "req_audio_queued_frames"
+    fn audio_push(left: [f32], right: [f32]) -> u32 = "req_audio_push"
+    fn audio_flush() = "req_audio_flush"
+    fn dialog_file(is_save: i32, filter_kind: i32, mut out: [u8]) -> i32 = "req_dialog_file"
+    fn vst_open_editor(path: [u8], title: [u8]) -> i32 = "req_vst_open_editor"
+    fn get_env_path(kind: i32, mut out: [u8]) -> i32 = "req_get_env_path"
+}
+
+pub fn audio_start(sample_rate: u32) -> bool needs { NativeSys } {
+    NativeSys.audio_start(sample_rate) != 0
+}
+
+pub fn audio_stop() needs { NativeSys } {
+    NativeSys.audio_stop()
+}
+
+pub fn audio_queued_frames() -> u32 needs { NativeSys } {
+    NativeSys.audio_queued_frames()
+}
+
+pub fn audio_push(left: [f32], right: [f32]) -> u32 needs { NativeSys } {
+    NativeSys.audio_push(left, right)
+}
+
+pub fn audio_flush() needs { NativeSys } {
+    NativeSys.audio_flush()
+}
+
+/// Filter kinds: 0=Project/FLP/MIDI, 1=WAV Audio, 2=VST Plugin, 3=Save Project, 4=Save WAV, 5=Save MIDI
+pub fn open_file_dialog(filter_kind: i32) -> Option<str> needs { NativeSys } {
+    let buf = Vec.filled(2048u64, 0u8)
+    let n = NativeSys.dialog_file(0, filter_kind, mut buf.items.slice_mut(0u64, 2048u64))
+    if n <= 0 {
+        return .None
+    }
+    let s = std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()]) catch { _ => "" }
+    if s.is_empty() { .None } else { .Some(move s) }
+}
+
+pub fn save_file_dialog(filter_kind: i32) -> Option<str> needs { NativeSys } {
+    let buf = Vec.filled(2048u64, 0u8)
+    let n = NativeSys.dialog_file(1, filter_kind, mut buf.items.slice_mut(0u64, 2048u64))
+    if n <= 0 {
+        return .None
+    }
+    let s = std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()]) catch { _ => "" }
+    if s.is_empty() { .None } else { .Some(move s) }
+}
+
+pub fn open_vst_editor(dll_path: str, title: str) -> bool needs { NativeSys } {
+    let pb = std.bytes.of_str(dll_path)
+    let tb = std.bytes.of_str(title)
+    NativeSys.vst_open_editor(pb.view_of(), tb.view_of()) != 0
+}
+
+pub fn env_appdata() -> Option<str> needs { NativeSys } {
+    let buf = Vec.filled(1024u64, 0u8)
+    let n = NativeSys.get_env_path(0, mut buf.items.slice_mut(0u64, 1024u64))
+    if n <= 0 {
+        return .None
+    }
+    let s = std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()]) catch { _ => "" }
+    if s.is_empty() { .None } else { .Some(move s) }
+}
+
+pub fn env_userprofile() -> Option<str> needs { NativeSys } {
+    let buf = Vec.filled(1024u64, 0u8)
+    let n = NativeSys.get_env_path(1, mut buf.items.slice_mut(0u64, 1024u64))
+    if n <= 0 {
+        return .None
+    }
+    let s = std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()]) catch { _ => "" }
+    if s.is_empty() { .None } else { .Some(move s) }
+}

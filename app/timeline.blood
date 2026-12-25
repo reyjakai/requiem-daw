@@ -1,0 +1,590 @@
+namespace requiem_app
+
+priv fn root_name(r: u8) -> str {
+    let names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+    names[(r % 12u8).to_u64()].clone()
+}
+
+// ============================================================================
+// PLAYLIST TIMELINE (Bar Ruler + Multi-Track Clips + Mini Note Preview + Playhead)
+// ============================================================================
+
+pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
+    let hdr_st = v.style(ui.Style { color: .Some(c_text_sec()), font: f_heading() })
+    let dim_st = v.style(ui.Style { color: .Some(c_text_dim()), font: f_micro() })
+    let box_st = v.style(ui.Style {
+        bg: .Some(c_panel()),
+        border: .Some(c_border()),
+        border_w: 1.0,
+        clip_children: true,
+    })
+
+    let track_count = std.num.max(s.core.project.tracks.len(), 1u64)
+    let lane_h: f32 = 22.0
+    let ruler_h: f32 = 22.0
+    let body_h = std.f32.clamp(ruler_h + track_count.to_f32() * lane_h + 4.0, 96.0, 178.0)
+
+    v.col("playlist_panel", ui.Box { w: .Fill, h: .Fixed { pt: body_h + 26.0 }, style: box_st }) { mut v =>
+        // Playlist Header Bar
+        let tb_st = v.style(ui.Style {
+            bg: .Some(c_base()),
+            border: .Some(c_border()),
+            border_w: 1.0,
+            pad: ui.Insets { left: 10.0, top: 3.0, right: 10.0, bottom: 3.0 },
+        })
+        v.row("pl_hdr", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, justify: .SpaceBetween, style: tb_st }) { mut v =>
+            v.row("pl_hdr_l", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                v.text("pl_ttl", "PLAYLIST", hdr_st)
+                v.text("pl_hint", "Click ruler/lane to seek  |  R-Click clip to delete  |  Ctrl+Wheel zoom", dim_st)
+            }
+            v.row("pl_hdr_r", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                draw_pill(mut v, "pl_zm_out", "-", false, c_crimson(), .PlaylistZoom { factor: 0.80 })
+                v.text("pl_zm_lbl", "Zoom", dim_st)
+                draw_pill(mut v, "pl_zm_in", "+", false, c_crimson(), .PlaylistZoom { factor: 1.25 })
+            }
+        }
+
+        // Interactive GPU-rendered Playlist Surface
+        let surf_st = v.style(ui.Style { bg: .Some(c_well()), clip_children: true })
+        v.row("pl_surface", ui.Box { w: .Fill, h: .Fill, style: surf_st }) { mut v =>
+            let zoom = s.playlist_zoom
+            let scroll = s.playlist_scroll_x
+            let view_w: f32 = 1100.0
+
+            // Bar ruler background
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: 0.0, y: 0.0, w: view_w, h: ruler_h },
+                fill: ui.Color.srgb(24u8, 22u8, 28u8, 1.0),
+                border_w: 1.0,
+                border_color: c_border(),
+            })
+
+            // Loop range highlight on ruler
+            let lx0 = s.core.project.loop_start_beat.to_f32() * zoom - scroll
+            let lx1 = s.core.project.loop_end_beat.to_f32() * zoom - scroll
+            if lx1 > 0.0 && lx0 < view_w {
+                let cx0 = std.f32.max(lx0, 0.0)
+                let cx1 = std.f32.min(lx1, view_w)
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x: cx0, y: 0.0, w: cx1 - cx0, h: ruler_h },
+                    fill: ui.Color.srgb(120u8, 36u8, 48u8, 0.35),
+                })
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x: cx0, y: ruler_h - 2.0, w: cx1 - cx0, h: 2.0 },
+                    fill: c_crimson(),
+                })
+            }
+
+            // Bar gridlines & bar numbers
+            let start_bar = std.f32.floor(scroll / (zoom * 4.0)).to_u64()
+            let num_bars = std.f32.ceil(view_w / std.f32.max(zoom * 4.0, 4.0)).to_u64() + 2u64
+            let total_h = ruler_h + track_count.to_f32() * lane_h
+            for bi in start_bar..(start_bar + num_bars) {
+                let bx = (bi.to_f32() * 4.0 * zoom) - scroll
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x: bx, y: 0.0, w: 1.0, h: total_h },
+                    fill: if bi % 4u64 == 0u64 { c_border_hi() } else { c_border() },
+                })
+                if zoom * 4.0 >= 28.0 || bi % 4u64 == 0u64 {
+                    let _ = v.paint_text("${bi + 1u64}", ui.PaintText {
+                        at: ui.Rect { x: bx + 4.0, y: 4.0, w: 36.0, h: 14.0 },
+                        color: c_text_sec(),
+                        font: f_micro_mono(),
+                    })
+                }
+            }
+
+            // Track lanes + clips + mini note density bars
+            for ti in 0..s.core.project.tracks.len() {
+                let tr = s.core.project.tracks[ti]
+                let ly = ruler_h + ti.to_f32() * lane_h
+                let lane_bg = if ti == s.selected_track {
+                    ui.Color.srgb(26u8, 22u8, 30u8, 1.0)
+                } else if ti % 2u64 == 0u64 {
+                    ui.Color.srgb(15u8, 17u8, 23u8, 1.0)
+                } else {
+                    ui.Color.srgb(13u8, 14u8, 19u8, 1.0)
+                }
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x: 0.0, y: ly, w: view_w, h: lane_h },
+                    fill: lane_bg,
+                })
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x: 0.0, y: ly + lane_h - 1.0, w: view_w, h: 1.0 },
+                    fill: c_border(),
+                })
+
+                let clip_fill = rgb_color(tr.color, if tr.mute { 0.25 } else { 0.62 })
+                let clip_hdr = rgb_color(tr.color, if tr.mute { 0.35 } else { 0.90 })
+
+                for cl in tr.clips {
+                    let cx = cl.start_beat.to_f32() * zoom - scroll
+                    let cw = std.f32.max(cl.length_beats.to_f32() * zoom, 4.0)
+                    if cx + cw < 0.0 || cx > view_w {
+                        continue
+                    }
+                    let vis_x = std.f32.max(cx, 0.0)
+                    let vis_w = std.f32.min(cx + cw, view_w) - vis_x
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect { x: vis_x, y: ly + 2.0, w: vis_w, h: lane_h - 4.0 },
+                        fill: clip_fill,
+                        radius: 3.0,
+                        border_w: 1.0,
+                        border_color: clip_hdr,
+                    })
+                    // Mini note preview lines inside the clip
+                    if s.core.project.pattern_index(cl.pattern_id) is .Some(pix) {
+                        let pat = s.core.project.patterns[pix]
+                        let drawn: u64 = 0u64
+                        for n in pat.notes {
+                            if drawn >= 80u64 {
+                                break
+                            }
+                            let nx = (cl.start_beat + n.start_beat).to_f32() * zoom - scroll
+                            let nw = std.f32.max(n.duration_beats.to_f32() * zoom, 2.0)
+                            if nx + nw < vis_x || nx > vis_x + vis_w {
+                                continue
+                            }
+                            let pnorm = std.f32.clamp((n.pitch.to_f32() - 28.0) / 60.0, 0.0, 1.0)
+                            let ny = ly + (lane_h - 5.0) - pnorm * (lane_h - 9.0)
+                            let _ = v.paint_rect(ui.PaintRect {
+                                at: ui.Rect { x: std.f32.max(nx, vis_x), y: ny, w: std.f32.min(nw, 24.0), h: 1.6 },
+                                fill: ui.Color.srgb(255u8, 255u8, 255u8, 0.65),
+                            })
+                            drawn += 1u64
+                        }
+                    }
+                    // Clip label
+                    if vis_w > 42.0 {
+                        let _ = v.paint_text(tr.name, ui.PaintText {
+                            at: ui.Rect { x: vis_x + 6.0, y: ly + 5.0, w: vis_w - 10.0, h: 13.0 },
+                            color: c_text_pri(),
+                            font: f_micro(),
+                        })
+                    }
+                }
+            }
+
+            // Pixel-snapped Playhead
+            let ph_x = std.f32.round(s.core.playhead_beat.to_f32() * zoom - scroll)
+            if ph_x >= 0.0 && ph_x <= view_w {
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x: ph_x - 4.0, y: 0.0, w: 9.0, h: 8.0 },
+                    fill: c_emerald(),
+                    radius: 2.0,
+                })
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x: ph_x, y: 0.0, w: 1.5, h: total_h },
+                    fill: c_emerald(),
+                })
+            }
+
+            // Pointer + Wheel + Ctrl+Wheel Zoom
+            v.on_input { move ev =>
+                match ev.kind {
+                    .Down { button, .. } => {
+                        let beat = std.f64.max(((ev.x + scroll) / std.f32.max(zoom, 1.0)).to_f64(), 0.0)
+                        if ev.y <= ruler_h {
+                            .Send(.SeekBeat { beat })
+                        } else {
+                            let ti = std.f32.floor((ev.y - ruler_h) / lane_h).to_u64()
+                            .Send(.PlaylistClick { track_idx: ti, beat, right_click: button == .Right })
+                        }
+                    }
+                    .Wheel { dx, dy, .. } => {
+                        if ev.mods.ctrl {
+                            let fac: f32 = if dy < 0.0 { 1.18 } else { 0.84 }
+                            .Send(.PlaylistZoom { factor: fac })
+                        } else {
+                            let delta = if std.f32.abs(dx) > 0.1 { dx * 24.0 } else { dy * 28.0 }
+                            .Send(.PlaylistScroll { dx: delta })
+                        }
+                    }
+                    _ => .Pass
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// PIANO ROLL (Tools, Snap, Ghost Notes, Scale Highlights, Marquee, Velocity)
+// ============================================================================
+
+pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
+    let hdr_st = v.style(ui.Style { color: .Some(c_text_sec()), font: f_heading() })
+    let dim_st = v.style(ui.Style { color: .Some(c_text_dim()), font: f_micro() })
+    let box_st = v.style(ui.Style {
+        bg: .Some(c_panel()),
+        border: .Some(c_border()),
+        border_w: 1.0,
+        clip_children: true,
+    })
+
+    let active_name = if s.selected_track < s.core.project.tracks.len() {
+        s.core.project.tracks[s.selected_track].name.clone()
+    } else {
+        "Track"
+    }
+    let active_col = if s.selected_track < s.core.project.tracks.len() {
+        s.core.project.tracks[s.selected_track].color
+    } else {
+        requiem_core.track_palette(0u64)
+    }
+
+    v.col("piano_roll_panel", ui.Box { w: .Fill, h: .Fill, style: box_st }) { mut v =>
+        // Piano Roll Toolbar
+        let tb_st = v.style(ui.Style {
+            bg: .Some(c_base()),
+            border: .Some(c_border()),
+            border_w: 1.0,
+            pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 4.0 },
+        })
+        v.row("pr_tb", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, justify: .SpaceBetween, style: tb_st }) { mut v =>
+            v.row("pr_tb_l", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                v.text("pr_ttl", "PIANO ROLL  -  ${active_name}", hdr_st)
+                draw_pill(mut v, "tool_draw", "Draw", s.piano_tool == .Draw, c_crimson(), .SetPianoTool { tool: .Draw })
+                draw_pill(mut v, "tool_sel", "Select", s.piano_tool == .Select, c_crimson(), .SetPianoTool { tool: .Select })
+                draw_pill(mut v, "tool_del", "Del", s.piano_tool == .Erase, c_crimson(), .SetPianoTool { tool: .Erase })
+                draw_pill(mut v, "tool_slc", "Slice", s.piano_tool == .Slice, c_crimson(), .SetPianoTool { tool: .Slice })
+                draw_pill(mut v, "pr_snap", "1/${s.snap_div}", false, c_crimson(), .CycleSnap)
+                draw_pill(mut v, "pr_ghost", "Ghost", s.show_ghost, c_crimson(), .ToggleGhost)
+                draw_pill(mut v, "pr_vel", "Vel", s.show_vel, c_crimson(), .ToggleVel)
+                draw_pill(mut v, "pr_sroot", root_name(s.scale_root), false, c_crimson(), .CycleScaleRoot)
+                draw_pill(mut v, "pr_skind", s.scale_kind.label(), false, c_crimson(), .CycleScaleKind)
+                draw_pill(mut v, "pr_dup", "Dup", false, c_crimson(), .DuplicatePattern)
+                draw_pill(mut v, "pr_clr", "Clear", false, c_crimson(), .ClearPattern)
+            }
+            v.row("pr_tb_r", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                draw_pill(mut v, "pr_zout", "-", false, c_crimson(), .PrZoomX { factor: 0.80 })
+                v.text("pr_zlbl", "Zoom", dim_st)
+                draw_pill(mut v, "pr_zin", "+", false, c_crimson(), .PrZoomX { factor: 1.25 })
+            }
+        }
+
+        // Main Piano Roll Body: Left Keyboard + Center Grid + Bottom Velocity Lane
+        let keys_w: f32 = 52.0
+        let ruler_h: f32 = 20.0
+        let row_h = s.pr_row_h
+        let top_pitch: i64 = 96     // C7
+        let low_pitch: i64 = 24     // C1
+        let zoom_x = s.pr_zoom_x
+        let scroll_x = s.pr_scroll_x
+        let scroll_y = s.pr_scroll_y
+
+        v.row("pr_mid", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            // Left Interactive Piano Keyboard
+            let kb_st = v.style(ui.Style { bg: .Some(c_base()), border: .Some(c_border()), border_w: 1.0, clip_children: true })
+            v.row("pr_keys", ui.Box { w: .Fixed { pt: keys_w }, h: .Fill, style: kb_st }) { mut v =>
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x: 0.0, y: 0.0, w: keys_w, h: ruler_h },
+                    fill: c_base(),
+                    border_w: 1.0,
+                    border_color: c_border(),
+                })
+                let p_cur = top_pitch
+                while p_cur >= low_pitch {
+                    let idx = (top_pitch - p_cur).to_f32()
+                    let y = ruler_h + idx * row_h - scroll_y
+                    if y + row_h >= ruler_h && y <= 820.0 {
+                        let p8 = p_cur.to_u8()
+                        let blk = requiem_core.is_black_key(p8)
+                        let is_aud = if s.audition_pitch is .Some(ap) { ap == p8 } else { false }
+                        let fill = if is_aud {
+                            c_crimson()
+                        } else if blk {
+                            ui.Color.srgb(22u8, 25u8, 33u8, 1.0)
+                        } else {
+                            ui.Color.srgb(218u8, 222u8, 232u8, 1.0)
+                        }
+                        let _ = v.paint_rect(ui.PaintRect {
+                            at: ui.Rect { x: 0.0, y, w: keys_w - 1.0, h: row_h - 0.5 },
+                            fill,
+                            border_w: 0.5,
+                            border_color: c_well(),
+                        })
+                        if (p8 % 12u8) == 0u8 || !blk {
+                            let ink = if is_aud || blk { c_text_sec() } else { ui.Color.srgb(30u8, 34u8, 44u8, 1.0) }
+                            let _ = v.paint_text(requiem_core.note_name(p8), ui.PaintText {
+                                at: ui.Rect { x: 4.0, y: y + 1.5, w: keys_w - 8.0, h: row_h - 2.0 },
+                                color: ink,
+                                font: f_micro_mono(),
+                            })
+                        }
+                    }
+                    p_cur -= 1
+                }
+
+                v.on_input { move ev =>
+                    match ev.kind {
+                        .Down { button: .Left, .. } => {
+                            if ev.y > ruler_h {
+                                let row = std.f32.floor((ev.y - ruler_h + scroll_y) / row_h).to_i64()
+                                let pitch = std.num.clamp(top_pitch - row, low_pitch, top_pitch).to_u8()
+                                .Send(.AuditionPitch { pitch })
+                            } else {
+                                .Pass
+                            }
+                        }
+                        .Up { .. } => .Send(.AuditionStop)
+                        .Wheel { dy, .. } => .Send(.PrScroll { dx: 0.0, dy: dy * 30.0 })
+                        _ => .Pass
+                    }
+                }
+            }
+
+            // Main Piano Roll Grid Canvas (GPU PaintRect + PaintText)
+            let grid_st = v.style(ui.Style { bg: .Some(c_well()), clip_children: true })
+            v.row("pr_grid", ui.Box { w: .Fill, h: .Fill, style: grid_st }) { mut v =>
+                let view_w: f32 = 1200.0
+                let view_h: f32 = 820.0
+
+                // 1. Pitch rows with subtle scale highlighting
+                let p_cur = top_pitch
+                while p_cur >= low_pitch {
+                    let idx = (top_pitch - p_cur).to_f32()
+                    let y = ruler_h + idx * row_h - scroll_y
+                    if y + row_h >= ruler_h && y <= view_h {
+                        let p8 = p_cur.to_u8()
+                        let blk = requiem_core.is_black_key(p8)
+                        let in_sc = requiem_core.is_in_scale(p8, s.scale_root, s.scale_kind)
+                        let rfill = if blk {
+                            ui.Color.srgb(13u8, 15u8, 20u8, 1.0)
+                        } else if in_sc {
+                            ui.Color.srgb(22u8, 25u8, 34u8, 1.0)
+                        } else {
+                            ui.Color.srgb(17u8, 19u8, 26u8, 1.0)
+                        }
+                        let _ = v.paint_rect(ui.PaintRect {
+                            at: ui.Rect { x: 0.0, y, w: view_w, h: row_h },
+                            fill: rfill,
+                        })
+                        let line_col = if (p8 % 12u8) == 0u8 { c_border_hi() } else { ui.Color.srgb(26u8, 29u8, 39u8, 1.0) }
+                        let _ = v.paint_rect(ui.PaintRect {
+                            at: ui.Rect { x: 0.0, y: y + row_h - 1.0, w: view_w, h: 1.0 },
+                            fill: line_col,
+                        })
+                    }
+                    p_cur -= 1
+                }
+
+                // 2. Vertical beat & bar gridlines
+                let start_beat = std.f32.floor(scroll_x / std.f32.max(zoom_x, 1.0)).to_u64()
+                let vis_beats = std.f32.ceil(view_w / std.f32.max(zoom_x, 1.0)).to_u64() + 2u64
+                for bi in start_beat..(start_beat + vis_beats) {
+                    let bx = bi.to_f32() * zoom_x - scroll_x
+                    let is_bar = (bi % 4u64) == 0u64
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect { x: bx, y: ruler_h, w: 1.0, h: view_h - ruler_h },
+                        fill: if is_bar { c_border_hi() } else { ui.Color.srgb(28u8, 32u8, 44u8, 1.0) },
+                    })
+                    // Sub-beat lines when zoomed in
+                    if zoom_x >= 48.0 {
+                        let sub_x = bx + zoom_x * 0.5
+                        let _ = v.paint_rect(ui.PaintRect {
+                            at: ui.Rect { x: sub_x, y: ruler_h, w: 1.0, h: view_h - ruler_h },
+                            fill: ui.Color.srgb(21u8, 24u8, 33u8, 1.0),
+                        })
+                    }
+                }
+
+                // 3. Neutral translucent grey Ghost Notes from ALL other tracks
+                if s.show_ghost {
+                    for ti in 0..s.core.project.tracks.len() {
+                        if ti == s.selected_track {
+                            continue
+                        }
+                        if s.core.project.first_pattern_for_track(ti) is .Some(gpid) {
+                            if s.core.project.pattern_index(gpid) is .Some(gpix) {
+                                for gn in s.core.project.patterns[gpix].notes {
+                                    let nx = gn.start_beat.to_f32() * zoom_x - scroll_x
+                                    let nw = std.f32.max(gn.duration_beats.to_f32() * zoom_x - 1.0, 4.0)
+                                    if nx + nw < 0.0 || nx > view_w {
+                                        continue
+                                    }
+                                    let ny = ruler_h + (top_pitch - gn.pitch.to_i64()).to_f32() * row_h - scroll_y
+                                    if ny + row_h < ruler_h || ny > view_h {
+                                        continue
+                                    }
+                                    let _ = v.paint_rect(ui.PaintRect {
+                                        at: ui.Rect { x: nx, y: ny + 1.0, w: nw, h: row_h - 2.0 },
+                                        fill: c_ghost(),
+                                        radius: 2.0,
+                                        border_w: 1.0,
+                                        border_color: c_ghost_border(),
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 4. Active track notes (bright track color + crisp border + note name)
+                if s.active_pattern_index() is .Some(pix) {
+                    let note_fill = rgb_color(active_col, 0.92)
+                    let note_sel_border = c_text_pri()
+                    let note_border = ui.Color.srgb(12u8, 14u8, 18u8, 0.85)
+                    for n in s.core.project.patterns[pix].notes {
+                        let nx = n.start_beat.to_f32() * zoom_x - scroll_x
+                        let nw = std.f32.max(n.duration_beats.to_f32() * zoom_x - 1.0, 5.0)
+                        if nx + nw < 0.0 || nx > view_w {
+                            continue
+                        }
+                        let ny = ruler_h + (top_pitch - n.pitch.to_i64()).to_f32() * row_h - scroll_y
+                        if ny + row_h < ruler_h || ny > view_h {
+                            continue
+                        }
+                        let is_sel = s.selected_notes.contains(n.id)
+                        let _ = v.paint_rect(ui.PaintRect {
+                            at: ui.Rect { x: nx, y: ny + 1.0, w: nw, h: row_h - 2.0 },
+                            fill: if is_sel { c_crimson_hi() } else { note_fill },
+                            radius: 2.5,
+                            border_w: if is_sel { 1.5 } else { 1.0 },
+                            border_color: if is_sel { note_sel_border } else { note_border },
+                        })
+                        if nw >= 22.0 {
+                            let _ = v.paint_text(requiem_core.note_name(n.pitch), ui.PaintText {
+                                at: ui.Rect { x: nx + 3.0, y: ny + 1.5, w: nw - 4.0, h: row_h - 2.0 },
+                                color: ui.Color.srgb(14u8, 16u8, 22u8, 1.0),
+                                font: f_micro_mono(),
+                            })
+                        }
+                    }
+                }
+
+                // 5. Marquee Selection Box (in Select mode)
+                if s.marquee_active {
+                    let x0 = std.f64.min(s.marquee_b0, s.marquee_b1).to_f32() * zoom_x - scroll_x
+                    let x1 = std.f64.max(s.marquee_b0, s.marquee_b1).to_f32() * zoom_x - scroll_x
+                    let p_hi = std.num.max(s.marquee_p0, s.marquee_p1).to_i64()
+                    let p_lo = std.num.min(s.marquee_p0, s.marquee_p1).to_i64()
+                    let y0 = ruler_h + (top_pitch - p_hi).to_f32() * row_h - scroll_y
+                    let y1 = ruler_h + (top_pitch - p_lo + 1).to_f32() * row_h - scroll_y
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect { x: x0, y: y0, w: std.f32.max(x1 - x0, 2.0), h: std.f32.max(y1 - y0, 2.0) },
+                        fill: ui.Color.srgb(210u8, 44u8, 64u8, 0.22),
+                        border_w: 1.5,
+                        border_color: c_crimson_hi(),
+                    })
+                }
+
+                // 6. Top Bar Ruler Overlay
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x: 0.0, y: 0.0, w: view_w, h: ruler_h },
+                    fill: c_base(),
+                    border_w: 1.0,
+                    border_color: c_border(),
+                })
+                for bi in start_beat..(start_beat + vis_beats) {
+                    if (bi % 4u64) == 0u64 {
+                        let bx = bi.to_f32() * zoom_x - scroll_x
+                        let bar_num = (bi / 4u64) + 1u64
+                        let _ = v.paint_text("${bar_num}", ui.PaintText {
+                            at: ui.Rect { x: bx + 7.0, y: 4.0, w: 32.0, h: 14.0 },
+                            color: c_text_sec(),
+                            font: f_micro_mono(),
+                        })
+                    }
+                }
+
+                // 7. Pixel-snapped Emerald Playhead
+                let ph_x = std.f32.round(s.core.playhead_beat.to_f32() * zoom_x - scroll_x)
+                if ph_x >= 0.0 && ph_x <= view_w {
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect { x: ph_x - 4.0, y: 0.0, w: 9.0, h: 8.0 },
+                        fill: c_emerald(),
+                        radius: 2.0,
+                    })
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect { x: ph_x, y: 0.0, w: 1.5, h: view_h },
+                        fill: c_emerald(),
+                    })
+                }
+
+                // Grid input & drag handlers
+                v.on_input { move ev =>
+                    match ev.kind {
+                        .Down { button, .. } => {
+                            let beat = std.f64.max(((ev.x + scroll_x) / std.f32.max(zoom_x, 1.0)).to_f64(), 0.0)
+                            if ev.y <= ruler_h {
+                                .Send(.SeekBeat { beat })
+                            } else {
+                                let row = std.f32.floor((ev.y - ruler_h + scroll_y) / row_h).to_i64()
+                                let pitch = std.num.clamp(top_pitch - row, low_pitch, top_pitch).to_u8()
+                                .Send(.PrPointerDown { beat, pitch, right_click: button == .Right, shift: ev.mods.shift })
+                            }
+                        }
+                        .Up { .. } => .Send(.PrPointerUp)
+                        .Wheel { dx, dy, .. } => {
+                            if ev.mods.ctrl {
+                                let fac: f32 = if dy < 0.0 { 1.18 } else { 0.84 }
+                                .Send(.PrZoomX { factor: fac })
+                            } else if ev.mods.shift {
+                                .Send(.PrScroll { dx: dy * 36.0, dy: 0.0 })
+                            } else {
+                                .Send(.PrScroll { dx: dx * 32.0, dy: dy * 32.0 })
+                            }
+                        }
+                        _ => .Pass
+                    }
+                }
+                v.on_drag { ev =>
+                    if ev.kind == .End || ev.kind == .Cancel {
+                        .Some(.PrPointerUp)
+                    } else if ev.y > ruler_h {
+                        let beat = std.f64.max(((ev.x + scroll_x) / std.f32.max(zoom_x, 1.0)).to_f64(), 0.0)
+                        let row = std.f32.floor((ev.y - ruler_h + scroll_y) / row_h).to_i64()
+                        let pitch = std.num.clamp(top_pitch - row, low_pitch, top_pitch).to_u8()
+                        .Some(.PrPointerDrag { beat, pitch })
+                    } else {
+                        .None
+                    }
+                }
+            }
+        }
+
+        // Bottom Velocity Stem Lane
+        if s.show_vel {
+            let vel_h: f32 = 54.0
+            let vl_st = v.style(ui.Style { bg: .Some(c_base()), border: .Some(c_border()), border_w: 1.0 })
+            v.row("pr_vel_lane", ui.Box { w: .Fill, h: .Fixed { pt: vel_h }, style: vl_st }) { mut v =>
+                v.row("vel_lbl_box", ui.Box { w: .Fixed { pt: keys_w }, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    v.text("vel_lbl", "Velocity", dim_st)
+                }
+                let vs_st = v.style(ui.Style { bg: .Some(c_well()), clip_children: true })
+                v.row("vel_surf", ui.Box { w: .Fill, h: .Fill, style: vs_st }) { mut v =>
+                    let stem_col = rgb_color(active_col, 0.92)
+                    if s.active_pattern_index() is .Some(pix) {
+                        for n in s.core.project.patterns[pix].notes {
+                            let nx = n.start_beat.to_f32() * zoom_x - scroll_x
+                            if nx < 0.0 || nx > 1200.0 {
+                                continue
+                            }
+                            let h_stem = std.f32.clamp(n.velocity, 0.05, 1.0) * (vel_h - 10.0)
+                            let y_top = (vel_h - 4.0) - h_stem
+                            let _ = v.paint_rect(ui.PaintRect {
+                                at: ui.Rect { x: nx + 1.0, y: y_top, w: 2.5, h: h_stem },
+                                fill: stem_col,
+                            })
+                            let _ = v.paint_rect(ui.PaintRect {
+                                at: ui.Rect { x: nx - 1.0, y: y_top - 2.0, w: 6.5, h: 4.5 },
+                                fill: c_crimson_hi(),
+                                radius: 2.0,
+                            })
+                        }
+                    }
+                    v.on_input { move ev =>
+                        match ev.kind {
+                            .Down { button: .Left, .. } => {
+                                let beat = std.f64.max(((ev.x + scroll_x) / std.f32.max(zoom_x, 1.0)).to_f64(), 0.0)
+                                let vel = std.f32.clamp(1.0 - (ev.y / std.f32.max(ev.rect.h, 1.0)), 0.08, 1.0)
+                                .Send(.PrVelocitySet { beat, vel })
+                            }
+                            _ => .Pass
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

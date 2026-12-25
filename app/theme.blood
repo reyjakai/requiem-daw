@@ -1,0 +1,435 @@
+namespace requiem_app
+
+// ============================================================================
+// REQUIEM DAW — Obsidian & Crimson Studio Design System (90 / 8 / 2 discipline)
+// ============================================================================
+
+pub fn c_well() -> ui.Color { ui.Color.srgb(10u8, 11u8, 15u8, 1.0) }
+pub fn c_base() -> ui.Color { ui.Color.srgb(16u8, 17u8, 23u8, 1.0) }
+pub fn c_panel() -> ui.Color { ui.Color.srgb(22u8, 24u8, 32u8, 1.0) }
+pub fn c_card() -> ui.Color { ui.Color.srgb(26u8, 29u8, 39u8, 1.0) }
+pub fn c_card_sel() -> ui.Color { ui.Color.srgb(34u8, 31u8, 41u8, 1.0) }
+pub fn c_raised() -> ui.Color { ui.Color.srgb(33u8, 37u8, 49u8, 1.0) }
+pub fn c_hover() -> ui.Color { ui.Color.srgb(42u8, 47u8, 62u8, 1.0) }
+pub fn c_pressed() -> ui.Color { ui.Color.srgb(24u8, 27u8, 36u8, 1.0) }
+
+pub fn c_border() -> ui.Color { ui.Color.srgb(38u8, 42u8, 56u8, 1.0) }
+pub fn c_border_hi() -> ui.Color { ui.Color.srgb(56u8, 62u8, 82u8, 1.0) }
+
+pub fn c_text_pri() -> ui.Color { ui.Color.srgb(236u8, 238u8, 245u8, 1.0) }
+pub fn c_text_sec() -> ui.Color { ui.Color.srgb(148u8, 154u8, 174u8, 1.0) }
+pub fn c_text_dim() -> ui.Color { ui.Color.srgb(92u8, 98u8, 118u8, 1.0) }
+
+// Signature Requiem Crimson (used sparingly: active tool, brand emblem, armed state)
+pub fn c_crimson() -> ui.Color { ui.Color.srgb(210u8, 44u8, 64u8, 1.0) }
+pub fn c_crimson_hi() -> ui.Color { ui.Color.srgb(236u8, 68u8, 88u8, 1.0) }
+pub fn c_crimson_dim() -> ui.Color { ui.Color.srgb(92u8, 24u8, 36u8, 1.0) }
+pub fn c_crimson_bg() -> ui.Color { ui.Color.srgb(54u8, 20u8, 28u8, 1.0) }
+pub fn c_rack_bg() -> ui.Color { ui.Color.srgb(32u8, 20u8, 25u8, 1.0) }
+pub fn c_rack_panel() -> ui.Color { ui.Color.srgb(42u8, 26u8, 32u8, 1.0) }
+
+// Semantic studio audio indicators
+pub fn c_emerald() -> ui.Color { ui.Color.srgb(46u8, 204u8, 138u8, 1.0) }
+pub fn c_emerald_bg() -> ui.Color { ui.Color.srgb(22u8, 62u8, 46u8, 1.0) }
+pub fn c_amber() -> ui.Color { ui.Color.srgb(235u8, 168u8, 48u8, 1.0) }
+pub fn c_amber_bg() -> ui.Color { ui.Color.srgb(68u8, 50u8, 18u8, 1.0) }
+pub fn c_led_off() -> ui.Color { ui.Color.srgb(30u8, 34u8, 46u8, 1.0) }
+pub fn c_ghost() -> ui.Color { ui.Color.srgb(156u8, 166u8, 188u8, 0.24) }
+pub fn c_ghost_border() -> ui.Color { ui.Color.srgb(176u8, 188u8, 210u8, 0.36) }
+
+pub fn rgb_color(c: requiem_core.Rgb, a: f32) -> ui.Color {
+    ui.Color.srgb(c.r, c.g, c.b, a)
+}
+
+pub fn f_brand() -> ui.Font { ui.Font { size_pt: 13.5, face: ui.FACE_BOLD, explicit_face: true } }
+pub fn f_heading() -> ui.Font { ui.Font { size_pt: 10.5, face: ui.FACE_SEMIBOLD, explicit_face: true } }
+pub fn f_body() -> ui.Font { ui.Font { size_pt: 11.5, face: 0u8, explicit_face: true } }
+pub fn f_small() -> ui.Font { ui.Font { size_pt: 10.5, face: 0u8, explicit_face: true } }
+pub fn f_micro() -> ui.Font { ui.Font { size_pt: 9.5, face: ui.FACE_SEMIBOLD, explicit_face: true } }
+pub fn f_mono() -> ui.Font { ui.Font { size_pt: 11.5, face: ui.FACE_TABULAR_MONO, explicit_face: true } }
+pub fn f_lcd() -> ui.Font { ui.Font { size_pt: 13.0, face: ui.FACE_TABULAR_MONO, explicit_face: true } }
+pub fn f_micro_mono() -> ui.Font { ui.Font { size_pt: 9.5, face: ui.FACE_TABULAR_MONO, explicit_face: true } }
+
+pub fn fmt_db(gain: f32) -> str {
+    if gain <= 0.001 {
+        return "-inf"
+    }
+    let db = 20.0 * std.f32.log10(gain)
+    let tenths = std.f32.round(db * 10.0).to_i64()
+    let sign = if tenths < 0 { "-" } else if tenths > 0 { "+" } else { "" }
+    let abs_t = if tenths < 0 { -tenths } else { tenths }
+    let whole = abs_t / 10
+    let frac = abs_t % 10
+    "${sign}${whole}.${frac} dB"
+}
+
+pub fn fmt_f1(v: f32) -> str {
+    let t = std.f32.round(v * 10.0).to_i64()
+    let sign = if t < 0 { "-" } else { "" }
+    let a = if t < 0 { -t } else { t }
+    "${sign}${a / 10}.${a % 10}"
+}
+
+pub fn fmt_f2(v: f32) -> str {
+    let h = std.f32.round(v * 100.0).to_i64()
+    let sign = if h < 0 { "-" } else { "" }
+    let a = if h < 0 { -h } else { h }
+    let d1 = (a / 10) % 10
+    let d2 = a % 10
+    "${sign}${a / 100}.${d1}${d2}"
+}
+
+pub fn fmt_lcd(beat: f64) -> str {
+    let safe_b = std.f64.max(beat, 0.0)
+    let total_sixteenths = std.f64.floor(safe_b * 4.0).to_u64()
+    let bar = (total_sixteenths / 16u64) + 1u64
+    let bt = ((total_sixteenths / 4u64) % 4u64) + 1u64
+    let sub = (total_sixteenths % 4u64) + 1u64
+    let b_pad = if bar < 10u64 { "0${bar}" } else { "${bar}" }
+    "${b_pad}:${bt}:${sub}"
+}
+
+// ============================================================================
+// Reusable GPU Vector Hardware Controls (D3D12 Canvas + PaintRect)
+// ============================================================================
+
+/// Vector Play / Pause button in the unified studio header.
+pub fn draw_transport_play_btn<Msg: std.Clone>(mut v: ui.View<Msg>, playing: bool, move msg: Msg) {
+    let bg = if playing { c_emerald_bg() } else { c_raised() }
+    let brd = if playing { c_emerald() } else { c_border_hi() }
+    let ink = if playing { c_emerald() } else { c_text_pri() }
+    let st = v.style(ui.Style {
+        bg: .Some(bg),
+        hover_bg: .Some(if playing { ui.Color.srgb(28u8, 78u8, 56u8, 1.0) } else { c_hover() }),
+        pressed_bg: .Some(c_pressed()),
+        border: .Some(brd),
+        border_w: 1.0,
+        radius: 5.0,
+    })
+    v.row("tr_play", ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.canvas_static("play_ico", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+            if playing {
+                let s = ui.canvas.StrokeStyle { width: 2.6, ink }
+                c.line(ui.canvas.Pt.new(4.0, 2.5), ui.canvas.Pt.new(4.0, 11.5), s)
+                c.line(ui.canvas.Pt.new(10.0, 2.5), ui.canvas.Pt.new(10.0, 11.5), s)
+            } else {
+                c.tri_solid(ui.canvas.Pt.new(3.5, 2.0), ui.canvas.Pt.new(12.0, 7.0), ui.canvas.Pt.new(3.5, 12.0), ink, 0u32)
+            }
+        }
+        v.on_click(move msg)
+    }
+}
+
+/// Vector Stop button in the unified studio header.
+pub fn draw_transport_stop_btn<Msg: std.Clone>(mut v: ui.View<Msg>, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(c_raised()),
+        hover_bg: .Some(c_hover()),
+        pressed_bg: .Some(c_pressed()),
+        border: .Some(c_border_hi()),
+        border_w: 1.0,
+        radius: 5.0,
+    })
+    v.row("tr_stop", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.canvas_static("stop_ico", ui.Size { w: 12.0, h: 12.0 }) { mut c =>
+            let ink = c_text_sec()
+            c.tri_solid(ui.canvas.Pt.new(2.0, 2.0), ui.canvas.Pt.new(10.0, 2.0), ui.canvas.Pt.new(10.0, 10.0), ink, 0u32)
+            c.tri_solid(ui.canvas.Pt.new(2.0, 2.0), ui.canvas.Pt.new(10.0, 10.0), ui.canvas.Pt.new(2.0, 10.0), ink, 0u32)
+        }
+        v.on_click(move msg)
+    }
+}
+
+/// Vector Loop toggle button in the unified studio header.
+pub fn draw_transport_loop_btn<Msg: std.Clone>(mut v: ui.View<Msg>, enabled: bool, move msg: Msg) {
+    let bg = if enabled { c_crimson_bg() } else { c_raised() }
+    let brd = if enabled { c_crimson() } else { c_border_hi() }
+    let ink = if enabled { c_crimson_hi() } else { c_text_dim() }
+    let st = v.style(ui.Style {
+        bg: .Some(bg),
+        hover_bg: .Some(c_hover()),
+        pressed_bg: .Some(c_pressed()),
+        border: .Some(brd),
+        border_w: 1.0,
+        radius: 5.0,
+    })
+    v.row("tr_loop", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.canvas_static("loop_ico", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+            let s = ui.canvas.StrokeStyle { width: 1.6, ink }
+            c.arc(ui.canvas.Pt.new(7.0, 7.0), 4.6, 0.4, 5.4, s)
+            c.tri_solid(ui.canvas.Pt.new(9.5, 1.5), ui.canvas.Pt.new(12.8, 4.2), ui.canvas.Pt.new(8.8, 5.2), ink, 0u32)
+        }
+        v.on_click(move msg)
+    }
+}
+
+/// Small crisp pill button for toolbars and panel toggles.
+pub fn draw_pill<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, label: str, active: bool, accent: ui.Color, move msg: Msg) {
+    let bg = if active { ui.Color.srgb(48u8, 22u8, 30u8, 1.0) } else { c_raised() }
+    let brd = if active { accent } else { c_border() }
+    let fg = if active { c_text_pri() } else { c_text_sec() }
+    let st = v.style(ui.Style {
+        bg: .Some(bg),
+        hover_bg: .Some(c_hover()),
+        pressed_bg: .Some(c_pressed()),
+        border: .Some(brd),
+        border_w: 1.0,
+        radius: 4.0,
+        pad: ui.Insets { left: 8.0, top: 3.0, right: 8.0, bottom: 3.0 },
+        color: .Some(fg),
+        font: f_small(),
+    })
+    v.button_styled(key, label, st, move msg)
+}
+
+/// Interactive horizontal hardware slider (click or drag to dial 0..1).
+pub fn draw_h_slider<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    width: f32,
+    norm: f32,
+    accent: ui.Color,
+    send: |f32| -> Msg,
+) {
+    let clamped = std.f32.clamp(norm, 0.0, 1.0)
+    let st = v.style(ui.Style { clip_children: true })
+    v.row(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 16.0 }, style: st }) { mut v =>
+        let track_y: f32 = 6.0
+        let track_h: f32 = 4.0
+        let fill_w = clamped * width
+        let thumb_x = std.f32.clamp(fill_w - 4.0, 0.0, std.f32.max(width - 8.0, 0.0))
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect { x: 0.0, y: track_y, w: width, h: track_h },
+            fill: c_well(),
+            radius: 2.0,
+            border_w: 1.0,
+            border_color: c_border(),
+        })
+        if fill_w > 1.0 {
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: 0.0, y: track_y, w: fill_w, h: track_h },
+                fill: accent,
+                radius: 2.0,
+            })
+        }
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect { x: thumb_x, y: 2.0, w: 8.0, h: 12.0 },
+            fill: ui.Color.srgb(212u8, 216u8, 228u8, 1.0),
+            radius: 2.5,
+            border_w: 1.0,
+            border_color: c_well(),
+        })
+        v.on_drag { ev =>
+            let w_safe = std.f32.max(ev.rect.w, 1.0)
+            let v_norm = std.f32.clamp(ev.x / w_safe, 0.0, 1.0)
+            .Some(send(v_norm))
+        }
+        v.on_input { move ev =>
+            match ev.kind {
+                .Down { button: .Left, .. } => {
+                    let w_safe = std.f32.max(ev.rect.w, 1.0)
+                    .Send(send(std.f32.clamp(ev.x / w_safe, 0.0, 1.0)))
+                }
+                _ => .Pass
+            }
+        }
+    }
+}
+
+/// Interactive vertical machined mixer fader / synth lever (drag up/down to dial 0..1).
+pub fn draw_v_fader<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    width: f32,
+    height: f32,
+    norm: f32,
+    accent: ui.Color,
+    send: |f32| -> Msg,
+) {
+    let clamped = std.f32.clamp(norm, 0.0, 1.0)
+    let st = v.style(ui.Style { clip_children: true })
+    v.row(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: height }, style: st }) { mut v =>
+        let rail_x = (width - 4.0) * 0.5
+        let pad_y: f32 = 8.0
+        let usable = std.f32.max(height - pad_y * 2.0, 10.0)
+        let cap_y = pad_y + (1.0 - clamped) * usable - 6.0
+        let fill_top = pad_y + (1.0 - clamped) * usable
+        let fill_h = std.f32.max(clamped * usable, 0.0)
+
+        // Recessed groove
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect { x: rail_x, y: pad_y, w: 4.0, h: usable },
+            fill: c_well(),
+            radius: 2.0,
+            border_w: 1.0,
+            border_color: c_border(),
+        })
+        if fill_h > 1.0 {
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: rail_x + 0.5, y: fill_top, w: 3.0, h: fill_h },
+                fill: accent,
+                radius: 1.5,
+            })
+        }
+        // Machined fader cap
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect { x: 2.0, y: cap_y, w: width - 4.0, h: 12.0 },
+            fill: ui.Color.srgb(52u8, 56u8, 70u8, 1.0),
+            radius: 2.5,
+            border_w: 1.0,
+            border_color: ui.Color.srgb(120u8, 128u8, 150u8, 1.0),
+        })
+        // Center white line on cap
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect { x: 4.0, y: cap_y + 5.5, w: width - 8.0, h: 1.5 },
+            fill: c_text_pri(),
+        })
+        v.on_drag { ev =>
+            let u = std.f32.max(ev.rect.h - 16.0, 1.0)
+            let vn = std.f32.clamp(1.0 - (ev.y - 8.0) / u, 0.0, 1.0)
+            .Some(send(vn))
+        }
+        v.on_input { move ev =>
+            match ev.kind {
+                .Down { button: .Left, .. } => {
+                    let u = std.f32.max(ev.rect.h - 16.0, 1.0)
+                    let vn = std.f32.clamp(1.0 - (ev.y - 8.0) / u, 0.0, 1.0)
+                    .Send(send(vn))
+                }
+                _ => .Pass
+            }
+        }
+    }
+}
+
+/// Interactive hardware rotary knob (Harmor-style Synth knobs & Mixer Pan dials).
+pub fn draw_rotary_knob<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    size: f32,
+    norm: f32,
+    accent: ui.Color,
+    send: |f32| -> Msg,
+) {
+    let clamped = std.f32.clamp(norm, 0.0, 1.0)
+    let lbl_st = v.style(ui.Style { color: .Some(c_text_sec()), font: f_micro() })
+    v.col(key, ui.Box { w: .Fixed { pt: size + 12.0 }, align: .Center, gap: 3.0 }) { mut v =>
+        v.row("knob_body", ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center }) { mut v =>
+            v.canvas_static("knob_cv", ui.Size { w: size, h: size }) { mut c =>
+                let cx = size * 0.5
+                let cy = size * 0.5
+                let r = size * 0.39
+                let start_a: f32 = 2.3561945  // 135 deg
+                let sweep: f32 = 4.7123890    // 270 deg
+                let end_a = start_a + sweep
+                let val_a = start_a + sweep * clamped
+                // Background track arc
+                c.arc(ui.canvas.Pt.new(cx, cy), r, start_a, end_a, ui.canvas.StrokeStyle { width: 2.8, ink: c_led_off() })
+                // Inner cap ring
+                c.arc(ui.canvas.Pt.new(cx, cy), r * 0.68, 0.0, 6.283185, ui.canvas.StrokeStyle { width: 1.4, ink: c_border_hi() })
+                // Active value arc
+                if clamped > 0.005 {
+                    c.arc(ui.canvas.Pt.new(cx, cy), r, start_a, val_a, ui.canvas.StrokeStyle { width: 3.0, ink: accent })
+                }
+                // Indicator needle
+                let nx = cx + std.f32.cos(val_a) * (r * 0.72)
+                let ny = cy + std.f32.sin(val_a) * (r * 0.72)
+                c.line(ui.canvas.Pt.new(cx, cy), ui.canvas.Pt.new(nx, ny), ui.canvas.StrokeStyle { width: 2.0, ink: c_text_pri() })
+            }
+            v.on_drag { ev =>
+                let delta = -(ev.dy / 110.0)
+                let next = std.f32.clamp(clamped + delta, 0.0, 1.0)
+                .Some(send(next))
+            }
+        }
+        if !label.is_empty() {
+            v.text("knob_lbl", label, lbl_st)
+        }
+    }
+}
+
+/// Dual-channel 12-segment stereo LED VU meter (calm dark graphite unlit -> emerald -> amber -> crimson).
+pub fn draw_vu_meter<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, width: f32, height: f32, peak_l: f32, peak_r: f32) {
+    v.row(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: height } }) { mut v =>
+        let segs: u64 = 12u64
+        let gap: f32 = 1.5
+        let seg_h = std.f32.max((height - gap * (segs.to_f32() - 1.0)) / segs.to_f32(), 2.0)
+        let col_w = (width - 2.0) * 0.5
+        let lvl_l = std.f32.clamp(std.f32.sqrt(std.f32.clamp(peak_l, 0.0, 1.0)), 0.0, 1.0)
+        let lvl_r = std.f32.clamp(std.f32.sqrt(std.f32.clamp(peak_r, 0.0, 1.0)), 0.0, 1.0)
+        for i in 0..segs {
+            let frac = (i.to_f32() + 0.5) / segs.to_f32()
+            let y = height - (i.to_f32() + 1.0) * seg_h - i.to_f32() * gap
+            let lit_col = if frac > 0.86 {
+                c_crimson_hi()
+            } else if frac > 0.68 {
+                c_amber()
+            } else {
+                c_emerald()
+            }
+            let cl = if lvl_l >= frac { lit_col } else { c_led_off() }
+            let cr = if lvl_r >= frac { lit_col } else { c_led_off() }
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y, w: col_w, h: seg_h }, fill: cl, radius: 1.0 })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: col_w + 2.0, y, w: col_w, h: seg_h }, fill: cr, radius: 1.0 })
+        }
+    }
+}
+
+/// Horizontal mini stereo LED meter for the header LCD.
+pub fn draw_mini_vu_h<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, width: f32, height: f32, peak_l: f32, peak_r: f32) {
+    v.row(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: height } }) { mut v =>
+        let segs: u64 = 12u64
+        let gap: f32 = 1.5
+        let seg_w = std.f32.max((width - gap * (segs.to_f32() - 1.0)) / segs.to_f32(), 2.0)
+        let row_h = (height - 2.0) * 0.5
+        let lvl_l = std.f32.clamp(std.f32.sqrt(std.f32.clamp(peak_l, 0.0, 1.0)), 0.0, 1.0)
+        let lvl_r = std.f32.clamp(std.f32.sqrt(std.f32.clamp(peak_r, 0.0, 1.0)), 0.0, 1.0)
+        for i in 0..segs {
+            let frac = (i.to_f32() + 0.5) / segs.to_f32()
+            let x = i.to_f32() * (seg_w + gap)
+            let lit_col = if frac > 0.86 { c_crimson_hi() } else if frac > 0.68 { c_amber() } else { c_emerald() }
+            let cl = if lvl_l >= frac { lit_col } else { c_led_off() }
+            let cr = if lvl_r >= frac { lit_col } else { c_led_off() }
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: 0.0, w: seg_w, h: row_h }, fill: cl, radius: 1.0 })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: row_h + 2.0, w: seg_w, h: row_h }, fill: cr, radius: 1.0 })
+        }
+    }
+}
+
+/// Harmor-style 64-partial spectral bar visualizer (GPU rects).
+pub fn draw_spectrum_graph<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, width: f32, height: f32, bars: [f32]) {
+    let st = v.style(ui.Style {
+        bg: .Some(c_well()),
+        border: .Some(c_border()),
+        border_w: 1.0,
+        radius: 4.0,
+        clip_children: true,
+    })
+    v.row(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: height }, style: st }) { mut v =>
+        let n = std.num.min(bars.len(), 64u64)
+        if n > 0u64 {
+            let step = (width - 8.0) / n.to_f32()
+            let bw = std.f32.max(step - 1.2, 1.5)
+            for i in 0..n {
+                let amp = std.f32.clamp(bars[i], 0.0, 1.0)
+                let bh = std.f32.max(amp * (height - 10.0), 1.5)
+                let x = 4.0 + i.to_f32() * step
+                let y = (height - 4.0) - bh
+                let frac = i.to_f32() / n.to_f32()
+                let col = if frac < 0.25 {
+                    c_crimson_hi()
+                } else if frac < 0.60 {
+                    c_amber()
+                } else {
+                    ui.Color.srgb(235u8, 120u8, 92u8, 0.88)
+                }
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x, y, w: bw, h: bh },
+                    fill: col,
+                    radius: 0.8,
+                })
+            }
+        }
+    }
+}

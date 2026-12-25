@@ -1,0 +1,393 @@
+// RequiemDAW Native Windows Bridge:
+// - Lock-free SPSC ring-buffered real-time stereo waveOut audio engine (44.1 kHz, ~11 ms blocks)
+// - Native Win32 Open/Save file dialogs (UTF-8)
+// - Native Win32 64-bit VST2 floating GUI host on a dedicated COM STA pump thread
+// - User path helpers (%APPDATA%, %USERPROFILE%)
+
+#include <windows.h>
+#include <mmsystem.h>
+#include <commdlg.h>
+#include <objbase.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
+// ============================================================================
+// 1. Lock-free SPSC Stereo Audio Ring Buffer + Dedicated waveOut Thread
+// ============================================================================
+
+#define REQ_RING_CAP   16384u  // Power of two stereo frames (~371 ms max buffer)
+#define REQ_RING_MASK  (REQ_RING_CAP - 1u)
+#define REQ_BUF_FRAMES 512u    // ~11.6 ms per hardware block
+#define REQ_NUM_HDRS   4u
+
+static float          g_ring_l[REQ_RING_CAP];
+static float          g_ring_r[REQ_RING_CAP];
+static volatile LONG  g_ring_write = 0;
+static volatile LONG  g_ring_read  = 0;
+static volatile LONG  g_audio_run  = 0;
+static HANDLE         g_audio_thread = NULL;
+static HWAVEOUT       g_wave_out = NULL;
+static uint32_t       g_sample_rate = 44100u;
+
+static inline int16_t float_to_i16(float x) {
+    if (x > 1.0f) x = 1.0f;
+    else if (x < -1.0f) x = -1.0f;
+    return (int16_t)(x * 32767.0f);
+}
+
+static void fill_wave_block(int16_t *dst, uint32_t frames) {
+    LONG r = InterlockedCompareExchange(&g_ring_read, 0, 0);
+    LONG w = InterlockedCompareExchange(&g_ring_write, 0, 0);
+    uint32_t avail = (uint32_t)(w - r);
+    if (avail > REQ_RING_CAP) avail = 0;
+
+    uint32_t n = frames < avail ? frames : avail;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t idx = ((uint32_t)r + i) & REQ_RING_MASK;
+        dst[i * 2u]      = float_to_i16(g_ring_l[idx]);
+        dst[i * 2u + 1u] = float_to_i16(g_ring_r[idx]);
+    }
+    for (uint32_t i = n; i < frames; i++) {
+        dst[i * 2u]      = 0;
+        dst[i * 2u + 1u] = 0;
+    }
+    if (n > 0) {
+        InterlockedExchange(&g_ring_read, r + (LONG)n);
+    }
+}
+
+static DWORD WINAPI req_audio_thread_proc(LPVOID param) {
+    (void)param;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+
+    HANDLE evt = CreateEventW(NULL, FALSE, FALSE, NULL);
+    WAVEFORMATEX wfx;
+    memset(&wfx, 0, sizeof(wfx));
+    wfx.wFormatTag      = WAVE_FORMAT_PCM;
+    wfx.nChannels       = 2;
+    wfx.nSamplesPerSec  = g_sample_rate;
+    wfx.wBitsPerSample  = 16;
+    wfx.nBlockAlign     = 4;
+    wfx.nAvgBytesPerSec = g_sample_rate * 4u;
+
+    if (waveOutOpen(&g_wave_out, WAVE_MAPPER, &wfx, (DWORD_PTR)evt, 0, CALLBACK_EVENT) != MMSYSERR_NOERROR) {
+        if (evt) CloseHandle(evt);
+        InterlockedExchange(&g_audio_run, 0);
+        return 1;
+    }
+
+    int16_t *pcm_bufs[REQ_NUM_HDRS];
+    WAVEHDR  hdrs[REQ_NUM_HDRS];
+    memset(hdrs, 0, sizeof(hdrs));
+
+    for (uint32_t i = 0; i < REQ_NUM_HDRS; i++) {
+        pcm_bufs[i] = (int16_t *)calloc(REQ_BUF_FRAMES * 2u, sizeof(int16_t));
+        hdrs[i].lpData         = (LPSTR)pcm_bufs[i];
+        hdrs[i].dwBufferLength = REQ_BUF_FRAMES * 4u;
+        waveOutPrepareHeader(g_wave_out, &hdrs[i], sizeof(WAVEHDR));
+        waveOutWrite(g_wave_out, &hdrs[i], sizeof(WAVEHDR));
+    }
+
+    while (InterlockedCompareExchange(&g_audio_run, 0, 0) != 0) {
+        WaitForSingleObject(evt, 15);
+        for (uint32_t i = 0; i < REQ_NUM_HDRS; i++) {
+            if (hdrs[i].dwFlags & WHDR_DONE) {
+                fill_wave_block(pcm_bufs[i], REQ_BUF_FRAMES);
+                hdrs[i].dwFlags &= ~WHDR_DONE;
+                waveOutWrite(g_wave_out, &hdrs[i], sizeof(WAVEHDR));
+            }
+        }
+    }
+
+    waveOutReset(g_wave_out);
+    for (uint32_t i = 0; i < REQ_NUM_HDRS; i++) {
+        waveOutUnprepareHeader(g_wave_out, &hdrs[i], sizeof(WAVEHDR));
+        free(pcm_bufs[i]);
+    }
+    waveOutClose(g_wave_out);
+    g_wave_out = NULL;
+    if (evt) CloseHandle(evt);
+    return 0;
+}
+
+int32_t req_audio_start(uint32_t sample_rate) {
+    if (InterlockedCompareExchange(&g_audio_run, 0, 0) != 0) {
+        return 1;
+    }
+    g_sample_rate = sample_rate > 8000u ? sample_rate : 44100u;
+    InterlockedExchange(&g_ring_read, 0);
+    InterlockedExchange(&g_ring_write, 0);
+    InterlockedExchange(&g_audio_run, 1);
+    g_audio_thread = CreateThread(NULL, 0, req_audio_thread_proc, NULL, 0, NULL);
+    if (!g_audio_thread) {
+        InterlockedExchange(&g_audio_run, 0);
+        return 0;
+    }
+    return 1;
+}
+
+void req_audio_stop(void) {
+    if (InterlockedCompareExchange(&g_audio_run, 0, 0) == 0) {
+        return;
+    }
+    InterlockedExchange(&g_audio_run, 0);
+    if (g_audio_thread) {
+        WaitForSingleObject(g_audio_thread, 1500);
+        CloseHandle(g_audio_thread);
+        g_audio_thread = NULL;
+    }
+}
+
+uint32_t req_audio_queued_frames(void) {
+    LONG r = InterlockedCompareExchange(&g_ring_read, 0, 0);
+    LONG w = InterlockedCompareExchange(&g_ring_write, 0, 0);
+    uint32_t q = (uint32_t)(w - r);
+    return q > REQ_RING_CAP ? 0u : q;
+}
+
+uint32_t req_audio_push(const float *left, size_t left_len, const float *right, size_t right_len) {
+    uint32_t n = (uint32_t)(left_len < right_len ? left_len : right_len);
+    if (n == 0 || !left || !right) return 0;
+
+    LONG r = InterlockedCompareExchange(&g_ring_read, 0, 0);
+    LONG w = InterlockedCompareExchange(&g_ring_write, 0, 0);
+    uint32_t used = (uint32_t)(w - r);
+    if (used >= REQ_RING_CAP) return 0;
+    uint32_t free_space = REQ_RING_CAP - used - 1u;
+    if (n > free_space) n = free_space;
+
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t idx = ((uint32_t)w + i) & REQ_RING_MASK;
+        g_ring_l[idx] = left[i];
+        g_ring_r[idx] = right[i];
+    }
+    InterlockedExchange(&g_ring_write, w + (LONG)n);
+    return n;
+}
+
+void req_audio_flush(void) {
+    LONG w = InterlockedCompareExchange(&g_ring_write, 0, 0);
+    InterlockedExchange(&g_ring_read, w);
+}
+
+// ============================================================================
+// 2. Native Win32 Open / Save File Dialogs (UTF-8)
+// ============================================================================
+
+static int32_t copy_wide_to_utf8(const wchar_t *src, uint8_t *out, size_t out_cap) {
+    if (!src || !out || out_cap == 0) return 0;
+    int need = WideCharToMultiByte(CP_UTF8, 0, src, -1, NULL, 0, NULL, NULL);
+    if (need <= 1 || (size_t)need > out_cap) return 0;
+    WideCharToMultiByte(CP_UTF8, 0, src, -1, (char *)out, (int)out_cap, NULL, NULL);
+    return need - 1;
+}
+
+// filter_kind: 0=Project/FLP/MIDI, 1=WAV Audio, 2=VST Plugin, 3=Save Project, 4=Save WAV, 5=Save MIDI
+int32_t req_dialog_file(int32_t is_save, int32_t filter_kind, uint8_t *out, size_t out_cap) {
+    wchar_t buf[2048];
+    buf[0] = L'\0';
+
+    const wchar_t *filter = L"All Supported\0*.requiem.json;*.prism.json;*.json;*.flp;*.mid;*.midi\0Requiem / Prism Project (*.json)\0*.json\0FL Studio Project (*.flp)\0*.flp\0MIDI File (*.mid)\0*.mid;*.midi\0All Files (*.*)\0*.*\0";
+    const wchar_t *def_ext = L"json";
+    if (filter_kind == 1) {
+        filter = L"WAV Audio (*.wav)\0*.wav\0All Files (*.*)\0*.*\0";
+        def_ext = L"wav";
+    } else if (filter_kind == 2) {
+        filter = L"VST Plugins (*.vst3;*.dll)\0*.vst3;*.dll\0All Files (*.*)\0*.*\0";
+        def_ext = L"vst3";
+    } else if (filter_kind == 4) {
+        filter = L"WAV Audio (*.wav)\0*.wav\0";
+        def_ext = L"wav";
+    } else if (filter_kind == 5) {
+        filter = L"MIDI File (*.mid)\0*.mid\0";
+        def_ext = L"mid";
+    }
+
+    OPENFILENAMEW ofn;
+    memset(&ofn, 0, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner   = GetActiveWindow();
+    ofn.lpstrFilter = filter;
+    ofn.lpstrFile   = buf;
+    ofn.nMaxFile    = 2048;
+    ofn.lpstrDefExt = def_ext;
+
+    BOOL ok = FALSE;
+    if (is_save) {
+        ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        ok = GetSaveFileNameW(&ofn);
+    } else {
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        ok = GetOpenFileNameW(&ofn);
+    }
+    if (!ok) return 0;
+    return copy_wide_to_utf8(buf, out, out_cap);
+}
+
+// ============================================================================
+// 3. Dedicated COM STA VST2 Floating Native Editor Window
+// ============================================================================
+
+typedef intptr_t (*vst_host_cb_t)(void *effect, int32_t opcode, int32_t index, intptr_t value, void *ptr, float opt);
+typedef struct ReqVstAEffect {
+    int32_t magic;
+    intptr_t (*dispatcher)(struct ReqVstAEffect *e, int32_t op, int32_t idx, intptr_t val, void *ptr, float opt);
+    void (*process)(struct ReqVstAEffect *e, float **in, float **out, int32_t frames);
+    void (*set_param)(struct ReqVstAEffect *e, int32_t idx, float val);
+    float (*get_param)(struct ReqVstAEffect *e, int32_t idx);
+    int32_t num_programs;
+    int32_t num_params;
+    int32_t num_inputs;
+    int32_t num_outputs;
+    int32_t flags;
+} ReqVstAEffect;
+
+typedef ReqVstAEffect *(*vst_entry_t)(vst_host_cb_t cb);
+
+typedef struct ReqVstRect {
+    int16_t top;
+    int16_t left;
+    int16_t bottom;
+    int16_t right;
+} ReqVstRect;
+
+static intptr_t req_vst_host_cb(void *effect, int32_t opcode, int32_t index, intptr_t value, void *ptr, float opt) {
+    (void)effect; (void)index; (void)value; (void)opt;
+    if (opcode == 1) return 2400; // audioMasterVersion
+    if (opcode == 23) return 44100; // audioMasterGetSampleRate
+    if (opcode == 24) return 512; // audioMasterGetBlockSize
+    if (opcode == 32 && ptr) { memcpy(ptr, "RequiemDAW", 11); return 1; }
+    if (opcode == 33 && ptr) { memcpy(ptr, "RequiemDAW", 11); return 1; }
+    return 0;
+}
+
+typedef struct ReqVstEditorArgs {
+    wchar_t dll_path[1024];
+    wchar_t title[256];
+} ReqVstEditorArgs;
+
+static LRESULT CALLBACK req_vst_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_CLOSE) {
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    if (msg == WM_DESTROY) {
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static DWORD WINAPI req_vst_sta_thread(LPVOID raw) {
+    ReqVstEditorArgs *args = (ReqVstEditorArgs *)raw;
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+
+    HMODULE mod = LoadLibraryW(args->dll_path);
+    if (!mod) {
+        free(args);
+        CoUninitialize();
+        return 1;
+    }
+    vst_entry_t entry = (vst_entry_t)(void *)GetProcAddress(mod, "VSTPluginMain");
+    if (!entry) entry = (vst_entry_t)(void *)GetProcAddress(mod, "main");
+    if (!entry) {
+        FreeLibrary(mod);
+        free(args);
+        CoUninitialize();
+        return 2;
+    }
+
+    ReqVstAEffect *fx = entry(req_vst_host_cb);
+    if (!fx || !fx->dispatcher) {
+        FreeLibrary(mod);
+        free(args);
+        CoUninitialize();
+        return 3;
+    }
+
+    fx->dispatcher(fx, 0, 0, 0, NULL, 0.0f);       // effOpen
+    fx->dispatcher(fx, 10, 0, 0, NULL, 44100.0f);  // effSetSampleRate
+    fx->dispatcher(fx, 11, 0, 512, NULL, 0.0f);    // effSetBlockSize
+    fx->dispatcher(fx, 12, 0, 1, NULL, 0.0f);      // effMainsChanged(on)
+
+    ReqVstRect *er = NULL;
+    fx->dispatcher(fx, 13, 0, 0, &er, 0.0f);       // effEditGetRect
+    int w = 720, h = 480;
+    if (er && er->right > er->left && er->bottom > er->top) {
+        w = er->right - er->left;
+        h = er->bottom - er->top;
+    }
+
+    WNDCLASSW wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.lpfnWndProc   = req_vst_wnd_proc;
+    wc.hInstance     = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"RequiemVstEditorWnd";
+    wc.hCursor       = LoadCursorW(NULL, IDC_ARROW);
+    RegisterClassW(&wc);
+
+    RECT wr = { 0, 0, w, h };
+    AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW, FALSE);
+    HWND hwnd = CreateWindowExW(
+        0, L"RequiemVstEditorWnd", args->title,
+        WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+        CW_USEDEFAULT, CW_USEDEFAULT,
+        wr.right - wr.left, wr.bottom - wr.top,
+        NULL, NULL, wc.hInstance, NULL
+    );
+
+    if (hwnd) {
+        fx->dispatcher(fx, 14, 0, 0, (void *)hwnd, 0.0f); // effEditOpen
+        SetTimer(hwnd, 1, 25, NULL);
+        MSG m;
+        while (GetMessageW(&m, NULL, 0, 0) > 0) {
+            if (m.message == WM_TIMER) {
+                fx->dispatcher(fx, 19, 0, 0, NULL, 0.0f); // effEditIdle
+            }
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+        fx->dispatcher(fx, 15, 0, 0, NULL, 0.0f); // effEditClose
+    }
+
+    fx->dispatcher(fx, 12, 0, 0, NULL, 0.0f); // effMainsChanged(off)
+    fx->dispatcher(fx, 1, 0, 0, NULL, 0.0f);  // effClose
+    FreeLibrary(mod);
+    free(args);
+    CoUninitialize();
+    return 0;
+}
+
+int32_t req_vst_open_editor(const uint8_t *path_utf8, size_t path_len, const uint8_t *title_utf8, size_t title_len) {
+    if (!path_utf8 || path_len == 0) return 0;
+    ReqVstEditorArgs *args = (ReqVstEditorArgs *)calloc(1, sizeof(ReqVstEditorArgs));
+    if (!args) return 0;
+    int pn = MultiByteToWideChar(CP_UTF8, 0, (const char *)path_utf8, (int)path_len, args->dll_path, 1023);
+    if (pn <= 0) { free(args); return 0; }
+    args->dll_path[pn] = L'\0';
+    if (title_utf8 && title_len > 0) {
+        int tn = MultiByteToWideChar(CP_UTF8, 0, (const char *)title_utf8, (int)title_len, args->title, 255);
+        args->title[tn > 0 ? tn : 0] = L'\0';
+    } else {
+        wcscpy_s(args->title, 256, L"Requiem VST Editor");
+    }
+    HANDLE th = CreateThread(NULL, 0, req_vst_sta_thread, args, 0, NULL);
+    if (!th) { free(args); return 0; }
+    CloseHandle(th);
+    return 1;
+}
+
+// ============================================================================
+// 4. Environment Path Helpers (UTF-8)
+// ============================================================================
+
+int32_t req_get_env_path(int32_t kind, uint8_t *out, size_t out_cap) {
+    // kind: 0 = APPDATA, 1 = USERPROFILE
+    const wchar_t *name = (kind == 0) ? L"APPDATA" : L"USERPROFILE";
+    wchar_t buf[1024];
+    DWORD n = GetEnvironmentVariableW(name, buf, 1024);
+    if (n == 0 || n >= 1024) return 0;
+    return copy_wide_to_utf8(buf, out, out_cap);
+}

@@ -1,0 +1,10 @@
+.blood/
+*.exe
+*.pdb
+*.obj
+*.o
+*.lib
+*.dll
+*.wav
+*.png
+target/
