@@ -224,6 +224,30 @@ pub fn main() -> u8 {
                 state.pr_scroll_y = std.f32.clamp((108.0 - 54.0) * state.pr_row_h - 10.0, 0.0, 2200.0)
             }
         }
+        if std.sys.Env.var("REQUIEM_OPEN_M3") is .Some(v) {
+            if v == "1" {
+                let bp = requiem_core.Project.boss_battle_metal()
+                bp.set_tempo_marker(0.0, 180.0, 4u8, 4u8)
+                bp.set_tempo_marker(16.0, 110.0, 7u8, 8u8)
+                bp.set_tempo_marker(32.0, 180.0, 4u8, 4u8)
+                bp.loop_end_beat = 48.0
+                // Split Track 0 into a second unique pattern clip at bar 9 (beat 32)
+                if !bp.tracks[0u64].clips.is_empty() {
+                    let orig_pid = bp.tracks[0u64].clips[0u64].pattern_id
+                    let c2 = bp.alloc_id()
+                    bp.tracks[0u64].clips.push(requiem_core.PlaylistClip { id: c2, pattern_id: orig_pid, start_beat: 32.0, length_beats: 16.0 })
+                    let _ = bp.make_clip_unique(0u64, c2)
+                }
+                state.core.set_project(move bp)
+                state.queue_track_loads()
+                state.reset_view_for_project()
+                if state.core.project.tracks[0u64].clips.len() > 1u64 {
+                    let c = state.core.project.tracks[0u64].clips[1u64]
+                    state.selected_clip_id = .Some(c.id)
+                    state.selected_pattern_id = c.pattern_id
+                }
+            }
+        }
         defer {
             save_window_config(requiem_native.is_maximized())
             requiem_native.vst_destroy_all()

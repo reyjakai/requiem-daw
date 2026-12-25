@@ -173,3 +173,25 @@ test "single-track multi-piece metal drum kit renders polyphonically on gm pitch
     assert(rms > 0.10)
     assert(rms < 2.5)
 }
+
+test "tempo automation slows playhead progression accurately mid-song" {
+    provide { requiem_core.VstHost.Null } {
+        let p = requiem_core.Project.new_empty()
+        p.bpm = 120.0
+        p.loop_enabled = false
+        p.set_tempo_marker(0.0, 120.0, 4u8, 4u8)
+        p.set_tempo_marker(1.0, 60.0, 7u8, 8u8)
+        let core = RenderCore.new(44100.0, move p)
+        core.playing = true
+        // Render 1.5 seconds (66150 frames): first 0.5s @ 120 BPM = 1.0 beat, next 1.0s @ 60 BPM = 1.0 beat -> ~2.0 beats!
+        let l = Vec.filled(512u64, 0.0f32)
+        let r = Vec.filled(512u64, 0.0f32)
+        let rem: u64 = 66150u64
+        while rem > 0u64 {
+            let n = std.num.min(512u64, rem)
+            core.render_block(mut l.items.slice_mut(0u64, n), mut r.items.slice_mut(0u64, n))
+            rem -= n
+        }
+        assert(core.playhead_beat > 1.90 && core.playhead_beat < 2.15)
+    }
+}

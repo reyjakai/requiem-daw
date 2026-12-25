@@ -36,6 +36,7 @@ pub struct RenderCore {
     pub playing: bool = false
     pub pattern_mode: bool = false
     pub active_track_ix: u64 = 0u64
+    pub active_pattern_id: u64 = 0u64
     pub playhead_beat: f64 = 0.0
     pub master_peak_l: f32 = 0.0
     pub master_peak_r: f32 = 0.0
@@ -250,16 +251,18 @@ pub fn RenderCore.render_block(mut c: RenderCore, mut out_l: [f32], mut out_r: [
     }
 
     let loop_end = if c.pattern_mode && c.active_track_ix < c.project.tracks.len() {
-        if c.project.first_pattern_for_track(c.active_track_ix) is .Some(pid) {
-            if c.project.pattern_index(pid) is .Some(pix) {
-                std.f64.max(c.project.patterns[pix].length_beats, 4.0)
-            } else { 16.0 }
+        let pat_opt: Option<u64> = if c.active_pattern_id > 0u64 {
+            c.project.pattern_index(c.active_pattern_id)
+        } else if c.project.first_pattern_for_track(c.active_track_ix) is .Some(pid) {
+            c.project.pattern_index(pid)
+        } else { Option.None }
+        if pat_opt is .Some(pix) {
+            std.f64.max(c.project.patterns[pix].length_beats, 4.0)
         } else { 16.0 }
     } else {
         std.f64.max(c.project.loop_end_beat, 4.0)
     }
     let loop_start: f64 = if c.pattern_mode { 0.0 } else { c.project.loop_start_beat }
-    let beats_per_sample = (std.f64.max(c.project.bpm, 20.0) / 60.0) / c.sample_rate.to_f64()
 
     let pos: u64 = 0u64
     let guard: u64 = 0u64
@@ -271,6 +274,9 @@ pub fn RenderCore.render_block(mut c: RenderCore, mut out_l: [f32], mut out_r: [
             c.release_all_seq_notes()
             c.playhead_beat = loop_start
         }
+
+        let cur_bpm = c.project.bpm_at(c.playhead_beat)
+        let beats_per_sample = (std.f64.max(cur_bpm, 20.0) / 60.0) / c.sample_rate.to_f64()
 
         let rem = frames - pos
         let n = rem
@@ -415,7 +421,7 @@ priv fn RenderCore.render_subblock(
     }
 
     let cur_beat = b0
-    let bpm = c.project.bpm
+    let bpm = c.project.bpm_at(cur_beat)
     let peak_decay = 1.0 - std.f32.clamp(frames.to_f32() * 0.00035, 0.015, 0.30)
 
     // Mix each track with automation + per-track FX rack
@@ -770,17 +776,16 @@ pub fn RenderCore.render_offline_stereo(
     let prev_pat = c.pattern_mode
 
     let sr = c.sample_rate.to_f64()
-    let bpm = std.f64.max(c.project.bpm, 20.0)
     let loop_start_b = std.f64.max(c.project.loop_start_beat, 0.0)
     let loop_end_b = std.f64.max(c.project.loop_end_beat, 4.0)
-    let exact_sec = (loop_end_b / bpm) * 60.0
+    let exact_sec = c.project.beat_to_seconds(loop_end_b)
     let dur_sec = if seamless_vgm_loop {
         std.f64.min(exact_sec, max_seconds)
     } else {
         std.f64.min(exact_sec + 1.0, max_seconds)
     }
     let total_frames = std.num.max((dur_sec * sr).to_u64(), 512u64)
-    let loop_start_f = std.num.min(((loop_start_b / bpm) * 60.0 * sr).to_u64(), total_frames).to_u32()
+    let loop_start_f = std.num.min((c.project.beat_to_seconds(loop_start_b) * sr).to_u64(), total_frames).to_u32()
     let loop_len_f = if total_frames.to_u32() > loop_start_f { total_frames.to_u32() - loop_start_f } else { total_frames.to_u32() }
 
     c.panic()
