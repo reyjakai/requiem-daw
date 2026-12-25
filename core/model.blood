@@ -62,6 +62,14 @@ pub struct PlaylistClip {
     pub length_beats: f64
 }
 
+@derive(Copy)
+pub struct TempoMarker {
+    pub beat: f64
+    pub bpm: f64
+    pub sig_num: u8 = 4u8
+    pub sig_den: u8 = 4u8
+}
+
 // ============================================================================
 // 20 Built-in Procedural Drum & VGM/Metal SFX Voices
 // ============================================================================
@@ -1216,8 +1224,124 @@ pub struct Project {
     pub loop_end_beat: f64 = 16.0
     pub master_volume: f32 = 0.90
     pub next_id: u64 = 1u64
+    pub tempo_markers: Vec<TempoMarker> = []
     pub tracks: Vec<Track> = []
     pub patterns: Vec<Pattern> = []
+}
+
+pub fn Project.bpm_at(p: Project, beat: f64) -> f64 {
+    let cur = std.f64.max(p.bpm, 20.0)
+    for m in p.tempo_markers {
+        if m.beat <= beat + 0.0001 {
+            cur = std.f64.clamp(m.bpm, 20.0, 400.0)
+        } else {
+            break
+        }
+    }
+    cur
+}
+
+pub fn Project.sig_at(p: Project, beat: f64) -> (u8, u8) {
+    let num = p.time_sig_num
+    let den = p.time_sig_den
+    for m in p.tempo_markers {
+        if m.beat <= beat + 0.0001 {
+            num = m.sig_num
+            den = m.sig_den
+        } else {
+            break
+        }
+    }
+    (num, den)
+}
+
+pub fn Project.set_tempo_marker(mut p: Project, beat: f64, bpm: f64, sig_num: u8, sig_den: u8) {
+    let b = std.f64.max(beat, 0.0)
+    let clamped_bpm = std.f64.clamp(bpm, 20.0, 400.0)
+    for i in 0..p.tempo_markers.len() {
+        if std.f64.abs(p.tempo_markers[i].beat - b) < 0.25 {
+            p.tempo_markers[i].beat = b
+            p.tempo_markers[i].bpm = clamped_bpm
+            p.tempo_markers[i].sig_num = sig_num
+            p.tempo_markers[i].sig_den = sig_den
+            return
+        }
+    }
+    p.tempo_markers.push(TempoMarker { beat: b, bpm: clamped_bpm, sig_num, sig_den })
+    p.tempo_markers.sort_by { (a: TempoMarker, c: TempoMarker) -> Ordering =>
+        if a.beat < c.beat { .Less } else if a.beat > c.beat { .Greater } else { .Equal }
+    }
+}
+
+/// Integrate exact wall-clock seconds from beat 0 to `target_beat` across all tempo markers.
+pub fn Project.beat_to_seconds(p: Project, target_beat: f64) -> f64 {
+    let tb = std.f64.max(target_beat, 0.0)
+    if p.tempo_markers.is_empty() {
+        return (tb / std.f64.max(p.bpm, 20.0)) * 60.0
+    }
+    let secs: f64 = 0.0
+    let cur_b: f64 = 0.0
+    let cur_bpm = std.f64.max(p.bpm, 20.0)
+    for m in p.tempo_markers {
+        if m.beat >= tb { break }
+        if m.beat > cur_b {
+            secs += ((m.beat - cur_b) / cur_bpm) * 60.0
+            cur_b = m.beat
+        }
+        cur_bpm = std.f64.clamp(m.bpm, 20.0, 400.0)
+    }
+    if tb > cur_b {
+        secs += ((tb - cur_b) / cur_bpm) * 60.0
+    }
+    secs
+}
+
+/// Clone the pattern referenced by `clip_id` on `track_idx` into a brand-new independent pattern ("Make Unique").
+pub fn Project.make_clip_unique(mut p: Project, track_idx: u64, clip_id: u64) -> Option<u64> {
+    if track_idx >= p.tracks.len() { return .None }
+    let clip_pos: Option<u64> = .None
+    for ci in 0..p.tracks[track_idx].clips.len() {
+        if p.tracks[track_idx].clips[ci].id == clip_id {
+            clip_pos = .Some(ci)
+            break
+        }
+    }
+    let .Some(ci) = clip_pos else { return .None }
+    let old_pid = p.tracks[track_idx].clips[ci].pattern_id
+    let .Some(pix) = p.pattern_index(old_pid) else { return .None }
+    let new_pid = p.alloc_id()
+    let cloned_notes: Vec<Note> = []
+    for n in p.patterns[pix].notes {
+        let nid = p.alloc_id()
+        cloned_notes.push(Note {
+            id: nid,
+            pitch: n.pitch,
+            start_beat: n.start_beat,
+            duration_beats: n.duration_beats,
+            velocity: n.velocity,
+            slide: n.slide,
+            pan: n.pan,
+            fine_pitch: n.fine_pitch,
+        })
+    }
+    let new_pat = Pattern {
+        id: new_pid,
+        name: "${p.patterns[pix].name} #${p.patterns.len() + 1u64}",
+        length_beats: p.patterns[pix].length_beats,
+        notes: move cloned_notes,
+    }
+    p.patterns.push(move new_pat)
+    p.tracks[track_idx].clips[ci].pattern_id = new_pid
+    .Some(new_pid)
+}
+
+/// Create a brand-new empty pattern for `track_idx` and return its pattern ID.
+pub fn Project.add_pattern_for_track(mut p: Project, track_idx: u64, length_beats: f64) -> Option<u64> {
+    if track_idx >= p.tracks.len() { return .None }
+    let pid = p.alloc_id()
+    let nm = "${p.tracks[track_idx].name} #${p.patterns.len() + 1u64}"
+    p.patterns.push(Pattern.new(pid, move nm, std.f64.max(length_beats, 4.0)))
+    .Some(pid)
 }
 
 pub fn Project.alloc_id(mut p: Project) -> u64 {
@@ -1767,6 +1891,20 @@ pub fn encode_project_json(p: Project) -> str {
     w.field_f32("master_volume", p.master_volume)
     w.field_u64("next_id", p.next_id)
 
+    if !p.tempo_markers.is_empty() {
+        w.key("tempo_markers")
+        w.begin_array()
+        for tm in p.tempo_markers {
+            w.begin_object()
+            w.field_f64("beat", tm.beat)
+            w.field_f64("bpm", tm.bpm)
+            w.field_u64("sig_num", tm.sig_num.to_u64())
+            w.field_u64("sig_den", tm.sig_den.to_u64())
+            w.end_object()
+        }
+        w.end_array()
+    }
+
     w.key("tracks")
     w.begin_array()
     for tr in p.tracks {
@@ -1988,6 +2126,19 @@ pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
         loop_end_beat: std.f64.max(j_f64(root, "loop_end_beat", 16.0), 4.0),
         master_volume: j_f32(root, "master_volume", 0.90),
         next_id: std.num.max(j_u64(root, "next_id", 1u64), 1u64),
+    }
+
+    if root.get_view("tempo_markers") is .Some(tmarr) {
+        for i in 0..tmarr.len() {
+            if tmarr.at_view(i) is .Some(tmv) {
+                p.set_tempo_marker(
+                    j_f64(tmv, "beat", 0.0),
+                    j_f64(tmv, "bpm", p.bpm),
+                    std.num.clamp(j_u64(tmv, "sig_num", 4u64), 1u64, 16u64).to_u8(),
+                    std.num.clamp(j_u64(tmv, "sig_den", 4u64), 1u64, 16u64).to_u8(),
+                )
+            }
+        }
     }
 
     if root.get_view("tracks") is .Some(tarr) {

@@ -36,15 +36,24 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
             border_w: 1.0,
             pad: ui.Insets { left: 10.0, top: 3.0, right: 10.0, bottom: 3.0 },
         })
+        let active_pat_name = if s.active_pattern_index() is .Some(pix) {
+            s.core.project.patterns[pix].name.clone()
+        } else { "Pattern" }
         v.row("pl_hdr", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, justify: .SpaceBetween, style: tb_st }) { mut v =>
-            v.row("pl_hdr_l", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+            v.row("pl_hdr_l", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
                 v.text("pl_ttl", "PLAYLIST", hdr_st)
-                v.text("pl_hint", "Click ruler/lane to seek  |  R-Click clip to delete  |  Ctrl+Wheel zoom", dim_st)
+                draw_pill(mut v, "pl_pat", "Pat: ${active_pat_name}", false, c_crimson(), .CycleTrackPattern)
+                draw_pill(mut v, "pl_npat", "+Pat", false, c_emerald(), .NewTrackPattern)
+                draw_pill(mut v, "pl_uniq", "Unique", s.selected_clip_id.is_some(), c_amber(), .MakeClipUnique)
             }
             v.row("pl_hdr_r", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                draw_pill(mut v, "pl_sig", "${s.core.project.time_sig_num}/${s.core.project.time_sig_den}", s.core.project.time_sig_num != 4u8 || s.core.project.time_sig_den != 4u8, c_amber(), .CycleTimeSig)
+                draw_pill(mut v, "pl_tmk", "+Tempo", !s.core.project.tempo_markers.is_empty(), c_amber(), .AddTempoMarker)
+                if !s.core.project.tempo_markers.is_empty() {
+                    draw_pill(mut v, "pl_clrmk", "ClrMk", false, c_crimson(), .ClearTempoMarkers)
+                }
                 draw_pill(mut v, "pl_auto_tog", "Auto", s.show_automation, c_crimson(), .ToggleAutomation)
                 draw_pill(mut v, "pl_zm_out", "-", false, c_crimson(), .PlaylistZoom { factor: 0.80 })
-                v.text("pl_zm_lbl", "Zoom", dim_st)
                 draw_pill(mut v, "pl_zm_in", "+", false, c_crimson(), .PlaylistZoom { factor: 1.25 })
             }
         }
@@ -133,16 +142,19 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
                     }
                     let vis_x = std.f32.max(cx, 0.0)
                     let vis_w = std.f32.min(cx + cw, view_w) - vis_x
+                    let is_sel_clip = if s.selected_clip_id is .Some(sc) { sc == cl.id } else { false }
                     let _ = v.paint_rect(ui.PaintRect {
                         at: ui.Rect { x: vis_x, y: ly + 2.0, w: vis_w, h: lane_h - 4.0 },
                         fill: clip_fill,
                         radius: 3.0,
-                        border_w: 1.0,
-                        border_color: clip_hdr,
+                        border_w: if is_sel_clip { 1.8 } else { 1.0 },
+                        border_color: if is_sel_clip { c_text_pri() } else { clip_hdr },
                     })
                     // Mini note preview lines inside the clip
+                    let clip_label = tr.name.clone()
                     if s.core.project.pattern_index(cl.pattern_id) is .Some(pix) {
                         let pat = s.core.project.patterns[pix]
+                        clip_label = pat.name.clone()
                         let drawn: u64 = 0u64
                         for n in pat.notes {
                             if drawn >= 80u64 {
@@ -162,9 +174,9 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
                             drawn += 1u64
                         }
                     }
-                    // Clip label
+                    // Clip label (shows pattern name so multi-pattern Verse/Chorus/Breakdown clips are immediately clear!)
                     if vis_w > 42.0 {
-                        let _ = v.paint_text(tr.name, ui.PaintText {
+                        let _ = v.paint_text(clip_label, ui.PaintText {
                             at: ui.Rect { x: vis_x + 6.0, y: ly + 5.0, w: vis_w - 10.0, h: 13.0 },
                             color: c_text_pri(),
                             font: f_micro(),
@@ -203,6 +215,26 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
                 }
             }
 
+            // Tempo & Time-Signature Automation Marker Flags on Bar Ruler!
+            for tm in s.core.project.tempo_markers {
+                let mx = tm.beat.to_f32() * zoom - scroll
+                if mx < -40.0 || mx > view_w + 10.0 { continue }
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x: mx, y: 0.0, w: 1.5, h: body_h },
+                    fill: ui.Color.srgb(240u8, 178u8, 68u8, 0.72),
+                })
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x: mx, y: 2.0, w: 68.0, h: 16.0 },
+                    fill: c_amber(),
+                    radius: 3.0,
+                })
+                let _ = v.paint_text("${tm.bpm.to_u64()} ${tm.sig_num}/${tm.sig_den}", ui.PaintText {
+                    at: ui.Rect { x: mx + 4.0, y: 4.0, w: 62.0, h: 13.0 },
+                    color: c_well(),
+                    font: f_micro_mono(),
+                })
+            }
+
             // Pixel-snapped Playhead
             let ph_x = std.f32.round(s.core.playhead_beat.to_f32() * zoom - scroll)
             if ph_x >= 0.0 && ph_x <= view_w {
@@ -217,7 +249,20 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
                 })
             }
 
-            // Pointer + Wheel + Ctrl+Wheel Zoom
+            // Drag FIRST (clip horizontal move & ruler scrub), then Pointer/Wheel Input SECOND!
+            let pl_dragging = s.pl_drag_clip_id.is_some()
+            v.on_drag { ev =>
+                let beat = std.f64.max(((ev.x + scroll) / std.f32.max(zoom, 1.0)).to_f64(), 0.0)
+                if ev.kind == .End || ev.kind == .Cancel {
+                    .Some(.PlaylistDragEnd)
+                } else if ev.y <= ruler_h && !pl_dragging {
+                    .Some(.SeekBeat { beat })
+                } else if pl_dragging {
+                    .Some(.PlaylistDrag { beat })
+                } else {
+                    .None
+                }
+            }
             v.on_input { move ev =>
                 match ev.kind {
                     .Down { button, .. } => {
@@ -229,6 +274,7 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
                             .Send(.PlaylistClick { track_idx: ti, beat, right_click: button == .Right })
                         }
                     }
+                    .Up { .. } => .Send(.PlaylistDragEnd)
                     .Wheel { dx, dy, .. } => {
                         if ev.mods.ctrl {
                             let fac: f32 = if dy < 0.0 { 1.15 } else { 0.87 }

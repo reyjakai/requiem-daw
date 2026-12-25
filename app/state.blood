@@ -283,6 +283,14 @@ pub enum Msg {
     PlaylistScroll { dx: f32, dy: f32 }
     PlaylistZoom { factor: f32 }
     PlaylistClick { track_idx: u64, beat: f64, right_click: bool }
+    PlaylistDrag { beat: f64 }
+    PlaylistDragEnd
+    CycleTrackPattern
+    NewTrackPattern
+    MakeClipUnique
+    CycleTimeSig
+    AddTempoMarker
+    ClearTempoMarkers
     MixerScroll { delta: i64 }
 
     // Piano Roll interactions
@@ -362,6 +370,11 @@ pub struct DawState {
     pub playlist_zoom: f32 = 22.0
     pub playlist_scroll_x: f32 = 0.0
     pub playlist_scroll_y: f32 = 0.0
+    pub selected_pattern_id: u64 = 0u64
+    pub selected_clip_id: Option<u64> = Option.None
+    pub pl_drag_clip_id: Option<u64> = Option.None
+    pub pl_drag_track_idx: u64 = 0u64
+    pub pl_drag_offset_beat: f64 = 0.0
     pub mixer_scroll_idx: u64 = 0u64
 
     // Per-track async loading status
@@ -636,6 +649,10 @@ pub fn DawState.reset_view_for_project(mut s: DawState) {
     s.follow_playhead = true
     s.props_note_id = .None
     s.selected_notes.clear()
+    s.selected_clip_id = .None
+    s.pl_drag_clip_id = .None
+    s.selected_pattern_id = if s.core.project.first_pattern_for_track(s.selected_track) is .Some(pid) { pid } else { 0u64 }
+    s.core.active_pattern_id = s.selected_pattern_id
     s.playlist_zoom = std.f32.clamp(680.0 / total, 10.0, 32.0)
     s.pr_zoom_x = if total <= 32.0 { 64.0 } else { 52.0 }
     s.auto_focus_roll_pitch()
@@ -768,6 +785,11 @@ pub fn DawState.snap_step(s: DawState) -> f64 { 4.0 / s.snap_div.to_f64() }
 
 pub fn DawState.active_pattern_index(s: DawState) -> Option<u64> {
     if s.selected_track >= s.core.project.tracks.len() { return .None }
+    if s.selected_pattern_id > 0u64 {
+        if s.core.project.pattern_index(s.selected_pattern_id) is .Some(pix) {
+            return .Some(pix)
+        }
+    }
     if s.core.project.first_pattern_for_track(s.selected_track) is .Some(pid) {
         return s.core.project.pattern_index(pid)
     }
@@ -1273,6 +1295,11 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             if idx < s.core.project.tracks.len() {
                 s.selected_track = idx
                 s.core.active_track_ix = idx
+                s.selected_clip_id = if !s.core.project.tracks[idx].clips.is_empty() {
+                    .Some(s.core.project.tracks[idx].clips[0u64].id)
+                } else { .None }
+                s.selected_pattern_id = if s.core.project.first_pattern_for_track(idx) is .Some(pid) { pid } else { 0u64 }
+                s.core.active_pattern_id = s.selected_pattern_id
                 s.selected_notes.clear()
                 s.auto_focus_roll_pitch()
             }
@@ -1875,18 +1902,155 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
         .PlaylistClick { track_idx, beat, right_click } => {
             if track_idx < s.core.project.tracks.len() {
                 s.selected_track = track_idx
-                if right_click {
-                    s.push_undo()
-                    let keep: Vec<requiem_core.PlaylistClip> = []
-                    for cl in s.core.project.tracks[track_idx].clips {
-                        if !(beat >= cl.start_beat && beat <= cl.start_beat + cl.length_beats) { keep.push(cl) }
+                s.core.active_track_ix = track_idx
+                // Hit-test existing clips on this lane
+                let hit_clip: Option<u64> = .None
+                for ci in 0..s.core.project.tracks[track_idx].clips.len() {
+                    let cl = s.core.project.tracks[track_idx].clips[ci]
+                    if beat >= cl.start_beat && beat <= cl.start_beat + cl.length_beats {
+                        hit_clip = .Some(ci)
+                        break
                     }
-                    s.core.project.tracks[track_idx].clips = move keep
+                }
+                if right_click {
+                    if hit_clip is .Some(hi) {
+                        s.push_undo()
+                        let del_id = s.core.project.tracks[track_idx].clips[hi].id
+                        let keep: Vec<requiem_core.PlaylistClip> = []
+                        for ci in 0..s.core.project.tracks[track_idx].clips.len() {
+                            if ci != hi { keep.push(s.core.project.tracks[track_idx].clips[ci]) }
+                        }
+                        s.core.project.tracks[track_idx].clips = move keep
+                        if s.selected_clip_id is .Some(sc) && sc == del_id { s.selected_clip_id = .None }
+                        s.status_msg = "Deleted Playlist clip"
+                    }
+                } else if hit_clip is .Some(hi) {
+                    // Select this clip, focus its pattern in Piano Roll, and arm drag!
+                    let cl = s.core.project.tracks[track_idx].clips[hi]
+                    s.selected_clip_id = .Some(cl.id)
+                    s.selected_pattern_id = cl.pattern_id
+                    s.core.active_pattern_id = cl.pattern_id
+                    s.pl_drag_clip_id = .Some(cl.id)
+                    s.pl_drag_track_idx = track_idx
+                    s.pl_drag_offset_beat = beat - cl.start_beat
+                    s.selected_notes.clear()
+                    s.auto_focus_roll_pitch()
+                    let pnm = if s.core.project.pattern_index(cl.pattern_id) is .Some(pix) {
+                        s.core.project.patterns[pix].name.clone()
+                    } else { "Pattern" }
+                    s.status_msg = "Selected clip '${pnm}' — drag to move or click Unique to branch"
                 } else {
-                    s.core.seek_beat(beat)
-                    requiem_native.audio_flush()
+                    // Paint a new bar-snapped clip of the active pattern right onto empty lane space!
+                    let pid = if s.selected_pattern_id > 0u64 && s.core.project.pattern_index(s.selected_pattern_id).is_some() {
+                        s.selected_pattern_id
+                    } else if s.core.project.first_pattern_for_track(track_idx) is .Some(fp) {
+                        fp
+                    } else if s.core.project.add_pattern_for_track(track_idx, 16.0) is .Some(np) {
+                        np
+                    } else { 0u64 }
+                    if pid > 0u64 {
+                        s.push_undo()
+                        let start_bar = std.f64.floor(beat / 4.0) * 4.0
+                        let plen = if s.core.project.pattern_index(pid) is .Some(pix) {
+                            std.f64.max(s.core.project.patterns[pix].length_beats, 4.0)
+                        } else { 16.0 }
+                        let cid = s.core.project.alloc_id()
+                        s.core.project.tracks[track_idx].clips.push(requiem_core.PlaylistClip {
+                            id: cid,
+                            pattern_id: pid,
+                            start_beat: start_bar,
+                            length_beats: plen,
+                        })
+                        if start_bar + plen > s.core.project.loop_end_beat {
+                            s.core.project.loop_end_beat = start_bar + plen
+                        }
+                        s.selected_clip_id = .Some(cid)
+                        s.selected_pattern_id = pid
+                        s.core.active_pattern_id = pid
+                        s.status_msg = "Placed clip at bar ${(start_bar / 4.0).to_u64() + 1u64}"
+                    }
                 }
             }
+        }
+        .PlaylistDrag { beat } => {
+            if s.pl_drag_clip_id is .Some(cid) && s.pl_drag_track_idx < s.core.project.tracks.len() {
+                let raw = std.f64.max(beat - s.pl_drag_offset_beat, 0.0)
+                let snapped = std.f64.round(raw / 4.0) * 4.0
+                for ci in 0..s.core.project.tracks[s.pl_drag_track_idx].clips.len() {
+                    if s.core.project.tracks[s.pl_drag_track_idx].clips[ci].id == cid {
+                        s.core.project.tracks[s.pl_drag_track_idx].clips[ci].start_beat = snapped
+                        break
+                    }
+                }
+            }
+        }
+        .PlaylistDragEnd => s.pl_drag_clip_id = .None
+        .CycleTrackPattern => {
+            if !s.core.project.patterns.is_empty() {
+                let cur_ix: u64 = 0u64
+                if s.core.project.pattern_index(s.selected_pattern_id) is .Some(pix) {
+                    cur_ix = (pix + 1u64) % s.core.project.patterns.len()
+                }
+                s.selected_pattern_id = s.core.project.patterns[cur_ix].id
+                s.core.active_pattern_id = s.selected_pattern_id
+                s.selected_notes.clear()
+                s.auto_focus_roll_pitch()
+                s.status_msg = "Active Pattern: ${s.core.project.patterns[cur_ix].name}"
+            }
+        }
+        .NewTrackPattern => {
+            if s.selected_track < s.core.project.tracks.len() {
+                s.push_undo()
+                if s.core.project.add_pattern_for_track(s.selected_track, 16.0) is .Some(npid) {
+                    s.selected_pattern_id = npid
+                    s.core.active_pattern_id = npid
+                    s.selected_clip_id = .None
+                    s.selected_notes.clear()
+                    s.status_msg = "Created new pattern — click empty Playlist lane to place it!"
+                }
+            }
+        }
+        .MakeClipUnique => {
+            if s.selected_track < s.core.project.tracks.len() {
+                let target_cid = if s.selected_clip_id is .Some(c) {
+                    c
+                } else if !s.core.project.tracks[s.selected_track].clips.is_empty() {
+                    s.core.project.tracks[s.selected_track].clips[0u64].id
+                } else { 0u64 }
+                if target_cid > 0u64 {
+                    s.push_undo()
+                    if s.core.project.make_clip_unique(s.selected_track, target_cid) is .Some(npid) {
+                        s.selected_pattern_id = npid
+                        s.core.active_pattern_id = npid
+                        s.selected_notes.clear()
+                        s.status_msg = "Made clip unique — edits now stay independent of earlier bars!"
+                    }
+                }
+            }
+        }
+        .CycleTimeSig => {
+            let cur_n = s.core.project.time_sig_num
+            let cur_d = s.core.project.time_sig_den
+            if cur_n == 4u8 && cur_d == 4u8 { s.core.project.time_sig_num = 7u8; s.core.project.time_sig_den = 8u8 }
+            else if cur_n == 7u8 && cur_d == 8u8 { s.core.project.time_sig_num = 6u8; s.core.project.time_sig_den = 8u8 }
+            else if cur_n == 6u8 && cur_d == 8u8 { s.core.project.time_sig_num = 3u8; s.core.project.time_sig_den = 4u8 }
+            else if cur_n == 3u8 && cur_d == 4u8 { s.core.project.time_sig_num = 5u8; s.core.project.time_sig_den = 4u8 }
+            else { s.core.project.time_sig_num = 4u8; s.core.project.time_sig_den = 4u8 }
+            s.status_msg = "Time Signature: ${s.core.project.time_sig_num}/${s.core.project.time_sig_den}"
+        }
+        .AddTempoMarker => {
+            s.push_undo()
+            let bar_b = std.f64.floor(s.core.playhead_beat / 4.0) * 4.0
+            let bpm = s.core.project.bpm
+            let sn = s.core.project.time_sig_num
+            let sd = s.core.project.time_sig_den
+            s.core.project.set_tempo_marker(bar_b, bpm, sn, sd)
+            s.status_msg = "Added Tempo Marker @ Bar ${(bar_b / 4.0).to_u64() + 1u64}: ${fmt_f1(bpm.to_f32())} BPM (${sn}/${sd})"
+        }
+        .ClearTempoMarkers => {
+            s.push_undo()
+            s.core.project.tempo_markers.clear()
+            s.status_msg = "Cleared all tempo & time-signature markers"
         }
 
         .SetPianoTool { tool } => { s.piano_tool = tool; s.marquee_active = false; s.drag_mode = .None }
