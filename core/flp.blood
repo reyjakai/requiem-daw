@@ -207,12 +207,162 @@ priv struct FlpChannel {
     ch_idx: u16
     name: str = ""
     native_plugin: str = ""
+    native_state: Option<Vec<u8>> = Option.None
     sample_path: Option<str> = Option.None
     wrapper: Option<FlpWrapperInfo> = Option.None
     enabled: bool = true
     rack_vol_raw: i32 = 10000
     rack_pan_raw: i32 = 6400
     root_note: u8 = 60u8
+}
+
+/// Decoded native FL Studio Harmor patch translated directly to RequiemSynth + TrackFxParams.
+pub struct HarmorDecoded {
+    pub synth: SynthParams
+    pub fx: TrackFxParams
+}
+
+/// Decode Harmor's binary `ev=213` state blob (used in both `.flp` channels and `.fst` presets)
+/// into native RequiemSynth + 3-band EQ / FX parameters.
+pub fn decode_harmor_state(blob: [u8], patch_name: str, avg_pitch: f64) -> Option<HarmorDecoded> {
+    if blob.len() < 268u64 {
+        return .None
+    }
+    let ps_a_raw = i32_le(blob, 8u64)
+    if ps_a_raw < 256 || ps_a_raw > 50000000 {
+        return .None
+    }
+    let ps_a = ps_a_raw.to_u64()
+
+    // Part A fixed parameter header (offsets relative to start of ev=213 blob)
+    let pluck_raw = i32_le(blob, 16u64)       // 0 = off, -1000 = fast pluck
+    let timbre_raw = i32_le(blob, 28u64)      // 0 = Saw, 1000 = Square
+    let sub_raw = i32_le(blob, 32u64)         // 0..1000 harmonic tilt / protection
+    let uni_cnt_raw = i32_le(blob, 148u64)    // 1..9 unison voices
+    let uni_pan_raw = i32_le(blob, 160u64)    // 0..256 stereo pan spread
+    let uni_det_raw = i32_le(blob, 164u64)    // 0..256 pitch detune
+    let pitch_div = i32_le(blob, 220u64)      // 8192 = 0 oct, 4096 = -1 oct
+    let filt_cut_raw = i32_le(blob, 228u64)   // 0..1000 filter 1 frequency
+    let filt_res_raw = i32_le(blob, 240u64)   // 0..1000 filter 1 resonance
+
+    let low_name = lower_ascii(patch_name)
+    let is_bass = low_name.contains("bass") || low_name.contains("sub") || avg_pitch < 48.0 || pitch_div <= 4096
+    let sp = if is_bass { SynthParams.preset_cyber_bass() } else { SynthParams.preset_cyber_lead() }
+    sp.preset_name = "Harmor: ${patch_name}"
+
+    // Timbre saw->square morph + even/odd harmonic shaping
+    sp.timbre_morph = std.f32.clamp(timbre_raw.to_f32() / 1000.0, 0.0, 1.0)
+    if sub_raw > 0 {
+        sp.even_odd = std.f32.clamp(sp.even_odd - (sub_raw.to_f32() / 1000.0) * 0.45, -1.0, 1.0)
+    }
+
+    // Pluck (Harmor negative values = shorter pluck decay)
+    if pluck_raw < -40 {
+        let p_amt = std.f32.clamp((-pluck_raw).to_f32() / 1000.0, 0.0, 1.0)
+        sp.pluck = p_amt * 0.85
+        sp.decay = std.f32.clamp(0.45 - p_amt * 0.28, 0.08, 0.50)
+        sp.sustain = std.f32.clamp(0.75 - p_amt * 0.60, 0.05, 0.80)
+    }
+
+    // Unison voice count, stereo spread, and pitch detune
+    sp.unison_voices = std.num.clamp(uni_cnt_raw, 1, 7).to_u8()
+    sp.unison_pan = std.f32.clamp(uni_pan_raw.to_f32() / 256.0, 0.0, 1.0)
+    sp.unison_detune = std.f32.clamp((uni_det_raw.to_f32() / 128.0) * 18.0, 2.0, 52.0)
+
+    // Filter 1 cutoff & resonance
+    let cut_n = std.f32.clamp(filt_cut_raw.to_f32() / 1000.0, 0.05, 1.0)
+    sp.filter_cutoff = std.f32.clamp(120.0 * std.f32.exp2(cut_n * 7.2), 180.0, 16000.0)
+    if filt_res_raw > 0 {
+        sp.filter_resonance = std.f32.clamp(filt_res_raw.to_f32() / 500.0, 0.0, 0.85)
+    }
+
+    // Global & FX tail right after Part A + Part B
+    let fx = TrackFxParams {}
+    let ps_b_off = 12u64 + ps_a
+    if ps_b_off + 4u64 <= blob.len() {
+        let ps_b_raw = i32_le(blob, ps_b_off)
+        if ps_b_raw >= 0 && ps_b_off + 4u64 + ps_b_raw.to_u64() + 292u64 <= blob.len() {
+            let fx_off = ps_b_off + 4u64 + ps_b_raw.to_u64()
+            let dist_amt = i32_le(blob, fx_off + 68u64)
+            let dist_type = i32_le(blob, fx_off + 72u64)
+            let chorus_on = i32_le(blob, fx_off + 88u64)
+            let chorus_amt = i32_le(blob, fx_off + 92u64)
+            let delay_on = i32_le(blob, fx_off + 128u64)
+            let rev_on = i32_le(blob, fx_off + 156u64)
+            let rev_wet = i32_le(blob, fx_off + 184u64)
+            let comp_lo = i32_le(blob, fx_off + 200u64)
+            let comp_mid = i32_le(blob, fx_off + 204u64)
+            let comp_hi = i32_le(blob, fx_off + 208u64)
+            let comp_type = i32_le(blob, fx_off + 288u64)
+
+            if dist_type > 0 {
+                sp.drive = std.f32.clamp(0.18 + (dist_amt.to_f32() / 1000.0) * 0.55, 0.15, 0.85)
+            }
+            if chorus_on != 0 {
+                sp.chorus_mix = std.f32.clamp(chorus_amt.to_f32() / 700.0, 0.08, 0.65)
+            } else {
+                sp.chorus_mix = 0.0
+            }
+            if delay_on != 0 {
+                fx.delay_mix = 0.22
+                fx.delay_div = 1u8
+                fx.delay_feedback = 0.34
+            }
+            if rev_on != 0 && rev_wet > 0 {
+                let rv = std.f32.clamp(rev_wet.to_f32() / 1000.0, 0.05, 0.55)
+                sp.reverb_mix = rv * 0.45
+                fx.reverb_mix = rv * 0.50
+                fx.reverb_size = 0.72
+            } else {
+                sp.reverb_mix = 0.04
+            }
+            if comp_type > 0 || comp_lo != 1000 || comp_mid != 1000 || comp_hi != 1000 {
+                // Map Harmor's 3-band multiband/OTT levels (1000 = 0 dB) into TrackFx 3-Band EQ!
+                fx.eq_low_db = std.f32.clamp((comp_lo.to_f32() - 1000.0) / 100.0, -9.0, 9.0)
+                fx.eq_mid_db = std.f32.clamp((comp_mid.to_f32() - 1000.0) / 100.0, -9.0, 9.0)
+                fx.eq_high_db = std.f32.clamp((comp_hi.to_f32() - 1000.0) / 100.0, -9.0, 9.0)
+            }
+        }
+    }
+
+    .Some(HarmorDecoded { synth: move sp, fx })
+}
+
+/// Import a standalone FL Studio Harmor `.fst` preset file into RequiemSynth + TrackFxParams.
+pub fn import_harmor_fst_bytes(data: [u8], name: str) -> HarmorDecoded fails { FlpError } {
+    let .Some(dt_pos) = find_tag4(data, 70u8, 76u8, 100u8, 116u8) else {
+        fail .MissingDataChunk
+    }
+    let pos: u64 = dt_pos + 8u64
+    let end = data.len()
+    while pos < end {
+        let ev = data[pos]
+        pos += 1u64
+        if ev < 64u8 {
+            pos += 1u64
+        } else if ev < 128u8 {
+            pos += 2u64
+        } else if ev < 192u8 {
+            pos += 4u64
+        } else {
+            let len = read_flp_varint(data, mut pos)
+            if pos + len > end { break }
+            let chunk = data[pos..(pos + len)]
+            pos += len
+            if ev == 213u8 {
+                if decode_harmor_state(chunk, name, 60.0) is .Some(dec) {
+                    return move dec
+                }
+            }
+        }
+    }
+    fail .NotAnFlp
+}
+
+pub fn import_harmor_fst_file(path: str) -> HarmorDecoded needs { std.sys.Fs } fails { std.sys.IoError, FlpError } {
+    let bytes = std.sys.Fs.read(path)?
+    let name = file_basename(path)
+    import_harmor_fst_bytes(bytes.view_of(), name)?
 }
 
 @derive(Copy)
@@ -377,6 +527,10 @@ pub fn import_flp_bytes(data: [u8], song_name: str) -> Project fails { FlpError 
                 if chs[ci].wrapper.is_none() {
                     if parse_fruity_wrapper_tlv(chunk) is .Some(w) {
                         chs[ci].wrapper = .Some(move w)
+                    } else if chs[ci].native_state.is_none() && chunk.len() >= 268u64 {
+                        let copy: Vec<u8> = Vec.with_capacity(chunk.len())
+                        for bi in 0..chunk.len() { copy.push(chunk[bi]) }
+                        chs[ci].native_state = .Some(move copy)
                     }
                 }
             } else if ev == 224u8 {
@@ -492,8 +646,10 @@ pub fn import_flp_bytes(data: [u8], song_name: str) -> Project fails { FlpError 
             pitch_sum += n.pitch.to_f64()
         }
         let avg_pitch = pitch_sum / merged_notes.len().to_f64()
-        let pat_len = std.f64.max(std.f64.ceil(max_end / 4.0), 1.0) * 4.0
+        let pat_len = std.f64.max(std.f64.ceil(std.f64.max(max_end - 0.06, 0.25) / 4.0), 1.0) * 4.0
 
+        let tr_fx = TrackFxParams {}
+        let low_native = lower_ascii(ch.native_plugin)
         let inst = if ch.wrapper is .Some(w) {
             let low_plug = lower_ascii(w.plugin_name)
             let is_drum = low_plug.contains("drum") || low_plug.contains("kit")
@@ -506,6 +662,13 @@ pub fn import_flp_bytes(data: [u8], song_name: str) -> Project fails { FlpError 
                     is_drum_kit: is_drum,
                     state_bytes: w.state_bytes.clone(),
                 },
+            }
+        } else if low_native.contains("harmor") && ch.native_state is .Some(hblob) {
+            if decode_harmor_state(hblob.view_of(), disp_name, avg_pitch) is .Some(hdec) {
+                tr_fx = hdec.fx
+                Instrument.Synth { params: move hdec.synth }
+            } else {
+                Instrument.Synth { params: if avg_pitch < 48.0 { SynthParams.preset_cyber_bass() } else { SynthParams.preset_cyber_lead() } }
             }
         } else if ch.sample_path is .Some(sp) {
             let drum = guess_drum_from_name(disp_name) ?? (guess_drum_from_name(sp) ?? BuiltinDrum.DanceKick)
@@ -559,6 +722,7 @@ pub fn import_flp_bytes(data: [u8], song_name: str) -> Project fails { FlpError 
             volume: vol,
             pan,
             mute: !ch.enabled,
+            fx: tr_fx,
             clips: [PlaylistClip { id: clip_id, pattern_id: pat_id, start_beat: 0.0, length_beats: pat_len }],
         })
     }

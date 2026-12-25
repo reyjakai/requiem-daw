@@ -193,38 +193,103 @@ pub fn RenderCore.seek_beat(mut c: RenderCore, beat: f64) {
     c.playhead_beat = std.f64.max(beat, 0.0)
 }
 
-/// Render `frames` stereo samples into `out_l` and `out_r` with automation, per-track FX, LUFS, and soft limiter.
+/// Render `frames` stereo samples into `out_l` and `out_r` with sample-accurate seamless loop wrapping,
+/// 64-sample sub-block sequencer precision, automation, per-track FX, LUFS, and soft limiter.
 pub fn RenderCore.render_block(mut c: RenderCore, mut out_l: [f32], mut out_r: [f32]) {
     let frames = out_l.len()
     if frames == 0u64 { return }
-    for i in 0..frames {
-        out_l[i] = 0.0
-        out_r[i] = 0.0
-    }
     if c.scratch_l.len() < frames {
         c.scratch_l = Vec.filled(frames, 0.0f32)
         c.scratch_r = Vec.filled(frames, 0.0f32)
     }
     c.sync_slots()
 
-    // Advance sequencer events if playing
-    if c.playing {
-        let beats_per_sec = std.f64.max(c.project.bpm, 20.0) / 60.0
-        let block_beats = (frames.to_f64() / c.sample_rate.to_f64()) * beats_per_sec
-        let b0 = c.playhead_beat
-        let b1 = b0 + block_beats
+    if !c.playing {
+        c.render_subblock(mut out_l, mut out_r, c.playhead_beat, c.playhead_beat, false)
+        return
+    }
 
-        let loop_end = if c.pattern_mode && c.active_track_ix < c.project.tracks.len() {
-            if c.project.first_pattern_for_track(c.active_track_ix) is .Some(pid) {
-                if c.project.pattern_index(pid) is .Some(pix) {
-                    std.f64.max(c.project.patterns[pix].length_beats, 4.0)
-                } else { 16.0 }
+    let loop_end = if c.pattern_mode && c.active_track_ix < c.project.tracks.len() {
+        if c.project.first_pattern_for_track(c.active_track_ix) is .Some(pid) {
+            if c.project.pattern_index(pid) is .Some(pix) {
+                std.f64.max(c.project.patterns[pix].length_beats, 4.0)
             } else { 16.0 }
-        } else {
-            std.f64.max(c.project.loop_end_beat, 4.0)
-        }
-        let loop_start: f64 = if c.pattern_mode { 0.0 } else { c.project.loop_start_beat }
+        } else { 16.0 }
+    } else {
+        std.f64.max(c.project.loop_end_beat, 4.0)
+    }
+    let loop_start: f64 = if c.pattern_mode { 0.0 } else { c.project.loop_start_beat }
+    let beats_per_sample = (std.f64.max(c.project.bpm, 20.0) / 60.0) / c.sample_rate.to_f64()
 
+    let pos: u64 = 0u64
+    let guard: u64 = 0u64
+    while pos < frames && guard < 256u64 {
+        guard += 1u64
+
+        // If playhead is already at or past loop_end, wrap seamlessly BEFORE triggering events
+        if c.project.loop_enabled && c.playhead_beat >= loop_end - 0.0000001 {
+            c.release_all_seq_notes()
+            c.playhead_beat = loop_start
+        }
+
+        let rem = frames - pos
+        let n = std.num.min(rem, 64u64)
+        let hit_loop = false
+
+        if c.project.loop_enabled {
+            let beats_left = loop_end - c.playhead_beat
+            let frames_to_loop_f = beats_left / beats_per_sample
+            if frames_to_loop_f <= 0.5 {
+                c.release_all_seq_notes()
+                c.playhead_beat = loop_start
+                continue
+            }
+            let frames_to_loop = std.f64.round(frames_to_loop_f).to_u64()
+            if frames_to_loop <= n {
+                n = frames_to_loop
+                hit_loop = true
+            }
+        }
+
+        let b0 = c.playhead_beat
+        let b1 = if hit_loop { loop_end } else { b0 + n.to_f64() * beats_per_sample }
+
+        c.render_subblock(
+            mut out_l[pos..(pos + n)],
+            mut out_r[pos..(pos + n)],
+            b0,
+            b1,
+            true,
+        )
+
+        if hit_loop {
+            // Release notes strictly AFTER rendering the final sample of the bar,
+            // then reset to exact loop_start so beat 0.0 fires on the very next sample!
+            c.release_all_seq_notes()
+            c.playhead_beat = loop_start
+        } else {
+            c.playhead_beat = b1
+        }
+        pos += n
+    }
+}
+
+priv fn RenderCore.render_subblock(
+    mut c: RenderCore,
+    mut out_l: [f32],
+    mut out_r: [f32],
+    b0: f64,
+    b1: f64,
+    do_seq: bool,
+) {
+    let frames = out_l.len()
+    if frames == 0u64 { return }
+    for i in 0..frames {
+        out_l[i] = 0.0
+        out_r[i] = 0.0
+    }
+
+    if do_seq {
         for ti in 0..c.project.tracks.len() {
             if c.pattern_mode && ti != c.active_track_ix { continue }
             let tid = c.project.tracks[ti].id
@@ -279,14 +344,6 @@ pub fn RenderCore.render_block(mut c: RenderCore, mut out_l: [f32], mut out_r: [
                 }
             }
         }
-
-        if c.project.loop_enabled && b1 >= loop_end {
-            c.release_all_seq_notes()
-            let rem = b1 - loop_end
-            c.playhead_beat = loop_start + std.f64.rem_euclid(rem, std.f64.max(loop_end - loop_start, 1.0))
-        } else {
-            c.playhead_beat = b1
-        }
     }
 
     let any_solo = false
@@ -294,8 +351,9 @@ pub fn RenderCore.render_block(mut c: RenderCore, mut out_l: [f32], mut out_r: [
         if tr.solo { any_solo = true; break }
     }
 
-    let cur_beat = c.playhead_beat
+    let cur_beat = b0
     let bpm = c.project.bpm
+    let peak_decay = 1.0 - std.f32.clamp(frames.to_f32() * 0.00035, 0.015, 0.30)
 
     // Mix each track with automation + per-track FX rack
     for ti in 0..c.project.tracks.len() {
@@ -408,8 +466,8 @@ pub fn RenderCore.render_block(mut c: RenderCore, mut out_l: [f32], mut out_r: [
             if ar > pk_r { pk_r = ar }
         }
         if ti < MAX_METER_TRACKS {
-            c.track_peaks_l[ti] = std.f32.max(pk_l, c.track_peaks_l[ti] * 0.82)
-            c.track_peaks_r[ti] = std.f32.max(pk_r, c.track_peaks_r[ti] * 0.82)
+            c.track_peaks_l[ti] = std.f32.max(pk_l, c.track_peaks_l[ti] * peak_decay)
+            c.track_peaks_r[ti] = std.f32.max(pk_r, c.track_peaks_r[ti] * peak_decay)
         }
     }
 
@@ -431,10 +489,11 @@ pub fn RenderCore.render_block(mut c: RenderCore, mut out_l: [f32], mut out_r: [
         if al > mpk_l { mpk_l = al }
         if ar > mpk_r { mpk_r = ar }
     }
-    c.master_peak_l = std.f32.max(mpk_l, c.master_peak_l * 0.82)
-    c.master_peak_r = std.f32.max(mpk_r, c.master_peak_r * 0.82)
+    c.master_peak_l = std.f32.max(mpk_l, c.master_peak_l * peak_decay)
+    c.master_peak_r = std.f32.max(mpk_r, c.master_peak_r * peak_decay)
     let mean_sq = sq_sum / std.f32.max((frames * 2u64).to_f32(), 1.0)
-    c.lufs_energy_sq = c.lufs_energy_sq * 0.88 + mean_sq * 0.12
+    let lufs_alpha = std.f32.clamp(frames.to_f32() * 0.00023, 0.008, 0.25)
+    c.lufs_energy_sq = c.lufs_energy_sq * (1.0 - lufs_alpha) + mean_sq * lufs_alpha
     c.master_lufs = if c.lufs_energy_sq > 0.000001 {
         std.f32.clamp(10.0 * std.f32.log10(c.lufs_energy_sq) - 0.691, -60.0, 0.0)
     } else {

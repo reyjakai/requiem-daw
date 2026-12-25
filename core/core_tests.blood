@@ -50,3 +50,47 @@ test "all 20 drums and 14 presets are registered" {
     assert(note_name(60u8) == "C4")
     assert(is_in_scale(65u8, 4u8, .Phrygian))
 }
+
+priv fn test_put_i32(mut buf: Vec<u8>, idx: u64, val: i32) {
+    let u = val.to_u32()
+    buf[idx] = (u & 0xFFu32).to_u8()
+    buf[idx + 1u64] = ((u >> 8u32) & 0xFFu32).to_u8()
+    buf[idx + 2u64] = ((u >> 16u32) & 0xFFu32).to_u8()
+    buf[idx + 3u64] = ((u >> 24u32) & 0xFFu32).to_u8()
+}
+
+test "harmor binary patch decoder extracts unison, timbre, distortion, chorus, and 3-band eq" {
+    // Minimal synthetic Harmor ev=213 state: psA=300, psB=4, fx tail=300
+    let buf = Vec.filled(12u64 + 300u64 + 4u64 + 4u64 + 300u64, 0u8)
+    test_put_i32(mut buf, 0u64, 18)          // version
+    test_put_i32(mut buf, 8u64, 300)         // psA
+    test_put_i32(mut buf, 16u64, -800)       // pluck
+    test_put_i32(mut buf, 28u64, 500)        // saw->square 50%
+    test_put_i32(mut buf, 148u64, 5)         // 5 unison voices
+    test_put_i32(mut buf, 160u64, 192)       // unison pan
+    test_put_i32(mut buf, 164u64, 128)       // unison detune
+    test_put_i32(mut buf, 220u64, 8192)      // 0 oct
+    test_put_i32(mut buf, 228u64, 700)       // cutoff
+    test_put_i32(mut buf, 312u64, 4)         // psB = 4
+    let fx = 320u64
+    test_put_i32(mut buf, fx + 68u64, 400)   // dist amt
+    test_put_i32(mut buf, fx + 72u64, 6)     // dist type ON
+    test_put_i32(mut buf, fx + 88u64, 1)     // chorus ON
+    test_put_i32(mut buf, fx + 92u64, 350)   // chorus amt
+    test_put_i32(mut buf, fx + 200u64, 1400) // low +4 dB
+    test_put_i32(mut buf, fx + 204u64, 1000) // mid 0 dB
+    test_put_i32(mut buf, fx + 208u64, 600)  // high -4 dB
+    test_put_i32(mut buf, fx + 288u64, 3)    // comp type ON
+
+    let dec = decode_harmor_state(buf.view_of(), "TestHarmor", 60.0)
+    assert(dec is .Some(_))
+    if move dec is .Some(h) {
+        assert(h.synth.unison_voices == 5u8)
+        assert(h.synth.timbre_morph > 0.45 && h.synth.timbre_morph < 0.55)
+        assert(h.synth.pluck > 0.5)
+        assert(h.synth.drive > 0.3)
+        assert(h.synth.chorus_mix > 0.3)
+        assert(h.fx.eq_low_db > 3.5)
+        assert(h.fx.eq_high_db < -3.5)
+    }
+}

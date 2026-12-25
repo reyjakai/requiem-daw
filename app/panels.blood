@@ -547,6 +547,7 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                         draw_param_row(mut v, "p_eo", "Even / Odd", fmt_f2(params.even_odd), (params.even_odd + 1.0) * 0.5, c_amber(), .EvenOdd)
                         draw_param_row(mut v, "p_sl", "Slope", fmt_f2(params.harmonic_slope), (params.harmonic_slope - 0.4) / 2.2, c_amber(), .HarmonicSlope)
                         draw_pill(mut v, "wav_resynth", "Load WAV Resynth...", false, c_crimson(), .LoadWavResynth)
+                        draw_pill(mut v, "imp_harmor", "Import Harmor .fst...", false, c_amber(), .ImportHarmorFst)
 
                         v.text("s_shapers", "SPECTRAL SHAPERS", sec_st)
                         draw_param_row(mut v, "p_pr", "Prism", fmt_f2(params.prism), (params.prism + 1.0) * 0.5, c_crimson_hi(), .Prism)
