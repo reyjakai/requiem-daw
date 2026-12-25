@@ -3,7 +3,7 @@ namespace requiem_dsp
 pub const LUT_SIZE: u64 = 4096u64
 pub const MAX_VOICES: u64 = 16u64
 pub const MAX_UNISON: u64 = 7u64
-pub const CONTROL_BLOCK: u64 = 32u64
+pub const CONTROL_BLOCK: u64 = 64u64
 pub const NUM_PARTIALS: u64 = 64u64
 
 @overflow(wrap)
@@ -485,6 +485,16 @@ pub fn RequiemSynth.render_block(
     if frames == 0u64 {
         return
     }
+    let any_voice = false
+    for vi in 0..s.voices.len() {
+        if s.voices[vi].active {
+            any_voice = true
+            break
+        }
+    }
+    if !any_voice && params.reverb_mix < 0.005 && params.chorus_mix < 0.005 {
+        return
+    }
     let sr = s.sample_rate
     let inv_sr = 1.0 / sr
     let hz_to_u32: f64 = 4294967296.0 / sr.to_f64()
@@ -526,9 +536,13 @@ pub fn RequiemSynth.render_block(
                 )
                 let count: u64 = 0u64
                 let u_cnt = s.voices[vi].unison
+                let max_p: u64 = if u_cnt >= 4u64 { 28u64 } else { 48u64 }
                 for k in 0..NUM_PARTIALS {
+                    if count >= max_p {
+                        break
+                    }
                     let a = s.scratch_amps[k]
-                    if a > 0.0015 {
+                    if a > 0.003 {
                         s.voices[vi].active_k[count] = k.to_u8()
                         s.voices[vi].active_amps[count] = a
                         let base_freq = s.voices[vi].f0.to_f64() * s.scratch_ratios[k].to_f64()

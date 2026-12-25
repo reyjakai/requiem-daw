@@ -12,6 +12,7 @@ uint32_t req_audio_push(const float *left, size_t left_len, const float *right, 
     return 0;
 }
 void req_audio_flush(void) {}
+uint32_t req_audio_underruns(void) { return 0; }
 int32_t req_dialog_file(int32_t is_save, int32_t filter_kind, uint8_t *out, size_t out_cap) {
     (void)is_save; (void)filter_kind; (void)out; (void)out_cap;
     return 0;
@@ -27,4 +28,16 @@ int32_t req_get_env_path(int32_t kind, uint8_t *out, size_t out_cap) {
     if (len >= out_cap) return 0;
     memcpy(out, v, len);
     return (int32_t)len;
+}
+int32_t req_vst_probe(const uint8_t *path_utf8, size_t path_len) {
+    (void)path_utf8; (void)path_len;
+    return 0;
+}
+int32_t req_reveal_in_explorer(const uint8_t *path_utf8, size_t path_len) {
+    (void)path_utf8; (void)path_len;
+    return 0;
+}
+int32_t req_poll_right_click(float *out_xy, size_t out_len) {
+    (void)out_xy; (void)out_len;
+    return 0;
 }
