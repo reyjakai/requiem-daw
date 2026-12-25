@@ -197,6 +197,7 @@ pub enum FxToggleId {
     DelayDivCycle
     CycleSidechainSource
     CycleBus
+    VstFxToggle
 }
 
 @derive(Copy, Eq)
@@ -255,6 +256,7 @@ pub enum Msg {
     LoadStarterBeat
     OpenFile
     SaveProject
+    RecoverAutosave
     ImportFlp
     ImportMidi
     ExportMidi
@@ -285,6 +287,7 @@ pub enum Msg {
     SetMasterVolume { norm: f32 }
     OpenTrackGui { idx: u64 }
     OpenTrackFx { idx: u64 }
+    ToggleFreezeTrack { idx: u64 }
 
     // Homemade FX Rack & Master Bus editing
     ToggleFx { which: FxToggleId }
@@ -293,6 +296,9 @@ pub enum Msg {
     ApplyFxPreset { kind: FxPresetKind }
     LoadCabIrDialog
     LoadNamDialog
+    BrowseTrackVstFx
+    OpenTrackVstFxGui
+    ClearTrackVstFx
     SetMasterParam { param: MasterParamId, norm: f32 }
     ApplyMasterPreset { kind: MasterPresetKind }
     CycleAuxDelayDiv
@@ -355,12 +361,18 @@ pub enum Msg {
     SeekBeat { beat: f64 }
     PlaylistScroll { dx: f32, dy: f32 }
     PlaylistZoom { factor: f32 }
-    PlaylistClick { track_idx: u64, beat: f64, right_click: bool }
+    PlaylistClick { track_idx: u64, beat: f64, right_click: bool, trim_right: bool }
     PlaylistDrag { beat: f64 }
     PlaylistDragEnd
     CycleTrackPattern
     NewTrackPattern
     MakeClipUnique
+    SplitSelectedClip
+    DuplicateSelectedClip
+    AddSectionMarker
+    ClearSectionMarkers
+    AuditionVgmLoop
+    StampKeyswitch { pitch: u8, label: str }
     CycleTimeSig
     AddTempoMarker
     ClearTempoMarkers
@@ -461,7 +473,13 @@ pub struct DawState {
     pub pl_drag_clip_id: Option<u64> = Option.None
     pub pl_drag_track_idx: u64 = 0u64
     pub pl_drag_offset_beat: f64 = 0.0
+    pub pl_drag_trim: bool = false
     pub mixer_scroll_idx: u64 = 0u64
+
+    // Periodic crash-safe autosave
+    pub autosave_tick: u64 = 0u64
+    pub autosave_dirty: bool = false
+    pub has_autosave: bool = false
 
     // Per-track async loading status
     pub track_states: Vec<TrackLoadState> = []
@@ -697,6 +715,7 @@ pub fn DawState.init() -> DawState needs { std.sys.Fs, requiem_native.NativeSys,
     }
     let upresets: Vec<BrowserFileItem> = []
     let kits: Vec<BrowserFileItem> = []
+    let has_auto = false
     if requiem_native.env_appdata() is .Some(ad) {
         scan_ext_files(std.path.join(ad, "RequiemDAW/presets"), ".json", mut upresets)
         scan_ext_files(std.path.join(ad, "RequiemDAW/kits"), ".prismkit", mut kits)
@@ -704,6 +723,9 @@ pub fn DawState.init() -> DawState needs { std.sys.Fs, requiem_native.NativeSys,
         scan_ext_files(std.path.join(ad, "RequiemDAW/sfz"), ".sfz", mut kits)
         scan_custom_folder(std.path.join(ad, "RequiemDAW/packs"), 3u64, 96u64, mut kits)
         scan_ext_files(std.path.join(ad, "PrismDAW/kits"), ".prismkit", mut kits)
+        let ap = std.path.join(ad, "RequiemDAW/autosave.requiem.json")
+        let atxt = std.sys.Fs.read_text(ap) catch { _ => "" }
+        if atxt.len() > 80u64 { has_auto = true }
     }
     let want_max = load_saved_maximized()
     let midi_tag = if midi_ok { " | MIDI In Active" } else { "" }
@@ -721,6 +743,7 @@ pub fn DawState.init() -> DawState needs { std.sys.Fs, requiem_native.NativeSys,
         in_tmp_l: Vec.filled(2048u64, 0.0f32),
         in_tmp_r: Vec.filled(2048u64, 0.0f32),
         want_maximized: want_max,
+        has_autosave: has_auto,
         custom_folders: move cfolders,
         custom_files: move cfiles,
         flp_projects: move flps,
@@ -774,6 +797,7 @@ pub fn DawState.push_undo(mut s: DawState) {
         s.undo_stack = move trimmed
     }
     s.redo_stack.clear()
+    s.autosave_dirty = true
 }
 
 pub fn DawState.any_modal_open(s: DawState) -> bool {
@@ -822,13 +846,14 @@ pub fn DawState.queue_track_loads(mut s: DawState) needs { requiem_core.VstHost,
     s.core.clear_slots_for_project()
     s.track_states.clear()
     for tr in s.core.project.tracks {
+        let has_fx_assets = tr.cab_ir_path.is_some() || tr.nam_model_path.is_some() || tr.vst_fx_path.is_some()
         let state = match tr.instrument {
-            .Synth { .. } => TrackLoadState.Ready
+            .Synth { .. } => if has_fx_assets { TrackLoadState.Loading } else { TrackLoadState.Ready }
             .Sampler { params } => {
-                if params.sample_path is .Some(sp) && !sp.is_empty() { TrackLoadState.Loading } else { TrackLoadState.Ready }
+                if has_fx_assets || (params.sample_path is .Some(sp) && !sp.is_empty()) { TrackLoadState.Loading } else { TrackLoadState.Ready }
             }
             .Vst { .. } => TrackLoadState.Loading
-            .AudioTrack { .. } => if !tr.audio_clip_paths.is_empty() { TrackLoadState.Loading } else { TrackLoadState.Ready }
+            .AudioTrack { .. } => if has_fx_assets || !tr.audio_clip_paths.is_empty() { TrackLoadState.Loading } else { TrackLoadState.Ready }
         }
         s.track_states.push(state)
     }
@@ -862,6 +887,11 @@ pub fn DawState.step_track_loader(mut s: DawState) needs { std.sys.Fs, requiem_n
     if s.core.project.tracks[idx].nam_model_path is .Some(nmp) && !nmp.is_empty() {
         let nh = requiem_native.nam_load(nmp)
         if nh > 0 { s.core.set_track_nam_handle(tr_id, nh) }
+    }
+    if s.core.project.tracks[idx].vst_fx_path is .Some(vfp) && !vfp.is_empty() && s.core.track_vst_fx_handle(tr_id) == 0 {
+        let empty: Vec<u8> = []
+        let fh = requiem_native.vst_create(vfp, empty.view_of())
+        if fh > 0 { s.core.set_track_vst_fx_handle(tr_id, fh) }
     }
     match s.core.project.tracks[idx].instrument {
         .Synth { .. } => s.track_states[idx] = .Ready
@@ -1185,6 +1215,23 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                     s.playlist_scroll_x = std.f32.max(px_pl - 80.0, 0.0)
                 }
             }
+
+            // Periodic crash-safe autosave every ~30s when idle and modified
+            if s.autosave_dirty && !s.core.playing {
+                s.autosave_tick += 1u64
+                if s.autosave_tick >= 1200u64 {
+                    s.autosave_tick = 0u64
+                    s.autosave_dirty = false
+                    if requiem_native.env_appdata() is .Some(ad) {
+                        let dir = std.path.join(ad, "RequiemDAW")
+                        let _ = std.sys.Fs.make_dir_all(dir) catch { _ => () }
+                        let ap = std.path.join(dir, "autosave.requiem.json")
+                        let json = requiem_core.encode_project_json(s.core.project)
+                        let w_ok: Option<()> = try std.sys.write_text(ap, json)
+                        if w_ok.is_some() { s.has_autosave = true }
+                    }
+                }
+            }
         }
         .TogglePlay => {
             s.core.playing = !s.core.playing
@@ -1493,7 +1540,33 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             if requiem_native.save_file_dialog(3) is .Some(path) {
                 let json = requiem_core.encode_project_json(s.core.project)
                 let ok = (try std.sys.write_text(path, json)).is_ok()
+                if ok { s.autosave_dirty = false }
                 s.status_msg = if ok { "Saved project to ${requiem_core.file_basename(path)}" } else { "Failed to save project file (check permissions)" }
+            }
+        }
+        .RecoverAutosave => {
+            s.open_menu = .None
+            if requiem_native.env_appdata() is .Some(ad) {
+                let ap = std.path.join(ad, "RequiemDAW/autosave.requiem.json")
+                let txt = std.sys.Fs.read_text(ap) catch { _ => "" }
+                if txt.len() > 80u64 {
+                    let parsed: Option<requiem_core.Project> = try requiem_core.decode_project_json(txt)
+                    if move parsed is .Some(proj) {
+                        let nm = proj.name.clone()
+                        s.core.playing = false
+                        s.core.panic()
+                        s.core.set_project(move proj)
+                        s.queue_track_loads()
+                        s.core.seek_beat(0.0)
+                        s.selected_track = 0u64
+                        s.reset_view_for_project()
+                        s.status_msg = "Recovered autosave: ${nm}"
+                    } else {
+                        s.status_msg = "Autosave file could not be parsed"
+                    }
+                } else {
+                    s.status_msg = "No autosave snapshot found yet"
+                }
             }
         }
         .ExportMidi => {
@@ -1564,6 +1637,21 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 s.core.active_track_ix = idx
                 s.inspector_tab = .FxRack
                 s.show_inspector = true
+            }
+        }
+        .ToggleFreezeTrack { idx } => {
+            if idx < s.core.project.tracks.len() {
+                if s.core.project.tracks[idx].frozen {
+                    s.core.unfreeze_track(idx)
+                    s.status_msg = "Unfroze track: ${s.core.project.tracks[idx].name} (live synthesis/FX restored)"
+                } else {
+                    let ok = s.core.freeze_track(idx)
+                    if ok {
+                        s.status_msg = "Froze track: ${s.core.project.tracks[idx].name} (near-zero CPU playback!)"
+                    } else {
+                        s.status_msg = "Could not freeze track"
+                    }
+                }
             }
         }
         .AddSynthTrack { preset_idx } => {
@@ -1789,6 +1877,14 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                         s.core.project.tracks[s.selected_track].fx.sidechain_source_id = next_id
                         s.status_msg = if next_id == 0u64 { "Sidechain Ducking OFF" } else { "Sidechain Ducking armed from track #${next_id}" }
                     }
+                    .VstFxToggle => {
+                        let tid = s.core.project.tracks[s.selected_track].id
+                        if s.core.track_vst_fx_handle(tid) > 0 {
+                            s.core.project.tracks[s.selected_track].fx.vst_fx_enabled = !s.core.project.tracks[s.selected_track].fx.vst_fx_enabled
+                        } else {
+                            s.status_msg = "Load a VST3/VST2 FX plugin first!"
+                        }
+                    }
                 }
             }
         }
@@ -1824,6 +1920,50 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                         s.status_msg = "Failed to load .nam model (WaveNet/LSTM supported)"
                     }
                 }
+            }
+        }
+        .BrowseTrackVstFx => {
+            if s.selected_track < s.core.project.tracks.len() {
+                if requiem_native.open_file_dialog(2) is .Some(path) {
+                    let empty: Vec<u8> = []
+                    let fh = requiem_native.vst_create(path, empty.view_of())
+                    if fh > 0 {
+                        let tid = s.core.project.tracks[s.selected_track].id
+                        s.core.set_track_vst_fx_handle(tid, fh)
+                        let nm = requiem_core.file_basename(path)
+                        s.core.project.tracks[s.selected_track].vst_fx_path = .Some(path.clone())
+                        s.core.project.tracks[s.selected_track].vst_fx_name = nm.clone()
+                        s.core.project.tracks[s.selected_track].fx.vst_fx_enabled = true
+                        s.status_msg = "Loading VST FX Insert: ${nm}..."
+                    } else {
+                        s.status_msg = "Failed to load VST FX plugin (must be local 64-bit .vst3/.dll)"
+                    }
+                }
+            }
+        }
+        .OpenTrackVstFxGui => {
+            if s.selected_track < s.core.project.tracks.len() {
+                let tid = s.core.project.tracks[s.selected_track].id
+                let fh = s.core.track_vst_fx_handle(tid)
+                let nm = s.core.project.tracks[s.selected_track].vst_fx_name.clone()
+                if fh > 0 && requiem_native.vst_status(fh) == 2 {
+                    let ok = requiem_native.vst_show_gui(fh, nm)
+                    s.status_msg = if ok { "Opened VST FX GUI: ${nm}" } else { "VST FX has no native GUI: ${nm}" }
+                } else if fh > 0 && requiem_native.vst_status(fh) == 1 {
+                    s.status_msg = "VST FX still loading: ${nm}..."
+                } else {
+                    s.status_msg = "No active VST FX loaded on this track"
+                }
+            }
+        }
+        .ClearTrackVstFx => {
+            if s.selected_track < s.core.project.tracks.len() {
+                let tid = s.core.project.tracks[s.selected_track].id
+                s.core.set_track_vst_fx_handle(tid, 0)
+                s.core.project.tracks[s.selected_track].vst_fx_path = .None
+                s.core.project.tracks[s.selected_track].vst_fx_name = ""
+                s.core.project.tracks[s.selected_track].fx.vst_fx_enabled = false
+                s.status_msg = "Cleared VST FX insert"
             }
         }
         .SetFxParam { param, norm } => {
@@ -2485,7 +2625,7 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             s.mixer_scroll_idx = std.num.clamp(s.mixer_scroll_idx.to_i64() + delta, 0, max_idx.to_i64()).to_u64()
         }
         .PlaylistZoom { factor } => s.playlist_zoom = std.f32.clamp(s.playlist_zoom * factor, 4.0, 96.0)
-        .PlaylistClick { track_idx, beat, right_click } => {
+        .PlaylistClick { track_idx, beat, right_click, trim_right } => {
             if track_idx < s.core.project.tracks.len() {
                 s.selected_track = track_idx
                 s.core.active_track_ix = track_idx
@@ -2527,7 +2667,7 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                         }
                     }
                 } else if hit_clip is .Some(hi) {
-                    // Select this clip, focus its pattern in Piano Roll, and arm drag!
+                    // Select this clip, focus its pattern in Piano Roll, and arm move or right-edge trim!
                     let cl = s.core.project.tracks[track_idx].clips[hi]
                     s.selected_clip_id = .Some(cl.id)
                     s.selected_pattern_id = cl.pattern_id
@@ -2535,12 +2675,17 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                     s.pl_drag_clip_id = .Some(cl.id)
                     s.pl_drag_track_idx = track_idx
                     s.pl_drag_offset_beat = beat - cl.start_beat
+                    s.pl_drag_trim = trim_right
                     s.selected_notes.clear()
                     s.auto_focus_roll_pitch()
                     let pnm = if s.core.project.pattern_index(cl.pattern_id) is .Some(pix) {
                         s.core.project.patterns[pix].name.clone()
                     } else { "Pattern" }
-                    s.status_msg = "Selected clip '${pnm}' — drag to move or click Unique to branch"
+                    s.status_msg = if trim_right {
+                        "Trimming right edge of '${pnm}'..."
+                    } else {
+                        "Selected clip '${pnm}' — drag body to move, right edge to trim, or Split/Unique"
+                    }
                 } else {
                     // Paint a new bar-snapped clip of the active pattern right onto empty lane space!
                     let pid = if s.selected_pattern_id > 0u64 && s.core.project.pattern_index(s.selected_pattern_id).is_some() {
@@ -2576,17 +2721,23 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
         }
         .PlaylistDrag { beat } => {
             if s.pl_drag_clip_id is .Some(cid) && s.pl_drag_track_idx < s.core.project.tracks.len() {
-                let raw = std.f64.max(beat - s.pl_drag_offset_beat, 0.0)
-                let snapped = std.f64.round(raw / 4.0) * 4.0
                 for ci in 0..s.core.project.tracks[s.pl_drag_track_idx].clips.len() {
                     if s.core.project.tracks[s.pl_drag_track_idx].clips[ci].id == cid {
-                        s.core.project.tracks[s.pl_drag_track_idx].clips[ci].start_beat = snapped
+                        if s.pl_drag_trim {
+                            let st = s.core.project.tracks[s.pl_drag_track_idx].clips[ci].start_beat
+                            let new_end = std.f64.max(std.f64.round(beat), st + 1.0)
+                            s.core.project.tracks[s.pl_drag_track_idx].clips[ci].length_beats = std.f64.clamp(new_end - st, 1.0, 4096.0)
+                        } else {
+                            let raw = std.f64.max(beat - s.pl_drag_offset_beat, 0.0)
+                            let snapped = std.f64.round(raw / 4.0) * 4.0
+                            s.core.project.tracks[s.pl_drag_track_idx].clips[ci].start_beat = snapped
+                        }
                         break
                     }
                 }
             }
         }
-        .PlaylistDragEnd => s.pl_drag_clip_id = .None
+        .PlaylistDragEnd => { s.pl_drag_clip_id = .None; s.pl_drag_trim = false }
         .CycleTrackPattern => {
             if !s.core.project.patterns.is_empty() {
                 let cur_ix: u64 = 0u64
@@ -2628,6 +2779,102 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                         s.status_msg = "Made clip unique — edits now stay independent of earlier bars!"
                     }
                 }
+            }
+        }
+        .SplitSelectedClip => {
+            if s.selected_track < s.core.project.tracks.len() {
+                let split_b = std.f64.round(s.core.playhead_beat)
+                let target_cid: u64 = 0u64
+                if s.selected_clip_id is .Some(sc) {
+                    target_cid = sc
+                } else {
+                    for cl in s.core.project.tracks[s.selected_track].clips {
+                        if split_b > cl.start_beat + 0.5 && split_b < cl.start_beat + cl.length_beats - 0.5 {
+                            target_cid = cl.id; break
+                        }
+                    }
+                }
+                if target_cid > 0u64 {
+                    s.push_undo()
+                    if s.core.project.split_clip_at(s.selected_track, target_cid, split_b) is .Some(new_cid) {
+                        s.selected_clip_id = .Some(new_cid)
+                        s.status_msg = "Split clip at beat ${split_b.to_u64()}"
+                    } else {
+                        s.status_msg = "Move playhead inside a clip to Split it!"
+                    }
+                }
+            }
+        }
+        .DuplicateSelectedClip => {
+            if s.selected_track < s.core.project.tracks.len() {
+                let target_ix: Option<u64> = .None
+                if s.selected_clip_id is .Some(sc) {
+                    for ci in 0..s.core.project.tracks[s.selected_track].clips.len() {
+                        if s.core.project.tracks[s.selected_track].clips[ci].id == sc { target_ix = .Some(ci); break }
+                    }
+                } else if !s.core.project.tracks[s.selected_track].clips.is_empty() {
+                    target_ix = .Some(s.core.project.tracks[s.selected_track].clips.len() - 1u64)
+                }
+                if target_ix is .Some(ci) {
+                    s.push_undo()
+                    let cl = s.core.project.tracks[s.selected_track].clips[ci]
+                    let n_st = cl.start_beat + cl.length_beats
+                    let n_cid = s.core.project.alloc_id()
+                    s.core.project.tracks[s.selected_track].clips.push(requiem_core.PlaylistClip {
+                        id: n_cid,
+                        pattern_id: cl.pattern_id,
+                        start_beat: n_st,
+                        length_beats: cl.length_beats,
+                    })
+                    if n_st + cl.length_beats > s.core.project.loop_end_beat {
+                        s.core.project.loop_end_beat = n_st + cl.length_beats
+                    }
+                    s.selected_clip_id = .Some(n_cid)
+                    s.status_msg = "Duplicated clip to bar ${(n_st / 4.0).to_u64() + 1u64}"
+                }
+            }
+        }
+        .AddSectionMarker => {
+            s.push_undo()
+            let labels = ["Intro", "Verse", "Pre-Chorus", "Chorus", "Breakdown", "Solo", "Boss Phase 2", "Outro"]
+            let idx = s.core.project.section_markers.len() % labels.len()
+            let b = std.f64.floor(s.core.playhead_beat / 4.0) * 4.0
+            let col = requiem_core.track_palette(idx)
+            s.core.project.add_section_marker(b, labels[idx], col)
+            s.status_msg = "Marked section '${labels[idx]}' at bar ${(b / 4.0).to_u64() + 1u64}"
+        }
+        .ClearSectionMarkers => {
+            s.push_undo()
+            s.core.project.clear_section_markers()
+            s.status_msg = "Cleared section markers"
+        }
+        .AuditionVgmLoop => {
+            s.core.project.loop_enabled = true
+            let pre = std.f64.max(s.core.project.loop_end_beat - 8.0, s.core.project.loop_start_beat)
+            s.core.seek_beat(pre)
+            requiem_native.audio_flush()
+            s.core.playing = true
+            s.status_msg = "Auditioning VGM loop seam (2 bars before wrap -> seamless loop!)"
+        }
+        .StampKeyswitch { pitch, label } => {
+            if s.active_pattern_index() is .Some(pix) {
+                s.push_undo()
+                let target_b = std.f64.max(std.f64.floor(s.core.playhead_beat / s.snap_step()) * s.snap_step(), 0.0)
+                if !s.selected_notes.is_empty() {
+                    let first_id = s.selected_notes[0u64]
+                    for n in s.core.project.patterns[pix].notes {
+                        if n.id == first_id { target_b = n.start_beat; break }
+                    }
+                }
+                let nid = s.core.project.alloc_id()
+                s.core.project.patterns[pix].notes.push(requiem_core.Note {
+                    id: nid,
+                    pitch,
+                    start_beat: target_b,
+                    duration_beats: 0.25,
+                    velocity: 0.95,
+                })
+                s.status_msg = "Stamped guitar keyswitch: ${label} (${requiem_core.note_name(pitch)}) at beat ${fmt_f1(target_b.to_f32())}"
             }
         }
         .CycleTimeSig => {

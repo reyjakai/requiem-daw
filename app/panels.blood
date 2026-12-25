@@ -136,6 +136,9 @@ pub fn draw_open_menu(s: DawState, mut v: ui.View<Msg>) {
                 draw_pill(mut v, "f_new", "New", false, c_crimson(), .NewProject)
                 draw_pill(mut v, "f_open", "Open / FLP / MIDI...", false, c_crimson(), .OpenFile)
                 draw_pill(mut v, "f_save", "Save Project...", false, c_crimson(), .SaveProject)
+                if s.has_autosave {
+                    draw_pill(mut v, "f_rec", "Recover Autosave", true, c_amber(), .RecoverAutosave)
+                }
                 draw_pill(mut v, "f_mid", "Export MIDI...", false, c_crimson(), .ExportMidi)
                 draw_pill(mut v, "f_wav", "Export Audio...", true, c_crimson(), .OpenExportModal)
                 draw_pill(mut v, "f_stems", "Export Stems...", false, c_amber(), .ExportStems)
@@ -364,6 +367,17 @@ pub fn draw_tracks_column(s: DawState, mut v: ui.View<Msg>) {
                                 radius: 3.0,
                             })
                             v.button_styled("fx", "FX", fx_st, .OpenTrackFx { idx: ti })
+                            let frz_st = v.style(ui.Style {
+                                bg: .Some(if tr.frozen { ui.Color.srgb(26u8, 66u8, 92u8, 1.0) } else { c_raised() }),
+                                hover_bg: .Some(c_hover()),
+                                border: .Some(if tr.frozen { ui.Color.srgb(96u8, 210u8, 255u8, 1.0) } else { c_border() }),
+                                border_w: 1.0,
+                                color: .Some(if tr.frozen { ui.Color.srgb(156u8, 232u8, 255u8, 1.0) } else { c_text_dim() }),
+                                font: f_micro(),
+                                pad: ui.Insets { left: 3.0, top: 2.0, right: 3.0, bottom: 2.0 },
+                                radius: 3.0,
+                            })
+                            v.button_styled("frz", "F", frz_st, .ToggleFreezeTrack { idx: ti })
                             v.button_styled("m", "M", m_st, .ToggleMute { idx: ti })
                             v.button_styled("s", "S", s_st, .ToggleSolo { idx: ti })
                             v.button_styled("x", "x", x_st, .DeleteTrack { idx: ti })
@@ -646,6 +660,25 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                         draw_fx_row(mut v, "fx_scr", "Release ms", "${(fx.sidechain_release * 1000.0).to_u64()}", (fx.sidechain_release - 0.04) / 0.36, c_amber(), .SidechainRelease)
                     }
 
+                    // 0d. Native VST3 / VST2 Audio FX Insert Slot (Neural DSP, Valhalla, FabFilter, Ozone, etc.)
+                    let vfx_tid = tr.id
+                    let vfx_h = s.core.track_vst_fx_handle(vfx_tid)
+                    let vfx_lbl = if !tr.vst_fx_name.is_empty() { tr.vst_fx_name.clone() } else { "Empty FX Slot" }
+                    v.row("vfx_h", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.text("t", "VST3 / VST2 FX INSERT", sec_st)
+                        draw_pill(mut v, "vfx_on", if fx.vst_fx_enabled { "ON" } else { "OFF" }, fx.vst_fx_enabled, c_emerald(), .ToggleFx { which: .VstFxToggle })
+                    }
+                    v.row("vfx_r1", ui.Box { gap: 4.0 }) { mut v =>
+                        draw_pill(mut v, "vfx_br", "Browse FX...", false, c_crimson(), .BrowseTrackVstFx)
+                        if vfx_h > 0 {
+                            draw_pill(mut v, "vfx_gui", "FX GUI", true, c_emerald(), .OpenTrackVstFxGui)
+                        }
+                        if tr.vst_fx_path.is_some() {
+                            draw_pill(mut v, "vfx_clr", "x", false, c_crimson(), .ClearTrackVstFx)
+                        }
+                    }
+                    v.text("vfx_nm", "Insert: ${vfx_lbl}", dim_st)
+
                     // 1. CryptAmp (4x Oversampled TS808 + 5150 Preamp + Neural Amp `.nam` + Real FIR 4x12 Cab IR!)
                     v.row("amp_h", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
                         v.text("t", "CRYPT AMP 4x (5150 / NAM + IR)", sec_st)
@@ -853,6 +886,44 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                     .AudioTrack { input_monitor } => {
                         v.text("aud_tag", "LIVE AUDIO & GUITAR TRACK", sec_st)
                         draw_pill(mut v, "aud_mon", if input_monitor { "Live Input Monitor (Thru FX): ON" } else { "Live Input Monitor (Thru FX): OFF" }, input_monitor, c_emerald(), .ToggleTrackMonitor)
+
+                        // Live Chromatic Guitar / Instrument Tuner (45 Hz Drop-G 7-String to 1200 Hz)
+                        v.text("tun_h", "CHROMATIC GUITAR TUNER", sec_st)
+                        let tun_box = v.style(ui.Style {
+                            bg: .Some(c_well()),
+                            border: .Some(if s.core.tuner_active && std.f32.abs(s.core.tuner_cents) < 6.0 { c_emerald() } else { c_border() }),
+                            border_w: 1.0,
+                            radius: 5.0,
+                            pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 6.0 },
+                        })
+                        v.col("tun_card", ui.Box { gap: 4.0, style: tun_box }) { mut v =>
+                            let n_lbl = if s.core.tuner_active {
+                                "${requiem_core.note_name(s.core.tuner_midi)}  (${fmt_f1(s.core.tuner_hz)} Hz)"
+                            } else {
+                                "-- (Arm Mon & pluck string)"
+                            }
+                            let c_lbl = if s.core.tuner_active {
+                                let ct = s.core.tuner_cents
+                                if std.f32.abs(ct) < 5.0 { "IN TUNE" } else if ct > 0.0 { "+${ct.to_i32()} ct" } else { "${ct.to_i32()} ct" }
+                            } else { "" }
+                            v.row("tun_top", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                                v.text("tn", n_lbl, hdr_st)
+                                v.text("tc", c_lbl, dim_st)
+                            }
+                            let t_w: f32 = 224.0
+                            let t_h: f32 = 12.0
+                            v.row("tun_bar", ui.Box { w: .Fixed { pt: t_w }, h: .Fixed { pt: t_h } }) { mut v =>
+                                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 4.0, w: t_w, h: 4.0 }, fill: c_raised(), radius: 2.0 })
+                                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: t_w * 0.5 - 1.0, y: 0.0, w: 2.0, h: t_h }, fill: c_emerald() })
+                                if s.core.tuner_active {
+                                    let norm_c = std.f32.clamp((s.core.tuner_cents + 50.0) / 100.0, 0.0, 1.0)
+                                    let nx = norm_c * (t_w - 8.0)
+                                    let ncol = if std.f32.abs(s.core.tuner_cents) < 6.0 { c_emerald() } else { c_amber() }
+                                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: nx, y: 1.0, w: 8.0, h: t_h - 2.0 }, fill: ncol, radius: 3.0 })
+                                }
+                            }
+                        }
+
                         draw_pill(mut v, "aud_load", "Load Audio Clip (.wav)...", true, c_crimson(), .LoadAudioClipDialog)
                         draw_pill(mut v, "aud_fx", "Open CryptAmp & FX Rack", false, c_amber(), .SetInspectorTab { tab: .FxRack })
                         if !tr.audio_clips.is_empty() {
