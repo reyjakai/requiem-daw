@@ -166,6 +166,7 @@ pub enum Msg {
     StopRewind
     ToggleLoop
     ToggleRecord
+    ToggleInputMonitor
     ToggleTypingPiano
     TogglePatternMode
     ToggleFollow
@@ -220,6 +221,7 @@ pub enum Msg {
     AddSynthTrack { preset_idx: u64 }
     AddDrumTrack { drum: requiem_core.BuiltinDrum }
     AddDrumKitTrack
+    AddAudioTrack
     AddVstTrack
     DeleteTrack { idx: u64 }
     ToggleMute { idx: u64 }
@@ -259,6 +261,9 @@ pub enum Msg {
     StampDrumGroove { kind: requiem_core.DrumGrooveKind }
     SetSamplerParam { param: SamplerParamId, norm: f32 }
     LoadTrackWav
+    ToggleTrackMonitor
+    LoadAudioClipDialog
+    ClearAudioClips
     BrowseTrackVst
     LoadTrackKitDialog
     OpenNativeVstGui
@@ -340,9 +345,17 @@ pub struct BrowserFileItem {
 pub struct DawState {
     pub core: requiem_dsp.RenderCore
     pub audio_active: bool = false
+    pub audio_in_active: bool = false
+    pub input_monitor: bool = false
     pub midi_in_active: bool = false
     pub audio_buf_l: Vec<f32>
     pub audio_buf_r: Vec<f32>
+    pub in_tmp_l: Vec<f32>
+    pub in_tmp_r: Vec<f32>
+    pub rec_buf_l: Vec<f32> = []
+    pub rec_buf_r: Vec<f32> = []
+    pub rec_start_beat: f64 = 0.0
+    pub rec_take_num: u64 = 1u64
 
     pub selected_track: u64 = 0u64
     pub inspector_tab: InspectorTab = InspectorTab.Instrument
@@ -627,6 +640,8 @@ pub fn DawState.init() -> DawState needs { std.sys.Fs, requiem_native.NativeSys,
         midi_in_active: midi_ok,
         audio_buf_l: Vec.filled(512u64, 0.0f32),
         audio_buf_r: Vec.filled(512u64, 0.0f32),
+        in_tmp_l: Vec.filled(2048u64, 0.0f32),
+        in_tmp_r: Vec.filled(2048u64, 0.0f32),
         want_maximized: want_max,
         custom_folders: move cfolders,
         custom_files: move cfiles,
@@ -693,6 +708,7 @@ pub fn DawState.queue_track_loads(mut s: DawState) needs { requiem_core.VstHost 
                 if params.sample_path is .Some(sp) && !sp.is_empty() { TrackLoadState.Loading } else { TrackLoadState.Ready }
             }
             .Vst { .. } => TrackLoadState.Loading
+            .AudioTrack { .. } => if !tr.audio_clip_paths.is_empty() { TrackLoadState.Loading } else { TrackLoadState.Ready }
         }
         s.track_states.push(state)
     }
@@ -766,6 +782,16 @@ pub fn DawState.step_track_loader(mut s: DawState) needs { std.sys.Fs, requiem_n
                 return
             }
         }
+        .AudioTrack { .. } => {
+            s.core.clear_track_audio_samples(tr_id)
+            for ap in s.core.project.tracks[idx].audio_clip_paths {
+                let loaded: Option<requiem_dsp.LoadedSample> = try requiem_dsp.load_wav_file(ap)
+                if move loaded is .Some(smp) {
+                    let _ = s.core.add_track_audio_sample(tr_id, move smp)
+                }
+            }
+            s.track_states[idx] = .Ready
+        }
     }
     let rem = s.pending_load_count()
     if rem > 0u64 {
@@ -833,6 +859,26 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             if !s.config_maximize_applied && s.want_maximized && s.load_anim_tick >= 4u64 {
                 s.config_maximize_applied = true
                 requiem_native.maximize_window()
+            }
+            // Pull live hardware audio input (guitar / vocal mic) when monitoring or recording an Audio Track!
+            if s.audio_in_active {
+                let n_in = requiem_native.audio_in_pop(
+                    mut s.in_tmp_l.items.slice_mut(0u64, 2048u64),
+                    mut s.in_tmp_r.items.slice_mut(0u64, 2048u64),
+                ).to_u64()
+                if n_in > 0u64 {
+                    if s.input_monitor {
+                        s.core.feed_live_input(s.in_tmp_l.view_of()[0u64..n_in], s.in_tmp_r.view_of()[0u64..n_in])
+                    }
+                    if s.recording && s.core.playing && s.selected_track < s.core.project.tracks.len() {
+                        if s.core.project.tracks[s.selected_track].instrument is .AudioTrack { .. } {
+                            for fi in 0..n_in {
+                                s.rec_buf_l.push(s.in_tmp_l[fi])
+                                s.rec_buf_r.push(s.in_tmp_r[fi])
+                            }
+                        }
+                    }
+                }
             }
             s.pump_audio()
             s.load_anim_tick += 1u64
@@ -979,13 +1025,21 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
         }
         .TogglePlay => {
             s.core.playing = !s.core.playing
-            if !s.core.playing { s.core.release_all_seq_notes() }
+            if s.core.playing && s.recording {
+                s.rec_buf_l.clear()
+                s.rec_buf_r.clear()
+                s.rec_start_beat = s.core.playhead_beat
+            } else if !s.core.playing {
+                s.core.release_all_seq_notes()
+                s.finalize_audio_recording()
+            }
             s.status_msg = if s.core.playing {
                 if s.recording { "RECORDING live into active track..." } else { "Playing..." }
             } else { "Paused" }
         }
         .StopRewind => {
             s.core.playing = false
+            s.finalize_audio_recording()
             s.recording = false
             s.core.panic()
             s.core.seek_beat(0.0)
@@ -997,7 +1051,38 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
         .ToggleLoop => s.core.project.loop_enabled = !s.core.project.loop_enabled
         .ToggleRecord => {
             s.recording = !s.recording
-            s.status_msg = if s.recording { "Record ARMED — press Space + play MIDI or Keys!" } else { "Record disarmed" }
+            if s.recording {
+                if s.selected_track < s.core.project.tracks.len() {
+                    if s.core.project.tracks[s.selected_track].instrument is .AudioTrack { .. } {
+                        if !s.audio_in_active { s.audio_in_active = requiem_native.audio_in_start(44100u32) }
+                        s.rec_buf_l.clear()
+                        s.rec_buf_r.clear()
+                        s.rec_start_beat = s.core.playhead_beat
+                    }
+                }
+                s.status_msg = "Record ARMED — press Space to capture MIDI, Keys, or Live Audio!"
+            } else {
+                s.finalize_audio_recording()
+                s.status_msg = "Record disarmed"
+            }
+        }
+        .ToggleInputMonitor => {
+            s.input_monitor = !s.input_monitor
+            if s.input_monitor {
+                if !s.audio_in_active { s.audio_in_active = requiem_native.audio_in_start(44100u32) }
+                if s.selected_track < s.core.project.tracks.len() {
+                    if s.core.project.tracks[s.selected_track].instrument is .AudioTrack { .. } {
+                        s.core.project.tracks[s.selected_track].instrument = .AudioTrack { input_monitor: true }
+                    }
+                }
+                s.status_msg = if s.audio_in_active { "Live Audio Input Monitor ON (routed through AudioTrack FX!)" } else { "No audio input device detected" }
+            } else {
+                if !s.recording && s.audio_in_active {
+                    requiem_native.audio_in_stop()
+                    s.audio_in_active = false
+                }
+                s.status_msg = "Live Audio Input Monitor OFF"
+            }
         }
         .ToggleTypingPiano => {
             s.typing_piano = !s.typing_piano
@@ -1390,6 +1475,25 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             s.core.preview_drum(.MetalKick)
             s.status_msg = "Added 18-Piece Metal/VGM Drum Kit (GM 36-53) with Double-Kick groove!"
         }
+        .AddAudioTrack => {
+            s.open_menu = .None
+            s.push_undo()
+            let tr_id = s.core.project.alloc_id()
+            let col = requiem_core.track_palette(s.core.project.tracks.len())
+            s.core.project.tracks.push(requiem_core.Track {
+                id: tr_id,
+                name: "Guitar / Audio",
+                color: col,
+                instrument: .AudioTrack { input_monitor: s.input_monitor },
+                volume: 0.88,
+                fx: requiem_core.TrackFxParams { amp_enabled: true, amp_gain: 0.72, amp_bass: 0.20, amp_mid: -0.22, amp_treble: 0.25, amp_gate: 0.14, amp_cab: true },
+            })
+            s.core.sync_slots()
+            s.track_states.push(.Ready)
+            s.selected_track = s.core.project.tracks.len() - 1u64
+            s.core.active_track_ix = s.selected_track
+            s.status_msg = "Added Live Audio Track (CryptAmp armed) — toggle Mon / REC or Load WAV Clip!"
+        }
         .AddVstTrack => {
             s.open_menu = .None
             s.push_undo()
@@ -1453,7 +1557,7 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                             s.status_msg = "Live VST unavailable: ${params.plugin_name} — browse VST2/VST3 or load .prismkit"
                         }
                     }
-                    .Sampler { .. } => s.show_inspector = true
+                    .Sampler { .. } | .AudioTrack { .. } => s.show_inspector = true
                 }
             }
         }
@@ -1731,6 +1835,56 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 }
             }
         }
+        .ToggleTrackMonitor => {
+            if s.selected_track < s.core.project.tracks.len() {
+                if s.core.project.tracks[s.selected_track].instrument is .AudioTrack { input_monitor } {
+                    let next_m = !input_monitor
+                    s.core.project.tracks[s.selected_track].instrument = .AudioTrack { input_monitor: next_m }
+                    if next_m {
+                        s.input_monitor = true
+                        if !s.audio_in_active { s.audio_in_active = requiem_native.audio_in_start(44100u32) }
+                    }
+                    s.status_msg = if next_m { "Track Live Monitor ON (routed through FX Rack)" } else { "Track Live Monitor OFF" }
+                }
+            }
+        }
+        .LoadAudioClipDialog => {
+            if s.selected_track < s.core.project.tracks.len() {
+                if requiem_native.open_file_dialog(1) is .Some(path) {
+                    let loaded_opt: Option<requiem_dsp.LoadedSample> = try requiem_dsp.load_wav_file(path)
+                    if move loaded_opt is .Some(smp) {
+                        s.push_undo()
+                        let dur_sec = smp.left.len().to_f64() / std.f64.max(smp.sample_rate.to_f64(), 8000.0)
+                        let len_beats = std.f64.max((dur_sec * s.core.project.bpm) / 60.0, 1.0)
+                        let tid = s.core.project.tracks[s.selected_track].id
+                        let sidx = s.core.add_track_audio_sample(tid, move smp)
+                        let start_b = std.f64.floor(s.core.playhead_beat / 4.0) * 4.0
+                        let cid = s.core.project.alloc_id()
+                        s.core.project.tracks[s.selected_track].audio_clip_paths.push(path.clone())
+                        s.core.project.tracks[s.selected_track].audio_clips.push(requiem_core.AudioClip {
+                            id: cid,
+                            sample_idx: sidx,
+                            start_beat: start_b,
+                            length_beats: len_beats,
+                        })
+                        if start_b + len_beats > s.core.project.loop_end_beat {
+                            s.core.project.loop_end_beat = std.f64.ceil((start_b + len_beats) / 4.0) * 4.0
+                        }
+                        s.status_msg = "Loaded Audio Clip: ${requiem_core.file_basename(path)} (${fmt_f1(len_beats.to_f32())} beats)"
+                    }
+                }
+            }
+        }
+        .ClearAudioClips => {
+            if s.selected_track < s.core.project.tracks.len() {
+                s.push_undo()
+                let tid = s.core.project.tracks[s.selected_track].id
+                s.core.project.tracks[s.selected_track].audio_clips.clear()
+                s.core.project.tracks[s.selected_track].audio_clip_paths.clear()
+                s.core.clear_track_audio_samples(tid)
+                s.status_msg = "Cleared audio clips on track"
+            }
+        }
         .BrowseTrackVst => {
             if s.selected_track < s.core.project.tracks.len() {
                 if requiem_native.open_file_dialog(2) is .Some(path) {
@@ -1923,6 +2077,22 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                         s.core.project.tracks[track_idx].clips = move keep
                         if s.selected_clip_id is .Some(sc) && sc == del_id { s.selected_clip_id = .None }
                         s.status_msg = "Deleted Playlist clip"
+                    } else {
+                        // Also allow right-click deleting an AudioClip!
+                        let keep_ac: Vec<requiem_core.AudioClip> = []
+                        let removed_ac = false
+                        for ac in s.core.project.tracks[track_idx].audio_clips {
+                            if !removed_ac && beat >= ac.start_beat && beat <= ac.start_beat + ac.length_beats {
+                                removed_ac = true
+                            } else {
+                                keep_ac.push(ac)
+                            }
+                        }
+                        if removed_ac {
+                            s.push_undo()
+                            s.core.project.tracks[track_idx].audio_clips = move keep_ac
+                            s.status_msg = "Deleted Audio clip"
+                        }
                     }
                 } else if hit_clip is .Some(hi) {
                     // Select this clip, focus its pattern in Piano Roll, and arm drag!
@@ -2483,6 +2653,49 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             }
         }
     }
+}
+
+priv fn DawState.finalize_audio_recording(mut s: DawState) needs { std.sys.Fs, requiem_native.NativeSys } {
+    if s.rec_buf_l.len() < 512u64 || s.selected_track >= s.core.project.tracks.len() {
+        s.rec_buf_l.clear()
+        s.rec_buf_r.clear()
+        return
+    }
+    if !(s.core.project.tracks[s.selected_track].instrument is .AudioTrack { .. }) {
+        s.rec_buf_l.clear()
+        s.rec_buf_r.clear()
+        return
+    }
+    let wav_bytes = requiem_dsp.encode_wav_pcm16(s.rec_buf_l.view_of(), s.rec_buf_r.view_of(), 44100u32)
+    let save_path = "take_${s.rec_take_num}.wav"
+    if requiem_native.env_appdata() is .Some(ad) {
+        let rdir = std.path.join(ad, "RequiemDAW/recordings")
+        let _ = std.sys.Fs.make_dir_all(rdir) catch { _ => () }
+        save_path = std.path.join(rdir, "take_${s.rec_take_num}.wav")
+        let _ = std.sys.Fs.write(save_path, wav_bytes) catch { _ => () }
+    }
+    s.rec_take_num += 1u64
+    let dur_sec = s.rec_buf_l.len().to_f64() / 44100.0
+    let len_beats = std.f64.max((dur_sec * s.core.project.bpm) / 60.0, 0.5)
+    let smp = requiem_dsp.LoadedSample {
+        path: save_path.clone(),
+        sample_rate: 44100.0,
+        left: s.rec_buf_l.clone(),
+        right: s.rec_buf_r.clone(),
+    }
+    s.rec_buf_l.clear()
+    s.rec_buf_r.clear()
+    let tid = s.core.project.tracks[s.selected_track].id
+    let sidx = s.core.add_track_audio_sample(tid, move smp)
+    let cid = s.core.project.alloc_id()
+    s.core.project.tracks[s.selected_track].audio_clip_paths.push(save_path.clone())
+    s.core.project.tracks[s.selected_track].audio_clips.push(requiem_core.AudioClip {
+        id: cid,
+        sample_idx: sidx,
+        start_beat: s.rec_start_beat,
+        length_beats: len_beats,
+    })
+    s.status_msg = "Recorded take: ${requiem_core.file_basename(save_path)} (${fmt_f1(dur_sec.to_f32())}s)"
 }
 
 priv fn DawState.write_rendered_format(

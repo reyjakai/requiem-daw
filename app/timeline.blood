@@ -183,6 +183,45 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
                         })
                     }
                 }
+
+                // Render Real Waveform AudioClips (recorded guitar/vocals or imported WAV stems)!
+                for ac in tr.audio_clips {
+                    let cx = ac.start_beat.to_f32() * zoom - scroll
+                    let cw = std.f32.max(ac.length_beats.to_f32() * zoom, 8.0)
+                    if cx + cw < 0.0 || cx > view_w { continue }
+                    let vis_x = std.f32.max(cx, 0.0)
+                    let vis_w = std.f32.min(cx + cw, view_w) - vis_x
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect { x: vis_x, y: ly + 2.0, w: vis_w, h: lane_h - 4.0 },
+                        fill: ui.Color.srgb(24u8, 66u8, 58u8, if tr.mute { 0.35 } else { 0.85 }),
+                        radius: 3.0,
+                        border_w: 1.0,
+                        border_color: c_emerald(),
+                    })
+                    let num_bars = std.num.clamp((vis_w / 3.0).to_u64(), 4u64, 96u64)
+                    let peaks = s.core.audio_clip_peaks(tr.id, ac.sample_idx, num_bars)
+                    let mid_y = ly + lane_h * 0.5
+                    let max_amp = (lane_h - 8.0) * 0.5
+                    let bar_step = vis_w / num_bars.to_f32()
+                    for bi in 0..peaks.len() {
+                        let bh = std.f32.max(peaks[bi] * max_amp * 2.0, 1.5)
+                        let bx = vis_x + bi.to_f32() * bar_step
+                        let _ = v.paint_rect(ui.PaintRect {
+                            at: ui.Rect { x: bx, y: mid_y - bh * 0.5, w: std.f32.max(bar_step - 1.0, 1.2), h: bh },
+                            fill: ui.Color.srgb(96u8, 232u8, 178u8, 0.85),
+                        })
+                    }
+                    if vis_w > 48.0 {
+                        let aname = if ac.sample_idx < tr.audio_clip_paths.len() {
+                            requiem_core.file_basename(tr.audio_clip_paths[ac.sample_idx])
+                        } else { "Audio Clip" }
+                        let _ = v.paint_text(aname, ui.PaintText {
+                            at: ui.Rect { x: vis_x + 5.0, y: ly + 4.0, w: vis_w - 8.0, h: 13.0 },
+                            color: c_text_pri(),
+                            font: f_micro(),
+                        })
+                    }
+                }
             }
 
             // Bar ruler background (painted last over scrolled lanes so ruler stays pinned!)

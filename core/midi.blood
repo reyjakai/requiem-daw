@@ -398,7 +398,7 @@ pub fn export_midi_bytes(project: Project) -> Vec<u8> {
         let ch: u8 = match tr.instrument {
             .Sampler { .. } => 9u8
             .Vst { params } => if params.is_drum_kit { 9u8 } else { (ti % 15u64).to_u8() }
-            .Synth { .. } => {
+            .Synth { .. } | .AudioTrack { .. } => {
                 let c = (ti % 15u64).to_u8()
                 if c >= 9u8 { c + 1u8 } else { c }
             }
