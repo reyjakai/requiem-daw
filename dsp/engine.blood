@@ -44,8 +44,14 @@ pub struct RenderCore {
     pub master_peak_r: f32 = 0.0
     pub master_lufs: f32 = -60.0
     pub lufs_energy_sq: f32 = 0.0
+    pub scope_samples: Vec<f32>
     pub track_peaks_l: Vec<f32>
     pub track_peaks_r: Vec<f32>
+    m_comp_env: f32 = 0.0
+    m_lo_l: f32 = 0.0
+    m_lo_r: f32 = 0.0
+    m_hi_l: f32 = 0.0
+    m_hi_r: f32 = 0.0
     slots: Vec<TrackSlot>
     preview_sampler: SamplerInstrument
     preview_params: requiem_core.SamplerParams
@@ -61,6 +67,7 @@ pub fn RenderCore.new(sample_rate: f32, move project: requiem_core.Project) -> R
     let core = RenderCore {
         sample_rate,
         project: move project,
+        scope_samples: Vec.filled(64u64, 0.0f32),
         track_peaks_l: Vec.filled(MAX_METER_TRACKS, 0.0f32),
         track_peaks_r: Vec.filled(MAX_METER_TRACKS, 0.0f32),
         slots: [],
@@ -666,14 +673,63 @@ priv fn RenderCore.render_subblock(
 
     c.preview_sampler.render_block(c.preview_params, mut out_l, mut out_r, 0.90, 0.90)
 
-    // Master bus soft-clip limiter + stereo peaks + momentary LUFS estimate
+    // Master Bus Mastering Chain: Tilt/Low-High EQ -> M/S Stereo Width -> Glue Compressor -> True-Peak Ceiling Limiter + Live Scope
     let mv = std.f32.clamp(c.project.master_volume, 0.0, 1.5)
+    let mfx = c.project.master_fx
+    let m_lo_c = std.f32.clamp(2.0 * std.f32.PI * 160.0 / c.sample_rate, 0.004, 0.3)
+    let m_hi_c = std.f32.clamp(2.0 * std.f32.PI * 3600.0 / c.sample_rate, 0.03, 0.7)
+    let m_lo_g = std.f32.exp2(std.f32.clamp(mfx.low_db, -9.0, 9.0) * 0.1660964)
+    let m_hi_g = std.f32.exp2(std.f32.clamp(mfx.high_db, -9.0, 9.0) * 0.1660964)
+    let m_has_eq = std.f32.abs(mfx.low_db) > 0.08 || std.f32.abs(mfx.high_db) > 0.08
+    let m_width = std.f32.clamp(mfx.stereo_width, 0.0, 1.8)
+    let m_glue = std.f32.clamp(mfx.glue_comp, 0.0, 1.0)
+    let m_ceil = std.f32.clamp(std.f32.exp2(std.f32.clamp(mfx.ceiling_db, -6.0, -0.05) * 0.1660964), 0.45, 0.995)
+
     let mpk_l: f32 = 0.0
     let mpk_r: f32 = 0.0
     let sq_sum: f32 = 0.0
     for fi in 0..frames {
-        let l = std.f32.tanh(out_l[fi] * mv * 0.85) * 0.96
-        let r = std.f32.tanh(out_r[fi] * mv * 0.85) * 0.96
+        let l = out_l[fi] * mv
+        let r = out_r[fi] * mv
+
+        // 1. Master Low / High Mastering EQ
+        if m_has_eq {
+            c.m_lo_l += m_lo_c * (l - c.m_lo_l)
+            c.m_lo_r += m_lo_c * (r - c.m_lo_r)
+            c.m_hi_l += m_hi_c * (l - c.m_hi_l)
+            c.m_hi_r += m_hi_c * (r - c.m_hi_r)
+            let hi_l = l - c.m_hi_l
+            let hi_r = r - c.m_hi_r
+            l = l + c.m_lo_l * (m_lo_g - 1.0) + hi_l * (m_hi_g - 1.0)
+            r = r + c.m_lo_r * (m_lo_g - 1.0) + hi_r * (m_hi_g - 1.0)
+        }
+
+        // 2. M/S Stereo Width Imager
+        if std.f32.abs(m_width - 1.0) > 0.01 {
+            let mid = (l + r) * 0.5
+            let side = (l - r) * 0.5 * m_width
+            l = mid + side
+            r = mid - side
+        }
+
+        // 3. SSL-style Master Bus Glue Compressor
+        if m_glue > 0.01 {
+            let pk = std.f32.max(std.f32.abs(l), std.f32.abs(r))
+            let coeff: f32 = if pk > c.m_comp_env { 0.012 } else { 0.0008 }
+            c.m_comp_env += (pk - c.m_comp_env) * coeff
+            let thresh = 0.45 - m_glue * 0.25
+            if c.m_comp_env > thresh {
+                let over = c.m_comp_env - thresh
+                let gr = 1.0 / (1.0 + over * m_glue * 2.8)
+                let makeup = 1.0 + m_glue * 0.32
+                l *= gr * makeup
+                r *= gr * makeup
+            }
+        }
+
+        // 4. True-Peak Soft Ceiling Limiter
+        l = std.f32.tanh(l * 0.88) * m_ceil
+        r = std.f32.tanh(r * 0.88) * m_ceil
         out_l[fi] = l
         out_r[fi] = r
         sq_sum += l * l + r * r
@@ -681,6 +737,15 @@ priv fn RenderCore.render_subblock(
         let ar = std.f32.abs(r)
         if al > mpk_l { mpk_l = al }
         if ar > mpk_r { mpk_r = ar }
+    }
+    // Capture 64-point oscilloscope snapshot for live Header scope
+    let sc_n = c.scope_samples.len()
+    if frames >= sc_n {
+        let step = frames / sc_n
+        for si in 0..sc_n {
+            let ix = si * step
+            c.scope_samples[si] = (out_l[ix] + out_r[ix]) * 0.5
+        }
     }
     c.master_peak_l = std.f32.max(mpk_l, c.master_peak_l * peak_decay)
     c.master_peak_r = std.f32.max(mpk_r, c.master_peak_r * peak_decay)

@@ -44,9 +44,9 @@ test "midi export and import round-trip" {
     assert(std.f64.abs(imp.bpm - 136.0) < 1.0)
 }
 
-test "all 20 drums and 14 presets are registered" {
+test "all 20 drums and 16 presets are registered" {
     assert(BuiltinDrum.all().len() == 20u64)
-    assert(SynthParams.presets().len() == 14u64)
+    assert(SynthParams.presets().len() == 16u64)
     assert(note_name(60u8) == "C4")
     assert(is_in_scale(65u8, 4u8, .Phrygian))
 }
@@ -178,6 +178,25 @@ test "audio track and audio clip json round-trip" {
     assert(dec.tracks[1u64].audio_clip_paths.len() == 1u64)
     if dec.tracks[1u64].instrument is .AudioTrack { input_monitor } {
         assert(input_monitor)
+    } else {
+        assert(false)
+    }
+}
+
+test "master bus fx, stereo double tracker, and 16-bit fm params round-trip cleanly" {
+    let p = Project.boss_battle_metal()
+    p.master_fx = MasterFxParams { glue_comp: 0.60, low_db: 2.0, high_db: 1.5, stereo_width: 1.25, ceiling_db: -0.2 }
+    p.tracks[0u64].fx.double_track = 0.72
+    let fm_s = SynthParams.preset_genesis_slap_bass()
+    assert(fm_s.fm_amount > 0.7)
+    p.tracks[1u64].instrument = .Synth { params: move fm_s }
+    let dec = decode_project_json(encode_project_json(p)) catch { _ => Project.new_empty() }
+    assert(std.f32.abs(dec.master_fx.glue_comp - 0.60) < 0.01)
+    assert(std.f32.abs(dec.master_fx.stereo_width - 1.25) < 0.01)
+    assert(std.f32.abs(dec.tracks[0u64].fx.double_track - 0.72) < 0.01)
+    if dec.tracks[1u64].instrument is .Synth { params } {
+        assert(params.fm_amount > 0.7)
+        assert(std.f32.abs(params.fm_ratio - 2.0) < 0.01)
     } else {
         assert(false)
     }

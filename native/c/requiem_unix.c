@@ -1,9 +1,364 @@
-// RequiemDAW Native Unix/Linux/macOS Bridge (safe fallback when not on Windows)
+// RequiemDAW Native Unix/Linux/macOS Bridge:
+// - Real-time lock-free SPSC stereo ALSA playback & capture via runtime dlopen("libasound.so.2")
+//   (works automatically on ALSA, PipeWire, and PulseAudio with zero link-time libasound dependency)
+// - Native ffmpeg multi-format audio transcoder (MP3 320k, OGG Vorbis + VGM LOOPSTART, FLAC, M4A)
+// - Native zenity file/folder dialogs & xdg-open file manager reveal
+
+#define _POSIX_C_SOURCE 200809L
 #include <stdint.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdatomic.h>
 
+#if defined(__linux__)
+#include <dlfcn.h>
+#include <pthread.h>
+#include <unistd.h>
+#include <sys/wait.h>
+#include <errno.h>
+
+// ============================================================================
+// 1. Dynamic ALSA Playback & Capture (libasound.so.2 via dlopen)
+// ============================================================================
+
+typedef struct _snd_pcm snd_pcm_t;
+typedef long snd_pcm_sframes_t;
+typedef unsigned long snd_pcm_uframes_t;
+
+#define SND_PCM_STREAM_PLAYBACK 0
+#define SND_PCM_STREAM_CAPTURE  1
+#define SND_PCM_FORMAT_S16_LE   2
+#define SND_PCM_ACCESS_RW_INTERLEAVED 3
+
+typedef int (*fn_pcm_open)(snd_pcm_t **, const char *, int, int);
+typedef int (*fn_pcm_close)(snd_pcm_t *);
+typedef int (*fn_pcm_set_params)(snd_pcm_t *, int, int, unsigned int, unsigned int, int, unsigned int);
+typedef snd_pcm_sframes_t (*fn_pcm_writei)(snd_pcm_t *, const void *, snd_pcm_uframes_t);
+typedef snd_pcm_sframes_t (*fn_pcm_readi)(snd_pcm_t *, void *, snd_pcm_uframes_t);
+typedef int (*fn_pcm_recover)(snd_pcm_t *, int, int);
+typedef int (*fn_pcm_drop)(snd_pcm_t *);
+
+static void *g_alsa_dl = NULL;
+static fn_pcm_open       p_pcm_open = NULL;
+static fn_pcm_close      p_pcm_close = NULL;
+static fn_pcm_set_params p_pcm_set_params = NULL;
+static fn_pcm_writei     p_pcm_writei = NULL;
+static fn_pcm_readi      p_pcm_readi = NULL;
+static fn_pcm_recover    p_pcm_recover = NULL;
+static fn_pcm_drop       p_pcm_drop = NULL;
+
+static int load_alsa(void) {
+    if (g_alsa_dl) return p_pcm_open != NULL;
+    g_alsa_dl = dlopen("libasound.so.2", RTLD_LAZY);
+    if (!g_alsa_dl) g_alsa_dl = dlopen("libasound.so", RTLD_LAZY);
+    if (!g_alsa_dl) return 0;
+    p_pcm_open       = (fn_pcm_open)dlsym(g_alsa_dl, "snd_pcm_open");
+    p_pcm_close      = (fn_pcm_close)dlsym(g_alsa_dl, "snd_pcm_close");
+    p_pcm_set_params = (fn_pcm_set_params)dlsym(g_alsa_dl, "snd_pcm_set_params");
+    p_pcm_writei     = (fn_pcm_writei)dlsym(g_alsa_dl, "snd_pcm_writei");
+    p_pcm_readi      = (fn_pcm_readi)dlsym(g_alsa_dl, "snd_pcm_readi");
+    p_pcm_recover    = (fn_pcm_recover)dlsym(g_alsa_dl, "snd_pcm_recover");
+    p_pcm_drop       = (fn_pcm_drop)dlsym(g_alsa_dl, "snd_pcm_drop");
+    return (p_pcm_open && p_pcm_close && p_pcm_set_params && p_pcm_writei && p_pcm_recover);
+}
+
+#define REQ_RING_CAP   32768u
+#define REQ_RING_MASK  (REQ_RING_CAP - 1u)
+#define REQ_BLK_FRAMES 512u
+
+static float g_out_l[REQ_RING_CAP];
+static float g_out_r[REQ_RING_CAP];
+static _Atomic uint32_t g_out_w = 0;
+static _Atomic uint32_t g_out_r_idx = 0;
+static _Atomic int      g_out_run = 0;
+static _Atomic uint32_t g_underruns = 0;
+static pthread_t g_out_thr;
+static uint32_t  g_out_sr = 44100u;
+
+static inline int16_t f32_to_i16(float x) {
+    if (x > 1.0f) x = 1.0f;
+    else if (x < -1.0f) x = -1.0f;
+    return (int16_t)(x * 32767.0f);
+}
+
+static void *alsa_out_thread(void *arg) {
+    (void)arg;
+    snd_pcm_t *pcm = NULL;
+    if (p_pcm_open(&pcm, "default", SND_PCM_STREAM_PLAYBACK, 0) < 0 || !pcm) {
+        atomic_store(&g_out_run, 0);
+        return NULL;
+    }
+    if (p_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, 2, g_out_sr, 1, 25000) < 0) {
+        p_pcm_close(pcm);
+        atomic_store(&g_out_run, 0);
+        return NULL;
+    }
+
+    int16_t buf[REQ_BLK_FRAMES * 2u];
+    while (atomic_load(&g_out_run) != 0) {
+        uint32_t r = atomic_load(&g_out_r_idx);
+        uint32_t w = atomic_load(&g_out_w);
+        uint32_t avail = w - r;
+        if (avail > REQ_RING_CAP) avail = 0;
+        uint32_t n = avail < REQ_BLK_FRAMES ? avail : REQ_BLK_FRAMES;
+        if (n < REQ_BLK_FRAMES && n > 0) atomic_fetch_add(&g_underruns, 1u);
+
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t idx = (r + i) & REQ_RING_MASK;
+            buf[i * 2u]      = f32_to_i16(g_out_l[idx]);
+            buf[i * 2u + 1u] = f32_to_i16(g_out_r[idx]);
+        }
+        for (uint32_t i = n; i < REQ_BLK_FRAMES; i++) {
+            buf[i * 2u] = 0;
+            buf[i * 2u + 1u] = 0;
+        }
+        if (n > 0) atomic_store(&g_out_r_idx, r + n);
+
+        snd_pcm_sframes_t written = p_pcm_writei(pcm, buf, REQ_BLK_FRAMES);
+        if (written < 0) {
+            p_pcm_recover(pcm, (int)written, 1);
+        }
+    }
+    if (p_pcm_drop) p_pcm_drop(pcm);
+    p_pcm_close(pcm);
+    return NULL;
+}
+
+int32_t req_audio_start(uint32_t sample_rate) {
+    if (atomic_load(&g_out_run) != 0) return 1;
+    if (!load_alsa()) return 0;
+    g_out_sr = sample_rate > 8000u ? sample_rate : 44100u;
+    atomic_store(&g_out_r_idx, 0u);
+    atomic_store(&g_out_w, 0u);
+    atomic_store(&g_out_run, 1);
+    if (pthread_create(&g_out_thr, NULL, alsa_out_thread, NULL) != 0) {
+        atomic_store(&g_out_run, 0);
+        return 0;
+    }
+    return 1;
+}
+
+void req_audio_stop(void) {
+    if (atomic_load(&g_out_run) == 0) return;
+    atomic_store(&g_out_run, 0);
+    pthread_join(g_out_thr, NULL);
+}
+
+uint32_t req_audio_queued_frames(void) {
+    uint32_t r = atomic_load(&g_out_r_idx);
+    uint32_t w = atomic_load(&g_out_w);
+    uint32_t q = w - r;
+    return q > REQ_RING_CAP ? 0u : q;
+}
+
+uint32_t req_audio_push(const float *left, size_t left_len, const float *right, size_t right_len) {
+    uint32_t n = (uint32_t)(left_len < right_len ? left_len : right_len);
+    if (n == 0 || !left || !right) return 0;
+    uint32_t r = atomic_load(&g_out_r_idx);
+    uint32_t w = atomic_load(&g_out_w);
+    uint32_t used = w - r;
+    if (used >= REQ_RING_CAP) return 0;
+    uint32_t free_sp = REQ_RING_CAP - used - 1u;
+    if (n > free_sp) n = free_sp;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t idx = (w + i) & REQ_RING_MASK;
+        g_out_l[idx] = left[i];
+        g_out_r[idx] = right[i];
+    }
+    atomic_store(&g_out_w, w + n);
+    return n;
+}
+
+void req_audio_flush(void) {
+    uint32_t w = atomic_load(&g_out_w);
+    atomic_store(&g_out_r_idx, w);
+}
+
+uint32_t req_audio_underruns(void) {
+    return atomic_load(&g_underruns);
+}
+
+// Live ALSA Capture (for guitar/vocal input monitoring & recording on Linux)
+static float g_in_l[REQ_RING_CAP];
+static float g_in_r[REQ_RING_CAP];
+static _Atomic uint32_t g_in_w = 0;
+static _Atomic uint32_t g_in_r = 0;
+static _Atomic int      g_in_run = 0;
+static pthread_t g_in_thr;
+static uint32_t  g_in_sr = 44100u;
+
+static void *alsa_in_thread(void *arg) {
+    (void)arg;
+    snd_pcm_t *pcm = NULL;
+    if (!p_pcm_readi || p_pcm_open(&pcm, "default", SND_PCM_STREAM_CAPTURE, 0) < 0 || !pcm) {
+        atomic_store(&g_in_run, 0);
+        return NULL;
+    }
+    unsigned int ch = 2;
+    if (p_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, 2, g_in_sr, 1, 25000) < 0) {
+        ch = 1;
+        if (p_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, 1, g_in_sr, 1, 25000) < 0) {
+            p_pcm_close(pcm);
+            atomic_store(&g_in_run, 0);
+            return NULL;
+        }
+    }
+    int16_t buf[REQ_BLK_FRAMES * 2u];
+    while (atomic_load(&g_in_run) != 0) {
+        snd_pcm_sframes_t got = p_pcm_readi(pcm, buf, REQ_BLK_FRAMES);
+        if (got < 0) {
+            p_pcm_recover(pcm, (int)got, 1);
+            continue;
+        }
+        if (got == 0) continue;
+        uint32_t r = atomic_load(&g_in_r);
+        uint32_t w = atomic_load(&g_in_w);
+        uint32_t used = w - r;
+        if (used >= REQ_RING_CAP) continue;
+        uint32_t free_sp = REQ_RING_CAP - used - 1u;
+        uint32_t n = (uint32_t)got < free_sp ? (uint32_t)got : free_sp;
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t idx = (w + i) & REQ_RING_MASK;
+            float fl = (float)buf[i * ch] / 32768.0f;
+            float fr = (ch > 1u) ? ((float)buf[i * ch + 1u] / 32768.0f) : fl;
+            g_in_l[idx] = fl;
+            g_in_r[idx] = fr;
+        }
+        atomic_store(&g_in_w, w + n);
+    }
+    if (p_pcm_drop) p_pcm_drop(pcm);
+    p_pcm_close(pcm);
+    return NULL;
+}
+
+int32_t req_audio_in_start(uint32_t sample_rate) {
+    if (atomic_load(&g_in_run) != 0) return 1;
+    if (!load_alsa() || !p_pcm_readi) return 0;
+    g_in_sr = sample_rate > 8000u ? sample_rate : 44100u;
+    atomic_store(&g_in_r, 0u);
+    atomic_store(&g_in_w, 0u);
+    atomic_store(&g_in_run, 1);
+    if (pthread_create(&g_in_thr, NULL, alsa_in_thread, NULL) != 0) {
+        atomic_store(&g_in_run, 0);
+        return 0;
+    }
+    return 1;
+}
+
+void req_audio_in_stop(void) {
+    if (atomic_load(&g_in_run) == 0) return;
+    atomic_store(&g_in_run, 0);
+    pthread_join(g_in_thr, NULL);
+}
+
+uint32_t req_audio_in_pop(float *out_l, size_t l_len, float *out_r, size_t r_len) {
+    uint32_t cap = (uint32_t)(l_len < r_len ? l_len : r_len);
+    if (cap == 0 || !out_l || !out_r) return 0;
+    uint32_t r = atomic_load(&g_in_r);
+    uint32_t w = atomic_load(&g_in_w);
+    uint32_t avail = w - r;
+    if (avail == 0 || avail > REQ_RING_CAP) return 0;
+    uint32_t n = avail < cap ? avail : cap;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t idx = (r + i) & REQ_RING_MASK;
+        out_l[i] = g_in_l[idx];
+        out_r[i] = g_in_r[idx];
+    }
+    atomic_store(&g_in_r, r + n);
+    return n;
+}
+
+// ============================================================================
+// 2. Native Linux ffmpeg Transcode, zenity Dialogs & xdg-open
+// ============================================================================
+
+static int32_t run_cmd_capture(const char *cmd, uint8_t *out, size_t out_cap) {
+    if (!cmd || !out || out_cap == 0) return 0;
+    FILE *fp = popen(cmd, "r");
+    if (!fp) return 0;
+    size_t n = fread(out, 1, out_cap - 1, fp);
+    int rc = pclose(fp);
+    if (rc != 0 || n == 0) return 0;
+    while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r')) n--;
+    out[n] = '\0';
+    return (int32_t)n;
+}
+
+int32_t req_dialog_file(int32_t is_save, int32_t filter_kind, uint8_t *out, size_t out_cap) {
+    (void)filter_kind;
+    const char *cmd = is_save
+        ? "zenity --file-selection --save --confirm-overwrite 2>/dev/null"
+        : "zenity --file-selection 2>/dev/null";
+    return run_cmd_capture(cmd, out, out_cap);
+}
+
+int32_t req_dialog_folder(uint8_t *out, size_t out_cap) {
+    return run_cmd_capture("zenity --file-selection --directory 2>/dev/null", out, out_cap);
+}
+
+int32_t req_reveal_in_explorer(const uint8_t *path_utf8, size_t path_len) {
+    if (!path_utf8 || path_len == 0 || path_len > 900) return 0;
+    char p[1024];
+    memcpy(p, path_utf8, path_len);
+    p[path_len] = '\0';
+    pid_t pid = fork();
+    if (pid == 0) {
+        execlp("xdg-open", "xdg-open", p, (char *)NULL);
+        _exit(127);
+    }
+    return pid > 0 ? 1 : 0;
+}
+
+int32_t req_transcode_audio(
+    const uint8_t *iw, size_t il,
+    const uint8_t *op, size_t ol,
+    int32_t fk, uint32_t sr, uint32_t ls, uint32_t ll
+) {
+    if (!iw || il == 0 || !op || ol == 0 || il > 900 || ol > 900) return 0;
+    char in_p[1024], out_p[1024], sr_s[32], ls_m[64], ll_m[64];
+    memcpy(in_p, iw, il); in_p[il] = '\0';
+    memcpy(out_p, op, ol); out_p[ol] = '\0';
+    snprintf(sr_s, sizeof(sr_s), "%u", sr > 0 ? sr : 44100u);
+    snprintf(ls_m, sizeof(ls_m), "LOOPSTART=%u", ls);
+    snprintf(ll_m, sizeof(ll_m), "LOOPLENGTH=%u", ll);
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        const char *argv[24];
+        int k = 0;
+        argv[k++] = "ffmpeg";
+        argv[k++] = "-y";
+        argv[k++] = "-v";
+        argv[k++] = "error";
+        argv[k++] = "-i";
+        argv[k++] = in_p;
+        argv[k++] = "-ar";
+        argv[k++] = sr_s;
+        if (ll > 0 && (fk == 1 || fk == 2)) {
+            argv[k++] = "-metadata";
+            argv[k++] = ls_m;
+            argv[k++] = "-metadata";
+            argv[k++] = ll_m;
+        }
+        if (fk == 1) { argv[k++] = "-c:a"; argv[k++] = "libvorbis"; argv[k++] = "-q:a"; argv[k++] = "7"; }
+        else if (fk == 2) { argv[k++] = "-c:a"; argv[k++] = "flac"; argv[k++] = "-compression_level"; argv[k++] = "8"; }
+        else if (fk == 3) { argv[k++] = "-c:a"; argv[k++] = "aac"; argv[k++] = "-b:a"; argv[k++] = "256k"; }
+        else { argv[k++] = "-c:a"; argv[k++] = "libmp3lame"; argv[k++] = "-b:a"; argv[k++] = "320k"; }
+        argv[k++] = out_p;
+        argv[k++] = NULL;
+        execvp("ffmpeg", (char *const *)argv);
+        _exit(127);
+    }
+    if (pid < 0) return 0;
+    int status = 0;
+    waitpid(pid, &status, 0);
+    return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 1 : 0;
+}
+
+#else
+// Non-Linux Unix / macOS safe stubs
 int32_t req_audio_start(uint32_t sample_rate) { (void)sample_rate; return 0; }
 void req_audio_stop(void) {}
 uint32_t req_audio_queued_frames(void) { return 0; }
@@ -23,47 +378,41 @@ int32_t req_dialog_file(int32_t is_save, int32_t filter_kind, uint8_t *out, size
     (void)is_save; (void)filter_kind; (void)out; (void)out_cap;
     return 0;
 }
-int32_t req_dialog_folder(uint8_t *out, size_t out_cap) {
-    (void)out; (void)out_cap;
+int32_t req_dialog_folder(uint8_t *out, size_t out_cap) { (void)out; (void)out_cap; return 0; }
+int32_t req_reveal_in_explorer(const uint8_t *path_utf8, size_t path_len) { (void)path_utf8; (void)path_len; return 0; }
+int32_t req_transcode_audio(const uint8_t *iw, size_t il, const uint8_t *op, size_t ol, int32_t fk, uint32_t sr, uint32_t ls, uint32_t ll) {
+    (void)iw;(void)il;(void)op;(void)ol;(void)fk;(void)sr;(void)ls;(void)ll;
     return 0;
 }
-int32_t req_vst_open_editor(const uint8_t *path_utf8, size_t path_len, const uint8_t *title_utf8, size_t title_len) {
-    (void)path_utf8; (void)path_len; (void)title_utf8; (void)title_len;
-    return 0;
-}
+#endif
+
+// ============================================================================
+// 3. Shared Cross-Platform Helpers & Stubs
+// ============================================================================
+
 int32_t req_get_env_path(int32_t kind, uint8_t *out, size_t out_cap) {
     const char *v = getenv(kind == 0 ? "XDG_CONFIG_HOME" : "HOME");
+    if (!v && kind == 0) v = getenv("HOME");
     if (!v || !out || out_cap == 0) return 0;
     size_t len = strlen(v);
     if (len >= out_cap) return 0;
     memcpy(out, v, len);
     return (int32_t)len;
 }
-int32_t req_vst_probe(const uint8_t *path_utf8, size_t path_len) {
-    (void)path_utf8; (void)path_len;
+
+int32_t req_vst_open_editor(const uint8_t *path_utf8, size_t path_len, const uint8_t *title_utf8, size_t title_len) {
+    (void)path_utf8; (void)path_len; (void)title_utf8; (void)title_len;
     return 0;
 }
-int32_t req_reveal_in_explorer(const uint8_t *path_utf8, size_t path_len) {
-    (void)path_utf8; (void)path_len;
-    return 0;
-}
-int32_t req_poll_right_click(float *out_xy, size_t out_len) {
-    (void)out_xy; (void)out_len;
-    return 0;
-}
+int32_t req_vst_probe(const uint8_t *path_utf8, size_t path_len) { (void)path_utf8; (void)path_len; return 0; }
+int32_t req_poll_right_click(float *out_xy, size_t out_len) { (void)out_xy; (void)out_len; return 0; }
 int32_t req_midi_start(void) { return 0; }
 void req_midi_stop(void) {}
 uint32_t req_midi_poll(void) { return 0; }
-int32_t req_poll_middle_drag(float *out_vals, size_t out_len) {
-    (void)out_vals; (void)out_len;
-    return 0;
-}
+int32_t req_poll_middle_drag(float *out_vals, size_t out_len) { (void)out_vals; (void)out_len; return 0; }
 void req_maximize_window(void) {}
 int32_t req_is_maximized(void) { return 0; }
-int32_t req_poll_wheel(float *out_vals, size_t out_len) {
-    (void)out_vals; (void)out_len;
-    return 0;
-}
+int32_t req_poll_wheel(float *out_vals, size_t out_len) { (void)out_vals; (void)out_len; return 0; }
 int32_t req_vst_create(const uint8_t *p, size_t pl, const uint8_t *s, size_t sl) { (void)p;(void)pl;(void)s;(void)sl; return 0; }
 int32_t req_vst_status(int32_t h) { (void)h; return 0; }
 void req_vst_destroy(int32_t h) { (void)h; }
@@ -72,9 +421,5 @@ void req_vst_midi(int32_t h, uint32_t st, uint32_t d1, uint32_t d2) { (void)h;(v
 int32_t req_vst_show_gui(int32_t h, const uint8_t *t, size_t tl) { (void)h;(void)t;(void)tl; return 0; }
 int32_t req_vst_process(int32_t h, double bpm, double beat, int32_t playing, float *l, size_t ll, float *r, size_t rl) {
     (void)h;(void)bpm;(void)beat;(void)playing;(void)l;(void)ll;(void)r;(void)rl;
-    return 0;
-}
-int32_t req_transcode_audio(const uint8_t *iw, size_t il, const uint8_t *op, size_t ol, int32_t fk, uint32_t sr, uint32_t ls, uint32_t ll) {
-    (void)iw;(void)il;(void)op;(void)ol;(void)fk;(void)sr;(void)ls;(void)ll;
     return 0;
 }

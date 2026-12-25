@@ -1,0 +1,100 @@
+name: Release RequiemDAW
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows x86_64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood Toolchain
+        shell: pwsh
+        run: |
+          $tag = "v0.0.22"
+          $url = "https://github.com/anomalyco/blood/releases/download/$tag/blood-$tag-x86_64-pc-windows-msvc.zip"
+          Invoke-WebRequest -Uri $url -OutFile blood.zip
+          Expand-Archive -Path blood.zip -DestinationPath "$env:RUNNER_TEMP\blood" -Force
+          "$env:RUNNER_TEMP\blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Check, Test & Build RequiemDAW
+        shell: pwsh
+        run: |
+          blood check
+          blood test
+          blood build requiem_app.main -o requiem.exe
+
+      - name: Package Windows Release Zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist\assets | Out-Null
+          Copy-Item requiem.exe dist\
+          Copy-Item README.md dist\
+          Copy-Item assets\* dist\assets\ -Recurse
+          Compress-Archive -Path dist\* -DestinationPath RequiemDAW-windows-x86_64.zip -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RequiemDAW-windows-x86_64
+          path: RequiemDAW-windows-x86_64.zip
+
+  build-linux:
+    name: Build Linux x86_64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install System Dependencies & Blood Toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld libasound2-dev libx11-dev libvulkan-dev
+          TAG="v0.0.22"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/${TAG}/blood-${TAG}-x86_64-unknown-linux-gnu.tar.gz" -o blood.tar.gz
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf blood.tar.gz -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check, Test & Build RequiemDAW
+        run: |
+          blood check
+          blood test
+          blood build requiem_app.main -o requiem
+
+      - name: Package Linux Release Tarball
+        run: |
+          mkdir -p dist/assets
+          cp requiem README.md dist/
+          cp -r assets/* dist/assets/
+          tar -czf RequiemDAW-linux-x86_64.tar.gz -C dist .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RequiemDAW-linux-x86_64
+          path: RequiemDAW-linux-x86_64.tar.gz
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/RequiemDAW-windows-x86_64.zip
+            artifacts/RequiemDAW-linux-x86_64.tar.gz
+          generate_release_notes: true
