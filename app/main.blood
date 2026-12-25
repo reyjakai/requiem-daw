@@ -180,6 +180,173 @@ pub fn main() -> u8 {
                 let _ = std.sys.Stdio.write_out(std.bytes.of_str("Live VST OK! peak=${fmt_f2(pk)} -> ${out_path}\n").view_of()) catch { _ => () }
                 return 0u8
             }
+            if args[i] == "--render-drum-demo" && i + 3u64 < args.len() {
+                let src = args[i + 1u64]
+                let style = args[i + 2u64]
+                let out_path = args[i + 3u64]
+                let is_death = style == "death"
+                let bpm: f64 = if is_death { 210.0 } else { 185.0 }
+                let p = requiem_core.Project {
+                    name: if is_death { "Death Metal Drum Showcase" } else { "Power Metal Drum Showcase" },
+                    bpm,
+                    loop_enabled: false,
+                    loop_end_beat: 32.0,
+                    master_volume: 1.05,
+                    master_fx: requiem_core.MasterFxParams { glue_comp: 0.50, low_db: 1.8, high_db: 1.4, stereo_width: 1.15, ceiling_db: -0.2 },
+                }
+                let pid = p.alloc_id()
+                let pat = requiem_core.Pattern.new(pid, "Metal Drums", 32.0)
+                if is_death {
+                    // 210 BPM Death Metal: Bars 1-2 Blast Beat, Bars 3-4 Triggered Double-Kick, Bars 5-6 Breakdown, Bars 7-8 Blast + Tom Fill!
+                    for bar in 0..8u64 {
+                        let bb = bar.to_f64() * 4.0
+                        if bar == 0u64 || bar == 1u64 || bar == 6u64 {
+                            // Classic Death Metal 16th Blast Beat (alternating Kick 36 + Snare 38 + Ride/Crash 51/49)
+                            for s in 0..16u64 {
+                                let b = bb + s.to_f64() * 0.25
+                                let k = p.alloc_id()
+                                pat.notes.push(requiem_core.Note { id: k, pitch: 36u8, start_beat: b, duration_beats: 0.18, velocity: if s % 2u64 == 0u64 { 0.98 } else { 0.90 } })
+                                if s % 2u64 == 1u64 {
+                                    let sn = p.alloc_id()
+                                    pat.notes.push(requiem_core.Note { id: sn, pitch: 38u8, start_beat: b, duration_beats: 0.18, velocity: 0.96 })
+                                } else {
+                                    let cy = p.alloc_id()
+                                    let cp: u8 = if s == 0u64 { 49u8 } else if bar == 6u64 { 52u8 } else { 51u8 }
+                                    pat.notes.push(requiem_core.Note { id: cy, pitch: cp, start_beat: b, duration_beats: 0.22, velocity: if s == 0u64 { 0.92 } else { 0.80 } })
+                                }
+                            }
+                        } else if bar == 2u64 || bar == 3u64 {
+                            // Relentless 210 BPM Double-Bass + Driving Snare on 2&4 + Open Hat / Crash
+                            for s in 0..16u64 {
+                                let k = p.alloc_id()
+                                pat.notes.push(requiem_core.Note { id: k, pitch: 36u8, start_beat: bb + s.to_f64() * 0.25, duration_beats: 0.18, velocity: if s % 2u64 == 0u64 { 0.97 } else { 0.88 } })
+                            }
+                            let s1 = p.alloc_id()
+                            let s2 = p.alloc_id()
+                            pat.notes.push(requiem_core.Note { id: s1, pitch: 38u8, start_beat: bb + 1.0, duration_beats: 0.25, velocity: 1.0 })
+                            pat.notes.push(requiem_core.Note { id: s2, pitch: 38u8, start_beat: bb + 3.0, duration_beats: 0.25, velocity: 1.0 })
+                            let c0 = p.alloc_id()
+                            pat.notes.push(requiem_core.Note { id: c0, pitch: if bar == 2u64 { 49u8 } else { 52u8 }, start_beat: bb, duration_beats: 0.5, velocity: 0.92 })
+                            for h in 1..8u64 {
+                                let hi = p.alloc_id()
+                                pat.notes.push(requiem_core.Note { id: hi, pitch: 46u8, start_beat: bb + h.to_f64() * 0.5, duration_beats: 0.35, velocity: 0.78 })
+                            }
+                        } else if bar == 4u64 || bar == 5u64 {
+                            // Brutal Half-Time Deathcore Breakdown (syncopated kick + China on every quarter + Snare on beat 3!)
+                            let kicks: [f64] = [0.0, 0.5, 0.75, 1.5, 2.25, 2.5, 3.25, 3.75]
+                            for ko in kicks {
+                                let k = p.alloc_id()
+                                pat.notes.push(requiem_core.Note { id: k, pitch: 36u8, start_beat: bb + ko, duration_beats: 0.20, velocity: 0.98 })
+                            }
+                            for q in 0..4u64 {
+                                let ch = p.alloc_id()
+                                pat.notes.push(requiem_core.Note { id: ch, pitch: 52u8, start_beat: bb + q.to_f64(), duration_beats: 0.5, velocity: if q == 0u64 { 0.95 } else { 0.82 } })
+                            }
+                            let sn = p.alloc_id()
+                            pat.notes.push(requiem_core.Note { id: sn, pitch: 38u8, start_beat: bb + 2.0, duration_beats: 0.30, velocity: 1.0 })
+                        } else {
+                            // Bar 8: Crushing Descending Death Metal Tom Roll into Slam Crash!
+                            let fill = [38u8, 38u8, 45u8, 45u8, 45u8, 43u8, 43u8, 43u8, 41u8, 41u8, 41u8, 36u8, 36u8, 38u8, 36u8, 49u8]
+                            for s in 0..16u64 {
+                                let n = p.alloc_id()
+                                pat.notes.push(requiem_core.Note { id: n, pitch: fill[s], start_beat: bb + s.to_f64() * 0.25, duration_beats: 0.22, velocity: 0.92 })
+                            }
+                            let fk = p.alloc_id()
+                            pat.notes.push(requiem_core.Note { id: fk, pitch: 36u8, start_beat: bb + 3.75, duration_beats: 0.25, velocity: 1.0 })
+                        }
+                    }
+                } else {
+                    // 185 BPM Power Metal (DragonForce / Stratovarius / Helloween):
+                    // Galloping 16th double-kick + soaring backbeat snare + driving hats/ride + epic tom fills!
+                    for bar in 0..8u64 {
+                        let bb = bar.to_f64() * 4.0
+                        if bar < 7u64 {
+                            for s in 0..16u64 {
+                                let k = p.alloc_id()
+                                let accent: f32 = if s % 4u64 == 0u64 { 0.98 } else if s % 2u64 == 0u64 { 0.90 } else { 0.82 }
+                                pat.notes.push(requiem_core.Note { id: k, pitch: 36u8, start_beat: bb + s.to_f64() * 0.25, duration_beats: 0.18, velocity: accent })
+                            }
+                            let s1 = p.alloc_id()
+                            let s2 = p.alloc_id()
+                            pat.notes.push(requiem_core.Note { id: s1, pitch: 38u8, start_beat: bb + 1.0, duration_beats: 0.25, velocity: 0.98 })
+                            pat.notes.push(requiem_core.Note { id: s2, pitch: 38u8, start_beat: bb + 3.0, duration_beats: 0.25, velocity: 1.0 })
+                            if bar == 3u64 {
+                                // Mid-phrase snare flam & tom turnaround!
+                                let t1 = p.alloc_id()
+                                let t2 = p.alloc_id()
+                                pat.notes.push(requiem_core.Note { id: t1, pitch: 45u8, start_beat: bb + 3.5, duration_beats: 0.20, velocity: 0.92 })
+                                pat.notes.push(requiem_core.Note { id: t2, pitch: 43u8, start_beat: bb + 3.75, duration_beats: 0.20, velocity: 0.94 })
+                            }
+                            if bar % 2u64 == 0u64 {
+                                let cr = p.alloc_id()
+                                pat.notes.push(requiem_core.Note { id: cr, pitch: 49u8, start_beat: bb, duration_beats: 0.6, velocity: 0.94 })
+                            }
+                            for h in 0..8u64 {
+                                if bar % 2u64 == 0u64 && h == 0u64 { continue }
+                                let hp: u8 = if bar >= 4u64 { 51u8 } else if h % 2u64 == 0u64 { 42u8 } else { 46u8 }
+                                let hi = p.alloc_id()
+                                pat.notes.push(requiem_core.Note { id: hi, pitch: hp, start_beat: bb + h.to_f64() * 0.5, duration_beats: 0.25, velocity: if h % 2u64 == 0u64 { 0.84 } else { 0.72 } })
+                            }
+                        } else {
+                            // Bar 8: Classic Power Metal Epic Cascading Tom Roll -> Big Double-Crash Finale!
+                            let pfill = [38u8, 45u8, 45u8, 36u8, 43u8, 43u8, 36u8, 41u8, 41u8, 36u8, 36u8, 38u8, 38u8, 36u8, 38u8, 49u8]
+                            for s in 0..16u64 {
+                                let n = p.alloc_id()
+                                pat.notes.push(requiem_core.Note { id: n, pitch: pfill[s], start_beat: bb + s.to_f64() * 0.25, duration_beats: 0.22, velocity: 0.94 })
+                            }
+                            let fk = p.alloc_id()
+                            let fc = p.alloc_id()
+                            pat.notes.push(requiem_core.Note { id: fk, pitch: 36u8, start_beat: bb + 3.75, duration_beats: 0.25, velocity: 1.0 })
+                            pat.notes.push(requiem_core.Note { id: fc, pitch: 52u8, start_beat: bb + 3.75, duration_beats: 0.6, velocity: 0.95 })
+                        }
+                    }
+                }
+                p.patterns.push(move pat)
+                let cid = p.alloc_id()
+                let tid = p.alloc_id()
+                let is_builtin = src == "builtin"
+                let inst = if is_builtin {
+                    requiem_core.Instrument.Sampler { params: requiem_core.SamplerParams.drum_kit() }
+                } else {
+                    requiem_core.Instrument.Vst { params: requiem_core.VstPluginParams { plugin_name: requiem_core.file_basename(src), plugin_path: src.clone(), is_drum_kit: true } }
+                }
+                p.tracks.push(requiem_core.Track {
+                    id: tid,
+                    name: "Metal Drums",
+                    color: requiem_core.track_palette(0u64),
+                    instrument: move inst,
+                    volume: if is_builtin { 0.95 } else { 1.25 },
+                    fx: requiem_core.TrackFxParams { drum_fx_enabled: true, drum_punch: 0.65, drum_smash: 0.45, drum_room: 0.16, eq_low_db: 2.0, eq_high_db: 2.0 },
+                    clips: [requiem_core.PlaylistClip { id: cid, pattern_id: pid, start_beat: 0.0, length_beats: 32.0 }],
+                })
+                let core = requiem_dsp.RenderCore.new(44100.0, move p)
+                if !is_builtin {
+                    if src.ends_with(".prismkit") || src.ends_with(".requiemkit") {
+                        let kopt: Option<requiem_core.RequiemKit> = try requiem_core.load_kit_file(src)
+                        if move kopt is .Some(kit) { core.set_track_kit(tid, .Some(move kit)) } else { return 2u8 }
+                    } else {
+                        let empty: Vec<u8> = []
+                        let vh = requiem_native.vst_create(src, empty.view_of())
+                        if vh <= 0 { return 2u8 }
+                        let vst_st: i32 = 1
+                        let wi: u64 = 0u64
+                        while vst_st == 1 && wi < 800u64 {
+                            std.time.sleep(std.time.millis(10))
+                            vst_st = requiem_native.vst_status(vh)
+                            wi += 1u64
+                        }
+                        if vst_st != 2 { return 3u8 }
+                        std.time.sleep(std.time.millis(1500))
+                        core.set_track_vst_handle(tid, vh)
+                    }
+                }
+                defer requiem_native.vst_destroy_all()
+                let rendered = core.render_offline_stereo(30.0, false)
+                let wav = requiem_dsp.encode_wav_pcm16(rendered.0.view_of(), rendered.1.view_of(), 44100u32)
+                let _ = std.sys.Fs.write(out_path, wav) catch { _ => return 4u8 }
+                let _ = std.sys.Stdio.write_out(std.bytes.of_str("Rendered drum demo (${style}, ${src}) -> ${out_path}\n").view_of()) catch { _ => () }
+                return 0u8
+            }
         }
 
         let state = DawState.init()
