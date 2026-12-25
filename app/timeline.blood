@@ -644,16 +644,6 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                             }
                         }
                         .Up { .. } => .Send(.PrPointerUp)
-                        .Wheel { dx, dy, .. } => {
-                            if ev.mods.ctrl {
-                                let fac: f32 = if dy < 0.0 { 1.15 } else { 0.87 }
-                                .Send(.PrZoomX { factor: fac })
-                            } else if ev.mods.shift {
-                                .Send(.PrScroll { dx: dy * 2.2, dy: 0.0 })
-                            } else {
-                                .Send(.PrScroll { dx: dx * 2.0, dy: dy * 1.8 })
-                            }
-                        }
                         _ => .Pass
                     }
                 }

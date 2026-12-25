@@ -50,3 +50,7 @@ int32_t req_poll_middle_drag(float *out_vals, size_t out_len) {
 }
 void req_maximize_window(void) {}
 int32_t req_is_maximized(void) { return 0; }
+int32_t req_poll_wheel(float *out_vals, size_t out_len) {
+    (void)out_vals; (void)out_len;
+    return 0;
+}

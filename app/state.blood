@@ -192,6 +192,8 @@ pub enum Msg {
     StepUnisonVoices { delta: i32 }
     LoadWavResynth
     ImportHarmorFst
+    LoadHarmorFstPath { path: str }
+    AddHarmorFstTrack { path: str }
     SetSamplerDrum { drum: requiem_core.BuiltinDrum }
     ApplyDrumToSelected { drum: requiem_core.BuiltinDrum }
     ToggleSamplerOneShot
@@ -315,10 +317,12 @@ pub struct DawState {
     pub sec_examples: bool = true
     pub sec_drums: bool = true
     pub sec_presets: bool = true
+    pub sec_harmor: bool = true
     pub sec_kits: bool = true
     pub sec_projects: bool = true
     pub flp_projects: Vec<BrowserFileItem> = []
     pub user_presets: Vec<BrowserFileItem> = []
+    pub harmor_presets: Vec<BrowserFileItem> = []
     pub portable_kits: Vec<BrowserFileItem> = []
     pub hovered_browser: Option<BrowserCtxTarget> = Option.None
     pub ctx_menu: Option<BrowserCtxTarget> = Option.None
@@ -368,6 +372,39 @@ pub fn scan_ext_files(dir: str, ext: str, mut out: Vec<BrowserFileItem>) needs {
     }
 }
 
+pub fn scan_fst_recursive(dir: str, depth: u64, max_items: u64, mut out: Vec<BrowserFileItem>) needs { std.sys.Fs } {
+    if depth == 0u64 || out.len() >= max_items { return }
+    let entries = std.sys.Fs.list(dir) catch { _ => [] }
+    for e in entries {
+        if out.len() >= max_items { break }
+        let full = std.path.join(dir, e.name)
+        if e.name.ends_with(".fst") || e.name.ends_with(".FST") {
+            let disp = if e.name.len() > 4u64 { e.name[0u64..(e.name.len() - 4u64)].clone() } else { e.name.clone() }
+            out.push(BrowserFileItem { name: move disp, path: move full })
+        } else if !e.name.starts_with(".") && e.name != "Samples" {
+            scan_fst_recursive(full, depth - 1u64, max_items, mut out)
+        }
+    }
+}
+
+pub fn scan_all_fl_assets(mut flps: Vec<BrowserFileItem>, mut harmors: Vec<BrowserFileItem>) needs { std.sys.Fs, requiem_native.NativeSys } {
+    // 1. FL Studio Projects & User Harmor Presets (from Registry Shared Data or Documents\Image-Line)
+    let data_base: Option<str> = requiem_native.env_fl_data_dir()
+    if data_base.is_none() {
+        if requiem_native.env_userprofile() is .Some(up) {
+            data_base = .Some(std.path.join(up, "Documents/Image-Line"))
+        }
+    }
+    if data_base is .Some(db) {
+        scan_flp_projects(std.path.join(db, "FL Studio/Projects"), 2u64, mut flps)
+        scan_fst_recursive(std.path.join(db, "FL Studio/Presets/Plugin presets/Generators/Harmor"), 2u64, 32u64, mut harmors)
+    }
+    // 2. Installed FL Studio Factory Harmor Presets (auto-detected wherever FL Studio is installed!)
+    if requiem_native.env_fl_install_dir() is .Some(inst) {
+        scan_fst_recursive(std.path.join(inst, "Data/Patches/Plugin presets/Generators/Harmor"), 2u64, 80u64, mut harmors)
+    }
+}
+
 pub fn load_saved_maximized() -> bool needs { std.sys.Fs, requiem_native.NativeSys } {
     if requiem_native.env_appdata() is .Some(ad) {
         let cfg = std.path.join(ad, "RequiemDAW/config.json")
@@ -394,9 +431,8 @@ pub fn DawState.init() -> DawState needs { std.sys.Fs, requiem_native.NativeSys 
     let started = requiem_native.audio_start(44100u32)
     let midi_ok = requiem_native.midi_start()
     let flps: Vec<BrowserFileItem> = []
-    if requiem_native.env_userprofile() is .Some(up) {
-        scan_flp_projects(std.path.join(up, "Documents/Image-Line/FL Studio/Projects"), 2u64, mut flps)
-    }
+    let harmors: Vec<BrowserFileItem> = []
+    scan_all_fl_assets(mut flps, mut harmors)
     let upresets: Vec<BrowserFileItem> = []
     let kits: Vec<BrowserFileItem> = []
     if requiem_native.env_appdata() is .Some(ad) {
@@ -420,6 +456,7 @@ pub fn DawState.init() -> DawState needs { std.sys.Fs, requiem_native.NativeSys 
         want_maximized: want_max,
         flp_projects: move flps,
         user_presets: move upresets,
+        harmor_presets: move harmors,
         portable_kits: move kits,
         status_msg: move status,
     }
@@ -547,8 +584,8 @@ pub fn DawState.active_pattern_index(s: DawState) -> Option<u64> {
 pub fn DawState.pump_audio(mut s: DawState) needs { requiem_native.NativeSys } {
     if !s.audio_active { return }
     let blocks: u64 = 0u64
-    let target: u32 = if s.core.playing { 5120u32 } else { 2048u32 }
-    while requiem_native.audio_queued_frames() < target && blocks < 2u64 {
+    let target: u32 = if s.core.playing { 8192u32 } else { 2048u32 }
+    while requiem_native.audio_queued_frames() < target && blocks < 6u64 {
         s.core.render_block(
             mut s.audio_buf_l.items.slice_mut(0u64, 512u64),
             mut s.audio_buf_r.items.slice_mut(0u64, 512u64),
@@ -630,7 +667,89 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                     s.playlist_scroll_y = std.f32.clamp(s.playlist_scroll_y - dy, 0.0, max_py)
                 } else {
                     s.pr_scroll_x = std.f32.max(s.pr_scroll_x - dx, 0.0)
-                    s.pr_scroll_y = std.f32.clamp(s.pr_scroll_y - dy, 0.0, 1120.0)
+                    s.pr_scroll_y = std.f32.clamp(s.pr_scroll_y - dy, 0.0, 1250.0)
+                }
+            }
+
+            // Exact native WM_MOUSEWHEEL handling for Piano Roll (scrolls up/down unless directly over a note!), Playlist & Mixer
+            if requiem_native.poll_wheel() is .Some(wh) {
+                let mx = wh.0
+                let my = wh.1
+                let dv = wh.2
+                let dh = wh.3
+                let mods = wh.4
+                let win_w = wh.5
+                let win_h = wh.6
+                let is_ctrl = (mods & 1u32) != 0u32
+                let is_shift = (mods & 2u32) != 0u32
+
+                let left_w: f32 = (if s.show_browser { 224.0 } else { 0.0 }) + 224.0
+                let right_x: f32 = win_w - (if s.show_inspector { 268.0 } else { 0.0 })
+                let mixer_h: f32 = if s.show_mixer { 164.0 } else { 0.0 }
+                let mixer_top: f32 = win_h - 24.0 - mixer_h
+                let pl_h: f32 = if s.show_playlist { 180.0 } else { 0.0 }
+                let auto_h: f32 = if s.show_automation { 88.0 } else { 0.0 }
+                let pr_top: f32 = 44.0 + pl_h + auto_h
+
+                if s.show_mixer && my >= mixer_top && my <= win_h - 24.0 {
+                    // Scroll Mixer channels left/right
+                    let step: i64 = if dv > 0.0 { -1 } else if dv < 0.0 { 1 } else { 0 }
+                    let max_idx = if s.core.project.tracks.len() > 1u64 { s.core.project.tracks.len() - 1u64 } else { 0u64 }
+                    s.mixer_scroll_idx = std.num.clamp(s.mixer_scroll_idx.to_i64() + step, 0, max_idx.to_i64()).to_u64()
+                } else if mx >= left_w && mx <= right_x && my >= 44.0 && my < mixer_top {
+                    if s.show_playlist && my < 44.0 + pl_h {
+                        // Over Playlist
+                        if is_ctrl {
+                            let fac: f32 = if dv > 0.0 { 1.15 } else { 0.87 }
+                            s.playlist_zoom = std.f32.clamp(s.playlist_zoom * fac, 4.0, 96.0)
+                        } else if is_shift || std.f32.abs(dh) > 0.01 {
+                            s.follow_playhead = false
+                            let delta = if std.f32.abs(dh) > 0.01 { dh * 48.0 } else { -dv * 48.0 }
+                            s.playlist_scroll_x = std.f32.max(s.playlist_scroll_x + delta, 0.0)
+                        } else {
+                            let max_py = std.f32.max((s.core.project.tracks.len().to_f32() * 22.0) - 120.0, 0.0)
+                            s.playlist_scroll_y = std.f32.clamp(s.playlist_scroll_y - dv * 28.0, 0.0, max_py)
+                        }
+                    } else if my >= pr_top {
+                        // Over Piano Roll
+                        let grid_x0 = left_w + 52.0
+                        let grid_y0 = pr_top + 30.0 + 20.0
+                        let hit_note: Option<u64> = .None
+                        if !is_ctrl && !is_shift && mx >= grid_x0 && my >= grid_y0 {
+                            if s.active_pattern_index() is .Some(pix) {
+                                let beat = std.f64.max(((mx - grid_x0 + s.pr_scroll_x) / std.f32.max(s.pr_zoom_x, 1.0)).to_f64(), 0.0)
+                                let row = std.f32.floor((my - grid_y0 + s.pr_scroll_y) / s.pr_row_h).to_i64()
+                                let pitch = std.num.clamp(108 - row, 12, 108).to_u8()
+                                for ni in 0..s.core.project.patterns[pix].notes.len() {
+                                    let n = s.core.project.patterns[pix].notes[ni]
+                                    if n.pitch == pitch && beat >= n.start_beat && beat <= n.start_beat + n.duration_beats {
+                                        hit_note = .Some(ni)
+                                        break
+                                    }
+                                }
+                            }
+                        }
+
+                        if is_ctrl {
+                            let fac: f32 = if dv > 0.0 { 1.15 } else { 0.87 }
+                            s.pr_zoom_x = std.f32.clamp(s.pr_zoom_x * fac, 18.0, 220.0)
+                        } else if hit_note is .Some(ni) {
+                            // Hovering directly over a note: tweak note velocity instead of scrolling!
+                            if s.active_pattern_index() is .Some(pix) {
+                                let nv = std.f32.clamp(s.core.project.patterns[pix].notes[ni].velocity + dv * 0.06, 0.10, 1.0)
+                                s.core.project.patterns[pix].notes[ni].velocity = nv
+                                let pct = (nv * 100.0).to_u64()
+                                s.status_msg = "Note velocity: ${pct}%"
+                            }
+                        } else if is_shift || std.f32.abs(dh) > 0.01 {
+                            s.follow_playhead = false
+                            let delta = if std.f32.abs(dh) > 0.01 { dh * 56.0 } else { -dv * 56.0 }
+                            s.pr_scroll_x = std.f32.max(s.pr_scroll_x + delta, 0.0)
+                        } else {
+                            // Normal wheel in Piano Roll: smoothly scroll UP/DOWN through pitch octaves!
+                            s.pr_scroll_y = std.f32.clamp(s.pr_scroll_y - dv * 45.0, 0.0, 1250.0)
+                        }
+                    }
                 }
             }
 
@@ -1176,17 +1295,35 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
         .ImportHarmorFst => {
             if s.selected_track < s.core.project.tracks.len() {
                 if requiem_native.open_file_dialog(7) is .Some(path) {
-                    let hopt: Option<requiem_core.HarmorDecoded> = try requiem_core.import_harmor_fst_file(path)
-                    if move hopt is .Some(hdec) {
-                        s.push_undo()
-                        let pnm = hdec.synth.preset_name.clone()
-                        s.core.project.tracks[s.selected_track].instrument = .Synth { params: move hdec.synth }
-                        s.core.project.tracks[s.selected_track].fx = hdec.fx
-                        s.status_msg = "Imported native Harmor patch: ${pnm}"
-                    } else {
-                        s.status_msg = "Could not decode Harmor preset: ${requiem_core.file_basename(path)}"
-                    }
+                    s.load_harmor_fst_onto_selected(path)
                 }
+            }
+        }
+        .LoadHarmorFstPath { path } => s.load_harmor_fst_onto_selected(path)
+        .AddHarmorFstTrack { path } => {
+            let hopt: Option<requiem_core.HarmorDecoded> = try requiem_core.import_harmor_fst_file(path)
+            if move hopt is .Some(hdec) {
+                s.push_undo()
+                let tname = hdec.synth.preset_name.clone()
+                let pid = s.core.project.alloc_id()
+                let cid = s.core.project.alloc_id()
+                let tid = s.core.project.alloc_id()
+                let len = std.f64.max(s.core.project.loop_end_beat, 16.0)
+                s.core.project.patterns.push(requiem_core.Pattern.new(pid, "${tname} Pat", len))
+                let col = requiem_core.track_palette(s.core.project.tracks.len())
+                s.core.project.tracks.push(requiem_core.Track {
+                    id: tid,
+                    name: tname.clone(),
+                    color: col,
+                    instrument: .Synth { params: move hdec.synth },
+                    fx: hdec.fx,
+                    clips: [requiem_core.PlaylistClip { id: cid, pattern_id: pid, start_beat: 0.0, length_beats: len }],
+                })
+                s.track_states.push(.Ready)
+                s.selected_track = s.core.project.tracks.len() - 1u64
+                s.status_msg = "Added Harmor track: ${tname}"
+            } else {
+                s.status_msg = "Could not decode Harmor preset: ${requiem_core.file_basename(path)}"
             }
         }
         .SetSamplerDrum { drum } => {
@@ -1292,13 +1429,13 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             else if sec == 2u8 { s.sec_presets = !s.sec_presets }
             else if sec == 3u8 { s.sec_projects = !s.sec_projects }
             else if sec == 4u8 { s.sec_kits = !s.sec_kits }
+            else if sec == 5u8 { s.sec_harmor = !s.sec_harmor }
         }
         .PreviewDrum { drum } => { s.core.preview_drum(drum); s.status_msg = "Preview: ${drum.label()}" }
         .RefreshBrowser => {
             s.flp_projects.clear()
-            if requiem_native.env_userprofile() is .Some(up) {
-                scan_flp_projects(std.path.join(up, "Documents/Image-Line/FL Studio/Projects"), 2u64, mut s.flp_projects)
-            }
+            s.harmor_presets.clear()
+            scan_all_fl_assets(mut s.flp_projects, mut s.harmor_presets)
             s.user_presets.clear()
             s.portable_kits.clear()
             if requiem_native.env_appdata() is .Some(ad) {
@@ -1306,7 +1443,7 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 scan_ext_files(std.path.join(ad, "RequiemDAW/kits"), ".prismkit", mut s.portable_kits)
                 scan_ext_files(std.path.join(ad, "PrismDAW/kits"), ".prismkit", mut s.portable_kits)
             }
-            s.status_msg = "Refreshed Browser (${s.flp_projects.len()} FLPs, ${s.portable_kits.len()} kits)"
+            s.status_msg = "Refreshed Browser (${s.flp_projects.len()} FLPs, ${s.harmor_presets.len()} Harmor, ${s.portable_kits.len()} kits)"
         }
         .HoverBrowserItem { kind, name, path } => s.hovered_browser = .Some(BrowserCtxTarget { kind, name: move name, path: move path })
         .OpenBrowserCtx { kind, name, path } => s.ctx_menu = .Some(BrowserCtxTarget { kind, name: move name, path: move path })
@@ -1606,7 +1743,26 @@ priv fn DawState.load_kit_onto_selected(mut s: DawState, path: str) needs { std.
     }
 }
 
+priv fn DawState.load_harmor_fst_onto_selected(mut s: DawState, path: str) needs { std.sys.Fs } {
+    if s.selected_track >= s.core.project.tracks.len() { return }
+    let hopt: Option<requiem_core.HarmorDecoded> = try requiem_core.import_harmor_fst_file(path)
+    if move hopt is .Some(hdec) {
+        s.push_undo()
+        let pnm = hdec.synth.preset_name.clone()
+        s.core.project.tracks[s.selected_track].instrument = .Synth { params: move hdec.synth }
+        s.core.project.tracks[s.selected_track].fx = hdec.fx
+        if s.selected_track < s.track_states.len() { s.track_states[s.selected_track] = .Ready }
+        s.status_msg = "Imported native Harmor patch: ${pnm}"
+    } else {
+        s.status_msg = "Could not decode Harmor preset: ${requiem_core.file_basename(path)}"
+    }
+}
+
 priv fn DawState.load_any_path(mut s: DawState, path: str) needs { std.sys.Fs } {
+    if path.ends_with(".fst") || path.ends_with(".FST") {
+        s.load_harmor_fst_onto_selected(path)
+        return
+    }
     if path.ends_with(".flp") || path.ends_with(".FLP") {
         let flp_opt: Option<requiem_core.Project> = try requiem_core.import_flp_file(path)
         if move flp_opt is .Some(proj) {
@@ -1617,6 +1773,7 @@ priv fn DawState.load_any_path(mut s: DawState, path: str) needs { std.sys.Fs } 
             s.queue_track_loads()
             s.core.seek_beat(0.0)
             s.selected_track = 0u64
+            s.auto_focus_roll_pitch()
             s.status_msg = "Imported FL Studio project: ${nm}"
         } else {
             s.status_msg = "Failed to parse FLP file"

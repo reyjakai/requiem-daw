@@ -163,7 +163,23 @@ pub fn draw_browser(s: DawState, mut v: ui.View<Msg>) {
                 }
             }
 
-            // 4. Captured Portable Kits (.prismkit)
+            // 4. Auto-Detected FL Studio Harmor Presets (.fst)
+            let hm_lbl = if s.sec_harmor { "v  Harmor Presets (${s.harmor_presets.len()})" } else { ">  Harmor Presets (${s.harmor_presets.len()})" }
+            v.button_styled("sec_hm", hm_lbl, sec_st, .ToggleBrowserSec { sec: 5u8 })
+            if s.sec_harmor {
+                draw_pill(mut v, "br_hm_browse", "Browse Harmor .fst...", false, c_amber(), .ImportHarmorFst)
+                for hi in 0..s.harmor_presets.len() {
+                    let hp = s.harmor_presets[hi]
+                    if filter_match(hp.name, s.browser_filter) {
+                        v.row_ix(500u64 + hi, ui.Box { align: .Center, justify: .SpaceBetween, gap: 3.0 }) { mut v =>
+                            v.button_box("hm_use", hp.name, .Fill, .Hug, item_st, .LoadHarmorFstPath { path: hp.path.clone() })
+                            v.button_styled("hm_add", "+", add_st, .AddHarmorFstTrack { path: hp.path.clone() })
+                        }
+                    }
+                }
+            }
+
+            // 5. Captured Portable Kits (.prismkit)
             if !s.portable_kits.is_empty() {
                 let kt_lbl = if s.sec_kits { "v  Captured Kits (${s.portable_kits.len()})" } else { ">  Captured Kits (${s.portable_kits.len()})" }
                 v.button_styled("sec_kt", kt_lbl, sec_st, .ToggleBrowserSec { sec: 4u8 })

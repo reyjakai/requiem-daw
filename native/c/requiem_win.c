@@ -182,7 +182,7 @@ uint32_t req_audio_underruns(void) {
 }
 
 // ============================================================================
-// 2. Native Win32 Open / Save File Dialogs (UTF-8)
+// 2. Native Win32 Open / Save File Dialogs (UTF-8) + FL Studio Path Detection
 // ============================================================================
 
 static int32_t copy_wide_to_utf8(const wchar_t *src, uint8_t *out, size_t out_cap) {
@@ -193,12 +193,68 @@ static int32_t copy_wide_to_utf8(const wchar_t *src, uint8_t *out, size_t out_ca
     return need - 1;
 }
 
-// filter_kind: 0=Project/FLP/MIDI, 1=WAV Audio, 2=VST Plugin, 3=Save Project, 4=Save WAV, 5=Save MIDI
+static int read_reg_str(HKEY root, const wchar_t *subkey, const wchar_t *val_name, wchar_t *out, DWORD out_chars) {
+    HKEY hk = NULL;
+    if (RegOpenKeyExW(root, subkey, 0, KEY_READ, &hk) != ERROR_SUCCESS) return 0;
+    DWORD type = 0;
+    DWORD bytes = out_chars * (DWORD)sizeof(wchar_t);
+    LONG rc = RegQueryValueExW(hk, val_name, NULL, &type, (LPBYTE)out, &bytes);
+    RegCloseKey(hk);
+    if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) || bytes < 2) return 0;
+    out[out_chars - 1] = L'\0';
+    // Strip trailing slash for clean joining
+    size_t n = wcslen(out);
+    while (n > 3 && (out[n - 1] == L'\\' || out[n - 1] == L'/')) {
+        out[--n] = L'\0';
+    }
+    return n > 0 ? 1 : 0;
+}
+
+static int dir_exists_w(const wchar_t *p) {
+    DWORD a = GetFileAttributesW(p);
+    return (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) ? 1 : 0;
+}
+
+static int find_fl_install_dir_w(wchar_t *out, DWORD out_chars) {
+    if (read_reg_str(HKEY_CURRENT_USER, L"Software\\Image-Line\\Shared\\Paths", L"Install path", out, out_chars) && dir_exists_w(out)) return 1;
+    if (read_reg_str(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Image-Line\\Shared\\Paths", L"Install path", out, out_chars) && dir_exists_w(out)) return 1;
+    static const wchar_t *cands[] = {
+        L"C:\\Program Files\\Image-Line\\FL Studio 2026",
+        L"C:\\Program Files\\Image-Line\\FL Studio 2025",
+        L"C:\\Program Files\\Image-Line\\FL Studio 2024",
+        L"C:\\Program Files\\Image-Line\\FL Studio 21",
+        L"C:\\Program Files\\Image-Line\\FL Studio 20",
+        L"C:\\Program Files (x86)\\Image-Line\\FL Studio 20",
+    };
+    for (size_t i = 0; i < sizeof(cands) / sizeof(cands[0]); i++) {
+        if (dir_exists_w(cands[i])) {
+            wcscpy_s(out, out_chars, cands[i]);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int find_fl_data_dir_w(wchar_t *out, DWORD out_chars) {
+    if (read_reg_str(HKEY_CURRENT_USER, L"Software\\Image-Line\\Shared\\Paths", L"Shared data", out, out_chars) && dir_exists_w(out)) return 1;
+    wchar_t up[1024];
+    DWORD n = GetEnvironmentVariableW(L"USERPROFILE", up, 1024);
+    if (n > 0 && n < 900) {
+        wcscpy_s(out, out_chars, up);
+        wcscat_s(out, out_chars, L"\\Documents\\Image-Line");
+        if (dir_exists_w(out)) return 1;
+    }
+    return 0;
+}
+
+// filter_kind: 0=Project/FLP/MIDI/FST, 1=WAV Audio, 2=VST Plugin, 3=Save Project, 4=Save WAV, 5=Save MIDI, 6=Portable Kit, 7=Harmor FST
 int32_t req_dialog_file(int32_t is_save, int32_t filter_kind, uint8_t *out, size_t out_cap) {
     wchar_t buf[2048];
     buf[0] = L'\0';
+    wchar_t init_dir[1024];
+    init_dir[0] = L'\0';
 
-    const wchar_t *filter = L"All Supported\0*.requiem.json;*.prism.json;*.json;*.flp;*.mid;*.midi\0Requiem / Prism Project (*.json)\0*.json\0FL Studio Project (*.flp)\0*.flp\0MIDI File (*.mid)\0*.mid;*.midi\0All Files (*.*)\0*.*\0";
+    const wchar_t *filter = L"All Supported\0*.requiem.json;*.prism.json;*.json;*.flp;*.mid;*.midi;*.fst\0Requiem / Prism Project (*.json)\0*.json\0FL Studio Project (*.flp)\0*.flp\0FL Harmor Preset (*.fst)\0*.fst\0MIDI File (*.mid)\0*.mid;*.midi\0All Files (*.*)\0*.*\0";
     const wchar_t *def_ext = L"json";
     if (filter_kind == 1) {
         filter = L"WAV Audio (*.wav)\0*.wav\0All Files (*.*)\0*.*\0";
@@ -206,6 +262,10 @@ int32_t req_dialog_file(int32_t is_save, int32_t filter_kind, uint8_t *out, size
     } else if (filter_kind == 2) {
         filter = L"VST Plugins (*.vst3;*.dll)\0*.vst3;*.dll\0All Files (*.*)\0*.*\0";
         def_ext = L"vst3";
+        if (!read_reg_str(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Image-Line\\Shared\\Paths", L"VST plugins", init_dir, 1024) || !dir_exists_w(init_dir)) {
+            if (dir_exists_w(L"C:\\Program Files\\Common Files\\VST3")) wcscpy_s(init_dir, 1024, L"C:\\Program Files\\Common Files\\VST3");
+            else if (dir_exists_w(L"C:\\Program Files\\VstPlugins")) wcscpy_s(init_dir, 1024, L"C:\\Program Files\\VstPlugins");
+        }
     } else if (filter_kind == 4) {
         filter = L"WAV Audio (*.wav)\0*.wav\0";
         def_ext = L"wav";
@@ -218,16 +278,36 @@ int32_t req_dialog_file(int32_t is_save, int32_t filter_kind, uint8_t *out, size
     } else if (filter_kind == 7) {
         filter = L"FL Studio Harmor Preset (*.fst)\0*.fst\0All Files (*.*)\0*.*\0";
         def_ext = L"fst";
+        // Open directly inside the user's installed FL Studio Harmor presets folder!
+        wchar_t base[1024];
+        if (find_fl_install_dir_w(base, 1024)) {
+            wcscpy_s(init_dir, 1024, base);
+            wcscat_s(init_dir, 1024, L"\\Data\\Patches\\Plugin presets\\Generators\\Harmor");
+            if (!dir_exists_w(init_dir)) init_dir[0] = L'\0';
+        }
+        if (init_dir[0] == L'\0' && find_fl_data_dir_w(base, 1024)) {
+            wcscpy_s(init_dir, 1024, base);
+            wcscat_s(init_dir, 1024, L"\\FL Studio\\Presets\\Plugin presets\\Generators\\Harmor");
+            if (!dir_exists_w(init_dir)) init_dir[0] = L'\0';
+        }
+    } else if (filter_kind == 0 && !is_save) {
+        wchar_t base[1024];
+        if (find_fl_data_dir_w(base, 1024)) {
+            wcscpy_s(init_dir, 1024, base);
+            wcscat_s(init_dir, 1024, L"\\FL Studio\\Projects");
+            if (!dir_exists_w(init_dir)) init_dir[0] = L'\0';
+        }
     }
 
     OPENFILENAMEW ofn;
     memset(&ofn, 0, sizeof(ofn));
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner   = GetActiveWindow();
-    ofn.lpstrFilter = filter;
-    ofn.lpstrFile   = buf;
-    ofn.nMaxFile    = 2048;
-    ofn.lpstrDefExt = def_ext;
+    ofn.lStructSize     = sizeof(ofn);
+    ofn.hwndOwner       = GetActiveWindow();
+    ofn.lpstrFilter     = filter;
+    ofn.lpstrFile       = buf;
+    ofn.nMaxFile        = 2048;
+    ofn.lpstrDefExt     = def_ext;
+    ofn.lpstrInitialDir = (init_dir[0] != L'\0') ? init_dir : NULL;
 
     BOOL ok = FALSE;
     if (is_save) {
@@ -399,9 +479,17 @@ int32_t req_vst_open_editor(const uint8_t *path_utf8, size_t path_len, const uin
 // ============================================================================
 
 int32_t req_get_env_path(int32_t kind, uint8_t *out, size_t out_cap) {
-    // kind: 0 = APPDATA, 1 = USERPROFILE
-    const wchar_t *name = (kind == 0) ? L"APPDATA" : L"USERPROFILE";
+    // kind: 0 = APPDATA, 1 = USERPROFILE, 2 = FL Studio Install Path, 3 = Image-Line Shared Data Path
     wchar_t buf[1024];
+    if (kind == 2) {
+        if (!find_fl_install_dir_w(buf, 1024)) return 0;
+        return copy_wide_to_utf8(buf, out, out_cap);
+    }
+    if (kind == 3) {
+        if (!find_fl_data_dir_w(buf, 1024)) return 0;
+        return copy_wide_to_utf8(buf, out, out_cap);
+    }
+    const wchar_t *name = (kind == 0) ? L"APPDATA" : L"USERPROFILE";
     DWORD n = GetEnvironmentVariableW(name, buf, 1024);
     if (n == 0 || n >= 1024) return 0;
     return copy_wide_to_utf8(buf, out, out_cap);
@@ -620,4 +708,78 @@ int32_t req_is_maximized(void) {
     GetWindowThreadProcessId(fg, &pid);
     if (pid != GetCurrentProcessId()) return 0;
     return IsZoomed(fg) ? 1 : 0;
+}
+
+// ============================================================================
+// 7. In-Process Thread WH_GETMESSAGE Mouse Wheel Hook (Exact WM_MOUSEWHEEL)
+// ============================================================================
+
+static HHOOK         g_wheel_hook = NULL;
+static volatile LONG g_wheel_delta = 0;
+static volatile LONG g_wheel_hdelta = 0;
+static volatile LONG g_wheel_mods = 0;
+
+static LRESULT CALLBACK req_wheel_getmsg_proc(int code, WPARAM wp, LPARAM lp) {
+    if (code == HC_ACTION && wp == PM_REMOVE && lp) {
+        MSG *m = (MSG *)lp;
+        if (m->message == WM_MOUSEWHEEL) {
+            int16_t d = (int16_t)HIWORD(m->wParam);
+            InterlockedExchangeAdd(&g_wheel_delta, (LONG)d);
+            LONG mods = 0;
+            if (GetKeyState(VK_CONTROL) & 0x8000) mods |= 1;
+            if (GetKeyState(VK_SHIFT)   & 0x8000) mods |= 2;
+            InterlockedExchange(&g_wheel_mods, mods);
+        } else if (m->message == WM_MOUSEHWHEEL) {
+            int16_t d = (int16_t)HIWORD(m->wParam);
+            InterlockedExchangeAdd(&g_wheel_hdelta, (LONG)d);
+        }
+    }
+    return CallNextHookEx(g_wheel_hook, code, wp, lp);
+}
+
+static void ensure_wheel_hook(void) {
+    if (!g_wheel_hook) {
+        g_wheel_hook = SetWindowsHookExW(WH_GETMESSAGE, req_wheel_getmsg_proc, NULL, GetCurrentThreadId());
+    }
+}
+
+// out_vals: [logical_x, logical_y, v_notches (+up / -down), h_notches, mods_mask (1=Ctrl, 2=Shift), win_w, win_h]
+int32_t req_poll_wheel(float *out_vals, size_t out_len) {
+    ensure_wheel_hook();
+    if (!out_vals || out_len < 7) return 0;
+    LONG dv = InterlockedExchange(&g_wheel_delta, 0);
+    LONG dh = InterlockedExchange(&g_wheel_hdelta, 0);
+    if (dv == 0 && dh == 0) return 0;
+
+    HWND fg = GetForegroundWindow();
+    if (!fg) return 0;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(fg, &pid);
+    if (pid != GetCurrentProcessId()) return 0;
+
+    POINT pt;
+    if (!GetCursorPos(&pt)) return 0;
+    if (!ScreenToClient(fg, &pt)) return 0;
+    RECT rc;
+    if (!GetClientRect(fg, &rc)) return 0;
+
+    UINT dpi = 96;
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    if (u32) {
+        typedef UINT (WINAPI *get_dpi_fn)(HWND);
+        get_dpi_fn fn = (get_dpi_fn)(void *)GetProcAddress(u32, "GetDpiForWindow");
+        if (fn) {
+            UINT d = fn(fg);
+            if (d >= 72 && d <= 480) dpi = d;
+        }
+    }
+    float scale = (float)dpi / 96.0f;
+    out_vals[0] = (float)pt.x / scale;
+    out_vals[1] = (float)pt.y / scale;
+    out_vals[2] = (float)dv / 120.0f;
+    out_vals[3] = (float)dh / 120.0f;
+    out_vals[4] = (float)InterlockedCompareExchange(&g_wheel_mods, 0, 0);
+    out_vals[5] = (float)(rc.right - rc.left) / scale;
+    out_vals[6] = (float)(rc.bottom - rc.top) / scale;
+    return 1;
 }
