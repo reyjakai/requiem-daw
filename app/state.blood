@@ -219,6 +219,7 @@ pub enum Msg {
     SelectTrack { idx: u64 }
     AddSynthTrack { preset_idx: u64 }
     AddDrumTrack { drum: requiem_core.BuiltinDrum }
+    AddDrumKitTrack
     AddVstTrack
     DeleteTrack { idx: u64 }
     ToggleMute { idx: u64 }
@@ -254,6 +255,8 @@ pub enum Msg {
     SetSamplerDrum { drum: requiem_core.BuiltinDrum }
     ApplyDrumToSelected { drum: requiem_core.BuiltinDrum }
     ToggleSamplerOneShot
+    ToggleSamplerDrumMap
+    StampDrumGroove { kind: requiem_core.DrumGrooveKind }
     SetSamplerParam { param: SamplerParamId, norm: f32 }
     LoadTrackWav
     BrowseTrackVst
@@ -284,6 +287,8 @@ pub enum Msg {
 
     // Piano Roll interactions
     SetPianoTool { tool: PianoTool }
+    TogglePrTools
+    ApplyPrTool { kind: requiem_core.PrToolKind }
     ToggleDrawSlideMode
     ToggleSelectedSlide
     OpenNoteProps
@@ -385,9 +390,12 @@ pub struct DawState {
     pub drag_last_beat: f64 = 0.0
     pub drag_last_pitch: u8 = 60u8
     pub draw_slide_mode: bool = false
+    pub show_pr_tools: bool = false
     pub props_note_id: Option<u64> = Option.None
     pub last_note_click_id: u64 = 0u64
     pub last_note_click_tick: u64 = 0u64
+    pub last_ghost_track: Option<u64> = Option.None
+    pub last_ghost_tick: u64 = 0u64
     pub marquee_active: bool = false
     pub marquee_b0: f64 = 0.0
     pub marquee_p0: u8 = 60u8
@@ -867,6 +875,7 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 let win_h = wh.6
                 let is_ctrl = (mods & 1u32) != 0u32
                 let is_shift = (mods & 2u32) != 0u32
+                let is_alt = (mods & 4u32) != 0u32
 
                 let left_w: f32 = (if s.show_browser { 224.0 } else { 0.0 }) + 224.0
                 let right_x: f32 = win_w - (if s.show_inspector { 268.0 } else { 0.0 })
@@ -903,6 +912,7 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                     } else if my >= pr_top {
                         // Over Piano Roll:
                         // - Ctrl+Wheel zooms horizontally anchored directly to mouse cursor!
+                        // - Alt+Wheel zooms vertically (note row height) anchored to cursor!
                         // - Shift+Wheel / H-Wheel scrolls horizontally (untethering Follow)
                         // - Standard Wheel ALWAYS scrolls smoothly up/down regardless of note hover
                         let grid_x0 = left_w + 52.0
@@ -914,12 +924,18 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                             s.pr_zoom_x = nz
                             s.pr_scroll_x = std.f32.max(anchor_beat * nz - local_x, 0.0)
                             s.follow_playhead = false
+                        } else if is_alt {
+                            let local_y = std.f32.max(my - pr_top - 50.0, 0.0)
+                            let anchor_row = (local_y + s.pr_scroll_y) / std.f32.max(s.pr_row_h, 8.0)
+                            let nrh = std.f32.clamp(s.pr_row_h + dv * 2.0, 10.0, 28.0)
+                            s.pr_row_h = nrh
+                            s.pr_scroll_y = std.f32.clamp(anchor_row * nrh - local_y, 0.0, 2200.0)
                         } else if is_shift || std.f32.abs(dh) > 0.01 {
                             s.follow_playhead = false
                             let delta = if std.f32.abs(dh) > 0.01 { dh * 56.0 } else { -dv * 56.0 }
                             s.pr_scroll_x = std.f32.max(s.pr_scroll_x + delta, 0.0)
                         } else {
-                            s.pr_scroll_y = std.f32.clamp(s.pr_scroll_y - dv * 45.0, 0.0, 1250.0)
+                            s.pr_scroll_y = std.f32.clamp(s.pr_scroll_y - dv * 45.0, 0.0, 2200.0)
                         }
                     }
                 }
@@ -1318,6 +1334,35 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             s.core.preview_drum(drum)
             s.status_msg = "Added drum track: ${drum.label()}"
         }
+        .AddDrumKitTrack => {
+            s.open_menu = .None
+            s.push_undo()
+            let pat_id = s.core.project.alloc_id()
+            let clip_id = s.core.project.alloc_id()
+            let tr_id = s.core.project.alloc_id()
+            let len_b = std.f64.max(s.core.project.loop_end_beat, 16.0)
+            s.core.project.patterns.push(requiem_core.Pattern.new(pat_id, "Metal Drum Kit", len_b))
+            let pat_idx = s.core.project.patterns.len() - 1u64
+            requiem_core.stamp_drum_groove(mut s.core.project, pat_idx, .DoubleKick)
+            let col = requiem_core.track_palette(s.core.project.tracks.len())
+            s.core.project.tracks.push(requiem_core.Track {
+                id: tr_id,
+                name: "Metal Drum Kit",
+                color: col,
+                instrument: .Sampler { params: requiem_core.SamplerParams.drum_kit() },
+                volume: 0.92,
+                fx: requiem_core.TrackFxParams { drum_fx_enabled: true, drum_punch: 0.72, drum_smash: 0.50, drum_room: 0.22 },
+                clips: [requiem_core.PlaylistClip { id: clip_id, pattern_id: pat_id, start_beat: 0.0, length_beats: len_b }],
+            })
+            s.core.sync_slots()
+            s.track_states.push(.Ready)
+            s.selected_track = s.core.project.tracks.len() - 1u64
+            s.core.active_track_ix = s.selected_track
+            // Center Piano Roll directly on GM Drum Kit rows (36..53)!
+            s.pr_scroll_y = std.f32.clamp((108.0 - 54.0) * s.pr_row_h - 10.0, 0.0, 2200.0)
+            s.core.preview_drum(.MetalKick)
+            s.status_msg = "Added 18-Piece Metal/VGM Drum Kit (GM 36-53) with Double-Kick groove!"
+        }
         .AddVstTrack => {
             s.open_menu = .None
             s.push_undo()
@@ -1595,6 +1640,39 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 }
             }
         }
+        .ToggleSamplerDrumMap => {
+            if s.selected_track < s.core.project.tracks.len() {
+                if s.core.project.tracks[s.selected_track].instrument is .Sampler { params } {
+                    let next = params.clone()
+                    next.drum_map_mode = !next.drum_map_mode
+                    if next.drum_map_mode {
+                        next.sample_path = .None
+                        s.core.set_track_sample(s.core.project.tracks[s.selected_track].id, .None)
+                        s.pr_scroll_y = std.f32.clamp((108.0 - 54.0) * s.pr_row_h - 10.0, 0.0, 2200.0)
+                    }
+                    let on = next.drum_map_mode
+                    s.core.project.tracks[s.selected_track].instrument = .Sampler { params: move next }
+                    s.status_msg = if on { "Multi-Piece Drum Kit Roll: ON (18 GM pieces on pitches 36-53)" } else { "Single-Voice Sampler Mode" }
+                }
+            }
+        }
+        .StampDrumGroove { kind } => {
+            if s.selected_track < s.core.project.tracks.len() {
+                if s.active_pattern_index() is .Some(pix) {
+                    s.push_undo()
+                    if s.core.project.tracks[s.selected_track].instrument is .Sampler { params } {
+                        let next = params.clone()
+                        next.drum_map_mode = true
+                        next.sample_path = .None
+                        s.core.set_track_sample(s.core.project.tracks[s.selected_track].id, .None)
+                        s.core.project.tracks[s.selected_track].instrument = .Sampler { params: move next }
+                    }
+                    requiem_core.stamp_drum_groove(mut s.core.project, pix, kind)
+                    s.pr_scroll_y = std.f32.clamp((108.0 - 54.0) * s.pr_row_h - 10.0, 0.0, 2200.0)
+                    s.status_msg = "Stamped ${kind.label()} Metal Drum Kit groove!"
+                }
+            }
+        }
         .SetSamplerParam { param, norm } => {
             if s.selected_track < s.core.project.tracks.len() {
                 if s.core.project.tracks[s.selected_track].instrument is .Sampler { params } {
@@ -1812,6 +1890,15 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
         }
 
         .SetPianoTool { tool } => { s.piano_tool = tool; s.marquee_active = false; s.drag_mode = .None }
+        .TogglePrTools => s.show_pr_tools = !s.show_pr_tools
+        .ApplyPrTool { kind } => {
+            if s.active_pattern_index() is .Some(pix) {
+                s.push_undo()
+                let cnt = requiem_core.apply_pr_tool(mut s.core.project, pix, s.selected_notes.view_of(), kind)
+                if kind == .Arpeggiate { s.selected_notes.clear() }
+                s.status_msg = "Applied ${kind.label()} (${cnt} notes affected)"
+            }
+        }
         .ToggleDrawSlideMode => {
             s.draw_slide_mode = !s.draw_slide_mode
             s.status_msg = if s.draw_slide_mode { "Slide Note Draw Mode: ON (click places FL pitch-slide notes)" } else { "Slide Note Draw Mode: OFF" }
@@ -2024,6 +2111,37 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                         s.drag_last_pitch = pitch
                         s.drag_mode = if beat >= (n.start_beat + n.duration_beats) - edge_beats { .Resize } else { .Move }
                     } else {
+                        // Double-clicking a Ghost Note from another track jumps straight to that track!
+                        if s.show_ghost {
+                            let ghost_ti: Option<u64> = .None
+                            for ti in 0..s.core.project.tracks.len() {
+                                if ti == s.selected_track { continue }
+                                if s.core.project.first_pattern_for_track(ti) is .Some(gpid) {
+                                    if s.core.project.pattern_index(gpid) is .Some(gpix) {
+                                        for gn in s.core.project.patterns[gpix].notes {
+                                            if gn.pitch == pitch && beat >= gn.start_beat && beat <= gn.start_beat + gn.duration_beats {
+                                                ghost_ti = .Some(ti)
+                                                break
+                                            }
+                                        }
+                                    }
+                                }
+                                if ghost_ti.is_some() { break }
+                            }
+                            if ghost_ti is .Some(gti) {
+                                if s.last_ghost_track is .Some(prev_ti) && prev_ti == gti && s.load_anim_tick >= s.last_ghost_tick && (s.load_anim_tick - s.last_ghost_tick) <= 18u64 {
+                                    s.selected_track = gti
+                                    s.core.active_track_ix = gti
+                                    s.selected_notes.clear()
+                                    s.last_ghost_track = .None
+                                    s.drag_mode = .None
+                                    s.status_msg = "Switched to Ghost Track: ${s.core.project.tracks[gti].name}"
+                                    return
+                                }
+                                s.last_ghost_track = .Some(gti)
+                                s.last_ghost_tick = s.load_anim_tick
+                            }
+                        }
                         s.push_undo()
                         let sb = s.snap_beat(beat)
                         let dur = std.f64.max(s.snap_step(), 0.25)

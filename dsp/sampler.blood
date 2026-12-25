@@ -160,6 +160,7 @@ pub fn analyze_sample_for_resynthesis(sample: LoadedSample) -> Vec<f32> {
 priv struct SamplerVoice {
     active: bool = false
     pitch: u8 = 60u8
+    voice_drum: requiem_core.BuiltinDrum = requiem_core.BuiltinDrum.DanceKick
     velocity: f32 = 1.0
     pos: f64 = 0.0
     rate: f64 = 1.0
@@ -200,8 +201,8 @@ pub struct SamplerInstrument {
 }
 
 pub fn SamplerInstrument.new(sample_rate: f32) -> SamplerInstrument {
-    let voices: Vec<SamplerVoice> = Vec.with_capacity(12u64)
-    for _ in 0..12u64 { voices.push(SamplerVoice {}) }
+    let voices: Vec<SamplerVoice> = Vec.with_capacity(16u64)
+    for _ in 0..16u64 { voices.push(SamplerVoice {}) }
     SamplerInstrument { sample_rate, voices: move voices }
 }
 
@@ -211,11 +212,18 @@ pub fn SamplerInstrument.set_sample(mut s: SamplerInstrument, move sample: Optio
 
 pub fn SamplerInstrument.note_on(mut s: SamplerInstrument, pitch: u8, velocity: f32, params: requiem_core.SamplerParams) {
     let idx: u64 = 0u64
+    let oldest_age: f32 = -1.0
     for i in 0..s.voices.len() {
         if !s.voices[i].active { idx = i; break }
+        if s.voices[i].age > oldest_age { oldest_age = s.voices[i].age; idx = i }
     }
     s.voices[idx].active = true
     s.voices[idx].pitch = pitch
+    s.voices[idx].voice_drum = if params.drum_map_mode {
+        requiem_core.drum_for_gm_pitch(pitch)
+    } else {
+        params.builtin_drum
+    }
     s.voices[idx].velocity = std.f32.clamp(velocity, 0.05, 1.0)
     s.voices[idx].pos = 0.0
     s.voices[idx].age = 0.0
@@ -297,7 +305,9 @@ pub fn SamplerInstrument.render_block(
             } else {
                 let t = s.voices[vi].age
                 s.voices[vi].age += inv_sr
-                let sv: f32 = match params.builtin_drum {
+                let active_drum = if params.drum_map_mode { s.voices[vi].voice_drum } else { params.builtin_drum }
+                let hi_tom_mult: f32 = if params.drum_map_mode && s.voices[vi].pitch == 45u8 { 1.35 } else { 1.0 }
+                let sv: f32 = match active_drum {
                     .DanceKick => {
                         if t > 0.36 { s.voices[vi].active = false; 0.0 } else {
                             let freq = 50.0 + 160.0 * std.f32.exp(-t * 42.0)
@@ -391,7 +401,7 @@ pub fn SamplerInstrument.render_block(
                     }
                     .RackTom => {
                         if t > 0.36 { s.voices[vi].active = false; 0.0 } else {
-                            let freq = 108.0 + 78.0 * std.f32.exp(-t * 22.0)
+                            let freq = (108.0 + 78.0 * std.f32.exp(-t * 22.0)) * hi_tom_mult
                             s.voices[vi].drum_phase = std.f32.rem_euclid(s.voices[vi].drum_phase + freq * inv_sr, 1.0)
                             let stick = s.voices[vi].next_crisp_noise() * std.f32.exp(-t * 180.0) * 0.45
                             let body = std.f32.sin(s.voices[vi].drum_phase * std.f32.TAU) * std.f32.exp(-t * 10.5)

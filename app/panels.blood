@@ -141,13 +141,13 @@ pub fn draw_open_menu(s: DawState, mut v: ui.View<Msg>) {
                 draw_pill(mut v, "f_close", "x", false, c_crimson(), .SetMenu { menu: .None })
             }
             .Add => {
+                draw_pill(mut v, "a_kit", "+ Metal Drum Kit", true, c_crimson_hi(), .AddDrumKitTrack)
                 draw_pill(mut v, "a_chug", "+ Metal Chug", false, c_crimson(), .AddSynthTrack { preset_idx: 2u64 })
                 draw_pill(mut v, "a_org", "+ Boss Organ", false, c_crimson(), .AddSynthTrack { preset_idx: 3u64 })
                 draw_pill(mut v, "a_shred", "+ Shred Lead", false, c_crimson(), .AddSynthTrack { preset_idx: 4u64 })
                 draw_pill(mut v, "a_8bit", "+ 8-Bit Pulse", false, c_crimson(), .AddSynthTrack { preset_idx: 5u64 })
                 draw_pill(mut v, "a_mk", "+ Metal Kick", false, c_crimson(), .AddDrumTrack { drum: .MetalKick })
                 draw_pill(mut v, "a_ms", "+ Metal Snare", false, c_crimson(), .AddDrumTrack { drum: .MetalSnare })
-                draw_pill(mut v, "a_ch", "+ China Cymbal", false, c_crimson(), .AddDrumTrack { drum: .ChinaCymbal })
                 draw_pill(mut v, "a_vst", "+ VST / Kit", false, c_crimson(), .AddVstTrack)
             }
             .View => {
@@ -600,8 +600,18 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                         draw_param_row(mut v, "p_rv", "Reverb", fmt_f2(params.reverb_mix), params.reverb_mix, c_emerald(), .ReverbMix)
                     }
                     .Sampler { params } => {
-                        v.text("sm_tag", "SAMPLER / DRUM SYNTH", sec_st)
-                        draw_pill(mut v, "load_wav_btn", "Load WAV Sample...", true, c_crimson(), .LoadTrackWav)
+                        v.text("sm_tag", "SAMPLER / METAL DRUM KIT", sec_st)
+                        draw_pill(mut v, "dm_kit_tog", if params.drum_map_mode { "Drum Kit Roll (GM 36-53): ON" } else { "Drum Kit Roll (GM 36-53): OFF" }, params.drum_map_mode, c_crimson_hi(), .ToggleSamplerDrumMap)
+                        v.text("gr_sec", "1-CLICK METAL DRUM GROOVES", sec_st)
+                        v.row("gr_r1", ui.Box { gap: 4.0 }) { mut v =>
+                            draw_pill(mut v, "g_dk", "Double-Kick", false, c_crimson(), .StampDrumGroove { kind: .DoubleKick })
+                            draw_pill(mut v, "g_bb", "Blast Beat", false, c_crimson_hi(), .StampDrumGroove { kind: .BlastBeat })
+                        }
+                        v.row("gr_r2", ui.Box { gap: 4.0 }) { mut v =>
+                            draw_pill(mut v, "g_bd", "Breakdown", false, c_amber(), .StampDrumGroove { kind: .Breakdown })
+                            draw_pill(mut v, "g_tf", "Tom Fill", false, c_emerald(), .StampDrumGroove { kind: .TomFill })
+                        }
+                        draw_pill(mut v, "load_wav_btn", "Load WAV Sample...", false, c_crimson(), .LoadTrackWav)
                         draw_pill(mut v, "os_tog", if params.one_shot { "One-Shot Mode: ON" } else { "One-Shot Mode: OFF" }, params.one_shot, c_emerald(), .ToggleSamplerOneShot)
 
                         v.text("dr_sec", "BUILT-IN DRUM VOICES", sec_st)
