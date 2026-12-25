@@ -95,9 +95,13 @@ static const char *skip_ws(const char *p) {
 static const char *find_key_in_range(const char *start, const char *end, const char *key) {
     size_t klen = strlen(key);
     const char *p = start;
+    // Skip leading '{' so depth==0 represents top-level keys of this object!
+    p = skip_ws(p);
+    if (p < end && *p == '{') p++;
+    int depth = 0;
     while (p < end) {
         if (*p == '"') {
-            if ((size_t)(end - p) > klen + 2 && memcmp(p + 1, key, klen) == 0 && p[klen + 1] == '"') {
+            if (depth == 0 && (size_t)(end - p) > klen + 2 && memcmp(p + 1, key, klen) == 0 && p[klen + 1] == '"') {
                 const char *after = skip_ws(p + klen + 2);
                 if (after < end && *after == ':') return skip_ws(after + 1);
             }
@@ -106,6 +110,11 @@ static const char *find_key_in_range(const char *start, const char *end, const c
                 if (*p == '\\' && p + 1 < end) p++;
                 p++;
             }
+        } else if (*p == '{' || *p == '[') {
+            depth++;
+        } else if (*p == '}' || *p == ']') {
+            if (depth > 0) depth--;
+            else break;
         }
         p++;
     }
@@ -189,6 +198,7 @@ static float *parse_float_array(const char *arr_start, const char *arr_end, size
         char *nxt = NULL;
         float v = strtof(p, &nxt);
         if (nxt == p) break;
+        if (!isfinite(v)) v = 0.0f;
         if (n >= cap) {
             cap *= 2;
             float *nv = (float *)realloc(vals, cap * sizeof(float));
@@ -204,8 +214,8 @@ static float *parse_float_array(const char *arr_start, const char *arr_end, size
 
 static void free_nam_slot(NamInstance *inst) {
     if (!inst) return;
-    for (int a = 0; a < inst->num_arrays; a++) {
-        for (int l = 0; l < inst->arrays[a].num_layers; l++) {
+    for (int a = 0; a < NAM_MAX_ARRAYS; a++) {
+        for (int l = 0; l < NAM_MAX_LAYERS; l++) {
             free(inst->arrays[a].layers[l].ring);
             inst->arrays[a].layers[l].ring = NULL;
         }
@@ -274,6 +284,7 @@ int32_t req_nam_load(const uint8_t *path_utf8, size_t path_len) {
         if (!la_v || !la_end) { free_nam_slot(inst); free(json); return 0; }
 
         size_t w_off = 0;
+        int expected_in_sz = 1;
         const char *p = la_v + 1;
         while (p < la_end && inst->num_arrays < NAM_MAX_ARRAYS) {
             p = skip_ws(p);
@@ -283,7 +294,7 @@ int32_t req_nam_load(const uint8_t *path_utf8, size_t path_len) {
             if (!obj_end) break;
 
             NamWaveNetArray *arr = &inst->arrays[inst->num_arrays];
-            arr->input_size = parse_int_key(p, obj_end, "input_size", 1);
+            arr->input_size = parse_int_key(p, obj_end, "input_size", expected_in_sz);
             arr->condition_size = parse_int_key(p, obj_end, "condition_size", 1);
             arr->channels = parse_int_key(p, obj_end, "channels", 8);
             arr->head_size = parse_int_key(p, obj_end, "head_size", 8);
@@ -292,13 +303,21 @@ int32_t req_nam_load(const uint8_t *path_utf8, size_t path_len) {
             int gated = parse_bool_key(p, obj_end, "gated", 0);
             NamAct act = parse_act_key(p, obj_end, "activation");
 
-            if (arr->channels <= 0 || arr->channels > NAM_MAX_CH || arr->head_size <= 0 || arr->head_size > NAM_MAX_CH) {
+            if (arr->input_size != expected_in_sz ||
+                arr->condition_size < 1 || arr->condition_size > NAM_MAX_CH ||
+                arr->channels <= 0 || arr->channels > NAM_MAX_CH ||
+                arr->head_size <= 0 || arr->head_size > NAM_MAX_CH ||
+                arr->kernel_size < 1 || arr->kernel_size > 64) {
+                free_nam_slot(inst); free(json); return 0;
+            }
+            if (inst->num_arrays > 0 && arr->channels > inst->arrays[inst->num_arrays - 1].head_size) {
+                // Ensure carried head_acc matches array channels safely
                 free_nam_slot(inst); free(json); return 0;
             }
 
             // Rechannel conv1x1 weights: [channels, input_size]
             size_t rech_n = (size_t)arr->channels * (size_t)arr->input_size;
-            if (w_off + rech_n > nw) { free_nam_slot(inst); free(json); return 0; }
+            if (rech_n > nw - w_off) { free_nam_slot(inst); free(json); return 0; }
             arr->w_rechannel = weights + w_off;
             w_off += rech_n;
 
@@ -313,8 +332,9 @@ int32_t req_nam_load(const uint8_t *path_utf8, size_t path_len) {
                 if (*dp == ',') { dp++; continue; }
                 if (*dp == ']') break;
                 char *nxt = NULL;
-                int dil = (int)strtol(dp, &nxt, 10);
-                if (nxt == dp || dil <= 0) break;
+                long dil_l = strtol(dp, &nxt, 10);
+                if (nxt == dp || dil_l <= 0 || dil_l > 65536) { free_nam_slot(inst); free(json); return 0; }
+                int dil = (int)dil_l;
                 dp = nxt;
 
                 NamDilLayer *ly = &arr->layers[nl];
@@ -325,12 +345,14 @@ int32_t req_nam_load(const uint8_t *path_utf8, size_t path_len) {
                 ly->gated = gated;
                 ly->act = act;
 
-                int need_buf = dil * arr->kernel_size + 2;
-                int blen = 1;
-                while (blen < need_buf) blen <<= 1;
-                ly->buf_len = blen;
-                ly->buf_mask = blen - 1;
-                ly->ring = (float *)calloc((size_t)blen * (size_t)arr->channels, sizeof(float));
+                size_t need_buf = (size_t)dil * (size_t)arr->kernel_size + 2u;
+                size_t blen = 1u;
+                while (blen < need_buf && blen < (1u << 22)) blen <<= 1;
+                if (blen < need_buf) { free_nam_slot(inst); free(json); return 0; }
+                ly->buf_len = (int)blen;
+                ly->buf_mask = (int)(blen - 1u);
+                ly->ring = (float *)calloc(blen * (size_t)arr->channels, sizeof(float));
+                if (!ly->ring) { free_nam_slot(inst); free(json); return 0; }
 
                 int out_ch = gated ? (arr->channels * 2) : arr->channels;
                 size_t n_wconv = (size_t)out_ch * (size_t)arr->channels * (size_t)arr->kernel_size;
@@ -338,7 +360,8 @@ int32_t req_nam_load(const uint8_t *path_utf8, size_t path_len) {
                 size_t n_wcond = (size_t)out_ch * (size_t)arr->condition_size;
                 size_t n_w1x1  = (size_t)arr->channels * (size_t)arr->channels;
                 size_t n_b1x1  = (size_t)arr->channels;
-                if (w_off + n_wconv + n_bconv + n_wcond + n_w1x1 + n_b1x1 > nw) {
+                size_t layer_w = n_wconv + n_bconv + n_wcond + n_w1x1 + n_b1x1;
+                if (layer_w > nw - w_off) {
                     free_nam_slot(inst); free(json); return 0;
                 }
                 ly->w_conv = weights + w_off; w_off += n_wconv;
@@ -348,20 +371,26 @@ int32_t req_nam_load(const uint8_t *path_utf8, size_t path_len) {
                 ly->b_1x1  = weights + w_off; w_off += n_b1x1;
                 nl++;
             }
+            if (nl == 0) { free_nam_slot(inst); free(json); return 0; }
             arr->num_layers = nl;
 
             // Array head_rechannel: [head_size, channels] (+ optional head_bias)
             size_t n_wh = (size_t)arr->head_size * (size_t)arr->channels;
             size_t n_bh = arr->head_bias ? (size_t)arr->head_size : 0;
-            if (w_off + n_wh + n_bh > nw) { free_nam_slot(inst); free(json); return 0; }
+            if (n_wh + n_bh > nw - w_off) { free_nam_slot(inst); free(json); return 0; }
             arr->w_head = weights + w_off; w_off += n_wh;
             arr->b_head = arr->head_bias ? (weights + w_off) : NULL; w_off += n_bh;
 
+            expected_in_sz = arr->channels;
             inst->num_arrays++;
             p = obj_end + 1;
         }
         if (inst->num_arrays == 0) { free_nam_slot(inst); free(json); return 0; }
-        if (w_off < nw) inst->head_scale = weights[w_off++];
+        if (w_off < nw) {
+            float hs_w = weights[w_off++];
+            if (isfinite(hs_w)) inst->head_scale = hs_w;
+        }
+        if (!isfinite(inst->head_scale)) inst->head_scale = 0.02f;
         inst->in_use = 1;
     } else if (strncmp(arch_v, "\"LSTM\"", 6) == 0) {
         inst->arch = 2;
@@ -372,25 +401,33 @@ int32_t req_nam_load(const uint8_t *path_utf8, size_t path_len) {
         inst->lstm.hidden_size = hs;
         inst->lstm.h = (float *)calloc((size_t)nl * (size_t)hs, sizeof(float));
         inst->lstm.c = (float *)calloc((size_t)nl * (size_t)hs, sizeof(float));
+        if (!inst->lstm.h || !inst->lstm.c) { free_nam_slot(inst); free(json); return 0; }
+        // Compute exact expected weight count with vs without per-layer initial h0/c0 states
+        size_t total_no_hc = (size_t)hs + 1u;
+        for (int l = 0; l < nl; l++) {
+            int in_d = (l == 0) ? 1 : hs;
+            total_no_hc += (size_t)(4 * hs) * (size_t)(in_d + hs) + (size_t)(4 * hs);
+        }
+        size_t total_with_hc = total_no_hc + (size_t)nl * (size_t)(2 * hs);
+        int has_hc = (nw >= total_with_hc);
         size_t w_off = 0;
         for (int l = 0; l < nl; l++) {
             int in_d = (l == 0) ? 1 : hs;
             size_t n_w = (size_t)(4 * hs) * (size_t)(in_d + hs);
             size_t n_b = (size_t)(4 * hs);
-            if (w_off + n_w + n_b > nw) { free_nam_slot(inst); free(json); return 0; }
+            if (n_w + n_b > nw - w_off) { free_nam_slot(inst); free(json); return 0; }
             inst->lstm.w_ih[l] = weights + w_off;
-            inst->lstm.w_hh[l] = weights + w_off; // Row-major [4*hs, in_d + hs] per NeuralAmpModelerCore
+            inst->lstm.w_hh[l] = weights + w_off;
             w_off += n_w;
             inst->lstm.b_ih[l] = weights + w_off;
             w_off += n_b;
-            // Optional initial hidden/cell states (h0, c0) present in standard NAM LSTM files
-            if (w_off + (size_t)(2 * hs) + (size_t)hs + 1 <= nw) {
+            if (has_hc && (size_t)(2 * hs) <= nw - w_off) {
                 memcpy(inst->lstm.h + l * hs, weights + w_off, (size_t)hs * sizeof(float));
                 memcpy(inst->lstm.c + l * hs, weights + w_off + hs, (size_t)hs * sizeof(float));
                 w_off += (size_t)(2 * hs);
             }
         }
-        if (w_off + (size_t)hs + 1 > nw) { free_nam_slot(inst); free(json); return 0; }
+        if ((size_t)hs + 1u > nw - w_off) { free_nam_slot(inst); free(json); return 0; }
         inst->lstm.w_head = weights + w_off; w_off += (size_t)hs;
         inst->lstm.b_head = weights[w_off];
         inst->in_use = 1;
@@ -416,10 +453,11 @@ void req_nam_unload_all(void) {
 }
 
 static float process_wavenet_sample(NamInstance *inst, float x) {
-    float arr_in[NAM_MAX_CH];
-    float head_acc[NAM_MAX_CH];
-    float layer_out[NAM_MAX_CH];
-    float z[NAM_MAX_CH * 2];
+    if (!isfinite(x)) x = 0.0f;
+    float arr_in[NAM_MAX_CH] = {0};
+    float head_acc[NAM_MAX_CH] = {0};
+    float layer_out[NAM_MAX_CH] = {0};
+    float z[NAM_MAX_CH * 2] = {0};
 
     arr_in[0] = x;
     int cur_in_sz = 1;
@@ -492,15 +530,17 @@ static float process_wavenet_sample(NamInstance *inst, float x) {
     }
 
     float y = head_acc[0] * inst->head_scale;
-    if (y > 4.0f) y = 4.0f;
+    if (!isfinite(y)) y = 0.0f;
+    else if (y > 4.0f) y = 4.0f;
     else if (y < -4.0f) y = -4.0f;
     return y;
 }
 
 static float process_lstm_sample(NamInstance *inst, float x) {
+    if (!isfinite(x)) x = 0.0f;
     int nl = inst->lstm.num_layers;
     int hs = inst->lstm.hidden_size;
-    float in_vec[64];
+    float in_vec[64] = {0};
     in_vec[0] = x;
     int in_d = 1;
 
@@ -536,6 +576,9 @@ static float process_lstm_sample(NamInstance *inst, float x) {
     float y = inst->lstm.b_head;
     const float *last_h = inst->lstm.h + (nl - 1) * hs;
     for (int j = 0; j < hs; j++) y += inst->lstm.w_head[j] * last_h[j];
+    if (!isfinite(y)) y = 0.0f;
+    else if (y > 4.0f) y = 4.0f;
+    else if (y < -4.0f) y = -4.0f;
     return y;
 }
 

@@ -34,8 +34,10 @@ static volatile LONG  g_underruns  = 0;
 static HANDLE         g_audio_thread = NULL;
 static HWAVEOUT       g_wave_out = NULL;
 static uint32_t       g_sample_rate = 44100u;
+static volatile LONG  g_ring_flush_req = 0;
 
 static inline int16_t float_to_i16(float x) {
+    if (!(x == x)) return 0; // NaN guard
     if (x > 1.0f) x = 1.0f;
     else if (x < -1.0f) x = -1.0f;
     return (int16_t)(x * 32767.0f);
@@ -44,6 +46,10 @@ static inline int16_t float_to_i16(float x) {
 static void fill_wave_block(int16_t *dst, uint32_t frames) {
     LONG r = InterlockedCompareExchange(&g_ring_read, 0, 0);
     LONG w = InterlockedCompareExchange(&g_ring_write, 0, 0);
+    if (InterlockedExchange(&g_ring_flush_req, 0) != 0) {
+        r = w;
+        InterlockedExchange(&g_ring_read, r);
+    }
     uint32_t avail = (uint32_t)(w - r);
     if (avail > REQ_RING_CAP) avail = 0;
 
@@ -175,8 +181,8 @@ uint32_t req_audio_push(const float *left, size_t left_len, const float *right, 
 }
 
 void req_audio_flush(void) {
-    LONG w = InterlockedCompareExchange(&g_ring_write, 0, 0);
-    InterlockedExchange(&g_ring_read, w);
+    // Signal consumer thread to advance g_ring_read safely (preserves strict SPSC ownership!)
+    InterlockedExchange(&g_ring_flush_req, 1);
 }
 
 uint32_t req_audio_underruns(void) {
@@ -551,8 +557,8 @@ typedef struct ReqVstRect {
 static intptr_t req_vst_host_cb(void *effect, int32_t opcode, int32_t index, intptr_t value, void *ptr, float opt) {
     (void)effect; (void)index; (void)value; (void)opt;
     if (opcode == 1) return 2400; // audioMasterVersion
-    if (opcode == 23) return 44100; // audioMasterGetSampleRate
-    if (opcode == 24) return 512; // audioMasterGetBlockSize
+    if (opcode == 16) return 44100; // audioMasterGetSampleRate
+    if (opcode == 17) return 512; // audioMasterGetBlockSize
     if (opcode == 32 && ptr) { memcpy(ptr, "RequiemDAW", 11); return 1; }
     if (opcode == 33 && ptr) { memcpy(ptr, "RequiemDAW", 11); return 1; }
     return 0;
@@ -1008,6 +1014,14 @@ int32_t req_transcode_audio(
     if (n1 <= 0 || n2 <= 0) return 0;
     win_in[n1] = L'\0';
     win_out[n2] = L'\0';
+    // Reject quotes / trailing backslashes / control chars to prevent ffmpeg argument injection!
+    for (int i = 0; i < n1; i++) {
+        if (win_in[i] == L'"' || win_in[i] < 32) return 0;
+    }
+    for (int i = 0; i < n2; i++) {
+        if (win_out[i] == L'"' || win_out[i] < 32) return 0;
+    }
+    if (win_in[n1 - 1] == L'\\' || win_out[n2 - 1] == L'\\') return 0;
 
     const wchar_t *codec = L"-c:a libmp3lame -b:a 320k";
     if (fmt_kind == 1) codec = L"-c:a libvorbis -q:a 7";

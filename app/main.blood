@@ -15,34 +15,37 @@ fn draw_studio(s: DawState, mut v: ui.View<Msg>) {
     let ctrl = ui.Mods { ctrl: true }
     let shift = ui.Mods { shift: true }
     let csh = ui.Mods { ctrl: true, shift: true }
+    let no_modal = !s.any_modal_open()
     v.key(.Space, ui.Mods {}, .TogglePlay)
-    v.key(.Delete, ui.Mods {}, .DeleteSelectedNotes)
-    v.key(.Backspace, ui.Mods {}, .DeleteSelectedNotes)
-    v.key(.Char { ch: 122u32 }, ctrl, .Undo)                       // Ctrl+Z
-    v.key(.Char { ch: 121u32 }, ctrl, .Redo)                       // Ctrl+Y
-    v.key(.Char { ch: 97u32 }, ctrl, .SelectAllNotes)              // Ctrl+A
-    v.key(.Char { ch: 99u32 }, ctrl, .CopyNotes)                   // Ctrl+C
-    v.key(.Char { ch: 118u32 }, ctrl, .PasteNotes)                 // Ctrl+V
-    v.key(.Char { ch: 100u32 }, ctrl, .DuplicateSelectedNotes)     // Ctrl+D
-    v.key(.Char { ch: 108u32 }, ctrl, .ApplyPrTool { kind: .Legato })      // Ctrl+L
-    v.key(.Char { ch: 97u32 }, csh, .ApplyPrTool { kind: .Arpeggiate })    // Ctrl+Shift+A
-    v.key(.Char { ch: 115u32 }, csh, .ApplyPrTool { kind: .Strum })        // Ctrl+Shift+S
-    v.key(.Char { ch: 114u32 }, csh, .ApplyPrTool { kind: .Humanize })     // Ctrl+Shift+R
-    v.key(.Char { ch: 112u32 }, csh, .ApplyPrTool { kind: .PowerChord })   // Ctrl+Shift+P
-    v.key(.Up, ui.Mods {}, .TransposeSelected { semitones: 1 })
-    v.key(.Down, ui.Mods {}, .TransposeSelected { semitones: -1 })
-    v.key(.Up, shift, .TransposeSelected { semitones: 12 })
-    v.key(.Down, shift, .TransposeSelected { semitones: -12 })
-    v.key(.Left, ui.Mods {}, .NudgeSelected { beats: -s.snap_step() })
-    v.key(.Right, ui.Mods {}, .NudgeSelected { beats: s.snap_step() })
-    v.key(.Enter, ui.Mods {}, .OpenNoteProps)
-    v.key(.Escape, ui.Mods {}, .CloseNoteProps)
-    if !s.typing_piano {
-        v.key(.Char { ch: 115u32 }, ui.Mods {}, .ToggleSelectedSlide) // 's' toggles FL Slide on selected notes
+    v.key(.Escape, ui.Mods {}, .CloseTopModal)
+    if no_modal {
+        v.key(.Delete, ui.Mods {}, .DeleteSelectedNotes)
+        v.key(.Backspace, ui.Mods {}, .DeleteSelectedNotes)
+        v.key(.Char { ch: 122u32 }, ctrl, .Undo)                       // Ctrl+Z
+        v.key(.Char { ch: 121u32 }, ctrl, .Redo)                       // Ctrl+Y
+        v.key(.Char { ch: 97u32 }, ctrl, .SelectAllNotes)              // Ctrl+A
+        v.key(.Char { ch: 99u32 }, ctrl, .CopyNotes)                   // Ctrl+C
+        v.key(.Char { ch: 118u32 }, ctrl, .PasteNotes)                 // Ctrl+V
+        v.key(.Char { ch: 100u32 }, ctrl, .DuplicateSelectedNotes)     // Ctrl+D
+        v.key(.Char { ch: 108u32 }, ctrl, .ApplyPrTool { kind: .Legato })      // Ctrl+L
+        v.key(.Char { ch: 97u32 }, csh, .ApplyPrTool { kind: .Arpeggiate })    // Ctrl+Shift+A
+        v.key(.Char { ch: 115u32 }, csh, .ApplyPrTool { kind: .Strum })        // Ctrl+Shift+S
+        v.key(.Char { ch: 114u32 }, csh, .ApplyPrTool { kind: .Humanize })     // Ctrl+Shift+R
+        v.key(.Char { ch: 112u32 }, csh, .ApplyPrTool { kind: .PowerChord })   // Ctrl+Shift+P
+        v.key(.Up, ui.Mods {}, .TransposeSelected { semitones: 1 })
+        v.key(.Down, ui.Mods {}, .TransposeSelected { semitones: -1 })
+        v.key(.Up, shift, .TransposeSelected { semitones: 12 })
+        v.key(.Down, shift, .TransposeSelected { semitones: -12 })
+        v.key(.Left, ui.Mods {}, .NudgeSelected { beats: -s.snap_step() })
+        v.key(.Right, ui.Mods {}, .NudgeSelected { beats: s.snap_step() })
+        v.key(.Enter, ui.Mods {}, .OpenNoteProps)
+        if !s.typing_piano {
+            v.key(.Char { ch: 115u32 }, ui.Mods {}, .ToggleSelectedSlide) // 's' toggles FL Slide on selected notes
+        }
     }
 
     // 2-Octave QWERTY Typing-to-Piano when `Keys` is active!
-    if s.typing_piano {
+    if s.typing_piano && no_modal {
         let lower_map: [(u32, u8)] = [
             (122u32, 60u8), (115u32, 61u8), (120u32, 62u8), (100u32, 63u8), (99u32, 64u8),
             (118u32, 65u8), (103u32, 66u8), (98u32, 67u8), (104u32, 68u8), (110u32, 69u8),
@@ -968,6 +971,7 @@ pub fn main() -> u8 {
                 state.core.sync_slots()
                 state.track_states.push(.Ready)
                 state.selected_track = state.core.project.tracks.len() - 1u64
+                state.sync_selection_and_track_states()
                 state.show_pr_tools = true
                 state.pr_scroll_y = std.f32.clamp((108.0 - 54.0) * state.pr_row_h - 10.0, 0.0, 2200.0)
             }

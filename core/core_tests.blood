@@ -228,3 +228,44 @@ test "pure-blood FIPS 180-4 sha256 matches official NIST test vectors and curate
     }
     assert(verified_cnt >= 5u64)
 }
+
+test "red-team regression: hostile sfz, flp, prismkit, and json inputs never crash or traverse" {
+    // 1. Hostile SFZ integer/octave overflow & path traversal safety
+    assert(sfz_parse_pitch("999999999999999999999999999", 60u8) == 127u8)
+    assert(sfz_parse_pitch("-999999999999999999999999999", 60u8) == 0u8)
+    assert(sfz_parse_pitch("c9999999999999", 60u8) <= 127u8)
+    assert(sfz_parse_pitch("c-9999999999999", 60u8) <= 127u8)
+    assert(sanitize_filename_stem("..\\..\\evil:name*?.wav") == "______evil_name___wav")
+
+    // 2. Hostile FLP binary TLV claiming huge varint length never panics
+    let flp_bad: Vec<u8> = [
+        70u8, 76u8, 104u8, 100u8, 6u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 96u8, 0u8,
+        70u8, 76u8, 100u8, 116u8, 10u8, 0u8, 0u8, 0u8,
+        208u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x7Fu8, 1u8, 2u8, 3u8, 4u8,
+    ]
+    let flp_res = import_flp_bytes(flp_bad.view_of(), "HostileFLP") catch { _ => Project.new_empty() }
+    assert(flp_res.bpm >= 20.0 && flp_res.bpm <= 400.0)
+
+    // 3. Hostile .prismkit with out-of-bounds frame_offset drops invalid region cleanly
+    let kit_json = "{\"name\":\"Evil\",\"regions\":[{\"root_note\":60,\"frame_offset\":999999999999,\"frame_count\":1000}]}"
+    let kb: Vec<u8> = [80u8, 82u8, 77u8, 75u8, 73u8, 84u8, 48u8, 49u8]
+    let jlen = kit_json.len().to_u32()
+    kb.push((jlen & 0xFFu32).to_u8())
+    kb.push(((jlen >> 8u32) & 0xFFu32).to_u8())
+    kb.push(((jlen >> 16u32) & 0xFFu32).to_u8())
+    kb.push(((jlen >> 24u32) & 0xFFu32).to_u8())
+    for i in 0..kit_json.len() { kb.push(kit_json.byte(i)) }
+    // 4 bytes = 1 stereo PCM16 frame
+    kb.push(0u8); kb.push(0u8); kb.push(0u8); kb.push(0u8)
+    let kit_dec: Option<RequiemKit> = try decode_kit_bytes(kb.view_of())
+    assert(kit_dec is .Some(k) && k.regions.is_empty())
+
+    // 4. Hostile .requiem.json with huge BPM, inverted loop, huge clip length, huge master_volume
+    let evil_json = "{\"name\":\"Evil\",\"bpm\":999999,\"loop_start_beat\":32,\"loop_end_beat\":4,\"master_volume\":99.0,\"next_id\":1e30,\"patterns\":[{\"id\":1,\"name\":\"P\",\"length_beats\":1e20,\"notes\":[]}],\"tracks\":[{\"id\":2,\"name\":\"T\",\"clips\":[{\"id\":3,\"pattern_id\":1,\"start_beat\":0,\"length_beats\":1e20}]}]}"
+    let ej = decode_project_json(evil_json) catch { _ => Project.new_empty() }
+    assert(ej.bpm >= 20.0 && ej.bpm <= 400.0)
+    assert(ej.loop_end_beat > ej.loop_start_beat)
+    assert(ej.master_volume <= 1.5)
+    assert(ej.patterns[0u64].length_beats <= 4096.0)
+    assert(ej.tracks[0u64].clips[0u64].length_beats <= 4096.0)
+}

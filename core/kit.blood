@@ -131,13 +131,35 @@ pub fn decode_kit_bytes(data: [u8]) -> RequiemKit fails { KitError } {
         right.push(kit_i16_le(data, off + 2u64).to_f32() / 32768.0)
     }
 
+    // Validate every region's frame_offset & frame_count strictly within total_frames (zero OOB/overflow!)
+    let valid_regions: Vec<KitRegion> = []
+    for rg in regions {
+        if rg.frame_offset < total_frames && rg.frame_count > 0u64 {
+            let safe_cnt = std.num.min(rg.frame_count, total_frames - rg.frame_offset)
+            valid_regions.push(KitRegion {
+                root_note: rg.root_note,
+                lo_note: rg.lo_note,
+                hi_note: rg.hi_note,
+                lo_vel: rg.lo_vel,
+                hi_vel: rg.hi_vel,
+                one_shot: rg.one_shot,
+                sample_rate: rg.sample_rate,
+                frame_offset: rg.frame_offset,
+                frame_count: safe_cnt,
+                loop_start: rg.loop_start,
+                loop_end: rg.loop_end,
+                free_ring: rg.free_ring,
+            })
+        }
+    }
+
     RequiemKit {
         name: kj_str(root, "name", "Portable Kit"),
         source_plugin: kj_str(root, "source_plugin", "Unknown"),
         is_drum_kit: kj_bool(root, "is_drum_kit", false),
         release_secs: kj_f32(root, "release_secs", 0.12),
         ref_velocity: kj_f32(root, "ref_velocity", 0.0),
-        regions: move regions,
+        regions: move valid_regions,
         left: move left,
         right: move right,
     }

@@ -69,10 +69,15 @@ priv fn sfz_parse_i64(s: str, fb: i64) -> i64 {
     else if t.byte(0u64) == 43u8 { pos = 1u64 }
     let acc: i64 = 0
     let any = false
+    let digits: u64 = 0u64
     while pos < t.len() {
         let b = t.byte(pos)
         if b >= 48u8 && b <= 57u8 {
-            acc = acc * 10 + (b - 48u8).to_i64()
+            // Saturate before 18 digits so i64 multiplication can NEVER overflow!
+            if digits < 15u64 {
+                acc = acc * 10 + (b - 48u8).to_i64()
+            }
+            digits += 1u64
             any = true
             pos += 1u64
         } else { break }
@@ -133,7 +138,7 @@ pub fn sfz_parse_pitch(s: str, fb: u8) -> u8 {
         if b1 == 35u8 { pc += 1; idx += 1u64 }       // '#'
         else if b1 == 98u8 { pc -= 1; idx += 1u64 }  // 'b'
     }
-    let oct = sfz_parse_i64(t[idx..t.len()].clone(), 4)
+    let oct = std.num.clamp(sfz_parse_i64(t[idx..t.len()].clone(), 4), -2, 10)
     std.num.clamp((oct + 1) * 12 + pc, 0, 127).to_u8()
 }
 
@@ -237,14 +242,17 @@ priv fn sfz_append_wav_bytes(data: [u8], gain: f32, mut out_l: Vec<f32>, mut out
     let nframes = d_len / fbytes
     if nframes == 0u64 { return .None }
     let offset = out_l.len()
-    for f in 0..nframes {
+    // Cap total accumulated SFZ PCM at 32M stereo frames (~256 MB) to prevent OOM DoS
+    if offset >= 32000000u64 { return .None }
+    let capped_frames = std.num.min(nframes, 32000000u64 - offset)
+    for f in 0..capped_frames {
         let base = d_start + f * fbytes
         let l = sfz_decode_val(data, base, fmt_tag, bits) * gain
         let r = if ch > 1u64 { sfz_decode_val(data, base + bps, fmt_tag, bits) * gain } else { l }
-        out_l.push(l)
-        out_r.push(r)
+        out_l.push(if l == l && l > -16.0 && l < 16.0 { l } else { 0.0 })
+        out_r.push(if r == r && r > -16.0 && r < 16.0 { r } else { 0.0 })
     }
-    .Some((sr, offset, nframes))
+    .Some((sr, offset, capped_frames))
 }
 
 /// Parse an `.sfz` text into raw region states (exported for unit testing without needing disk audio).
@@ -354,20 +362,42 @@ priv fn parse_sfz_regions(text: str) -> Vec<SfzState> {
     out
 }
 
-/// Expand SFZ v2 `#include "sub/file.sfzh"` directives recursively (depth-capped & traversal-safe).
-priv fn expand_sfz_includes(text: str, base_dir: str, depth: u64) -> str needs { std.sys.Fs } {
-    if depth == 0u64 || !text.contains("#include") {
+/// Strict relative-path validator for SFZ `#include` and `sample=`/`default_path=`:
+/// blocks `..` traversal, drive letters (`:`), leading `/` or `\`, and UNC `\\` paths!
+priv fn is_safe_sfz_rel_path(rel: str) -> bool {
+    if rel.is_empty() || rel.len() > 260u64 { return false }
+    if rel.starts_with("/") || rel.starts_with("\\") || rel.contains("..") || rel.contains(":") {
+        return false
+    }
+    true
+}
+
+/// Expand SFZ v2 `#include "sub/file.sfzh"` directives recursively (depth-, byte-, and traversal-safe).
+priv fn expand_sfz_includes(text: str, base_dir: str, depth: u64, mut budget: u64) -> str needs { std.sys.Fs } {
+    if depth == 0u64 || budget == 0u64 || !text.contains("#include") {
         return text.clone()
     }
-    let out = std.bytes.Bytes.with_capacity(text.len() + 256u64)
+    let out = std.bytes.Bytes.with_capacity(std.num.min(text.len() + 256u64, 2097152u64))
     let start: u64 = 0u64
     let n = text.len()
     let i: u64 = 0u64
-    while i <= n {
+    while i <= n && out.len() < 2097152u64 {
         let is_nl = i == n || text.byte(i) == 10u8
         if is_nl {
-            let line = sfz_trim(text[start..i])
-            if line.contains("#include") {
+            // Strip `//` comments BEFORE checking for `#include`!
+            let raw_line = text[start..i]
+            let c_end = raw_line.len()
+            let ci: u64 = 0u64
+            while ci + 1u64 < raw_line.len() {
+                if raw_line.byte(ci) == 47u8 && raw_line.byte(ci + 1u64) == 47u8 {
+                    c_end = ci
+                    break
+                }
+                ci += 1u64
+            }
+            let line = sfz_trim(raw_line[0u64..c_end])
+            if line.contains("#include") && budget > 0u64 {
+                budget -= 1u64
                 // Preserve any header token before `#include` (e.g. `<group> #include "data/Soft.sfzh"`)
                 let q1: Option<u64> = .None
                 let q2: Option<u64> = .None
@@ -385,18 +415,18 @@ priv fn expand_sfz_includes(text: str, base_dir: str, depth: u64) -> str needs {
                 }
                 if q1 is .Some(a) && q2 is .Some(b) && b > a + 1u64 {
                     let rel = line[(a + 1u64)..b].clone()
-                    if !rel.contains("..") && !rel.starts_with("/") && !rel.starts_with("\\") {
+                    if is_safe_sfz_rel_path(rel) {
                         let full = std.path.join(base_dir, rel)
                         let sub = std.sys.Fs.read_text(full) catch { _ => "" }
-                        if !sub.is_empty() {
-                            let expanded = expand_sfz_includes(sub, sfz_dir_of(full), depth - 1u64)
+                        if !sub.is_empty() && sub.len() < 1048576u64 {
+                            let expanded = expand_sfz_includes(sub, sfz_dir_of(full), depth - 1u64, mut budget)
                             out.push_str(expanded)
                             out.push_byte(10u8)
                         }
                     }
                 }
             } else {
-                out.push_str(text[start..i])
+                out.push_str(raw_line)
                 out.push_byte(10u8)
             }
             start = i + 1u64
@@ -409,9 +439,10 @@ priv fn expand_sfz_includes(text: str, base_dir: str, depth: u64) -> str needs {
 /// Load a standard `.sfz` multi-sample drum kit or electric guitar DI pack directly into a `RequiemKit`!
 pub fn load_sfz_file(path: str) -> RequiemKit needs { std.sys.Fs } fails { std.sys.IoError, SfzError } {
     let raw_text = try { std.sys.Fs.read_text(path)? } catch { std.Malformed { .. } => fail .EmptyFile, _ => ? }
-    if raw_text.is_empty() { fail .EmptyFile }
+    if raw_text.is_empty() || raw_text.len() > 4194304u64 { fail .EmptyFile }
     let base_dir = sfz_dir_of(path)
-    let text = expand_sfz_includes(raw_text, base_dir, 5u64)
+    let inc_budget: u64 = 64u64
+    let text = expand_sfz_includes(raw_text, base_dir, 5u64, mut inc_budget)
     let parsed = parse_sfz_regions(text)
     if parsed.is_empty() { fail .NoPlayableRegions }
 
@@ -431,6 +462,7 @@ pub fn load_sfz_file(path: str) -> RequiemKit needs { std.sys.Fs } fails { std.s
         } else {
             st.sample.clone()
         }
+        if !is_safe_sfz_rel_path(rel_path) { continue }
         let full = std.path.join(base_dir, rel_path)
         let bytes_opt: Option<Vec<u8>> = try std.sys.Fs.read(full)
         let .Some(bytes) = move bytes_opt else { continue }

@@ -1006,21 +1006,28 @@ static int init_vst3_on_sta(ReqVstInst *inst, const wchar_t *dll_path) {
     int32_t need_ch = total_ch > total_in_ch ? total_ch : total_in_ch;
     alloc_inst_buffers(inst, need_ch > 2 ? need_ch : 2);
 
-    // Wire AudioBusBuffers pointers
+    // Wire AudioBusBuffers pointers strictly within inst->alloc_ch (<= REQ_VST_MAX_CH)
     int32_t in_off = 0;
     for (int32_t i = 0; i < aud_ins; i++) {
-        inst->vst3_in_bus_bufs[i].numChannels = in_ch_cnt[i];
+        int32_t ch = in_ch_cnt[i];
+        if (ch > inst->alloc_ch) ch = inst->alloc_ch;
+        if (in_off + ch > inst->alloc_ch) in_off = 0;
+        inst->vst3_in_bus_bufs[i].numChannels = ch;
         inst->vst3_in_bus_bufs[i].silenceFlags = ~0ULL;
         inst->vst3_in_bus_bufs[i].channelBuffers32 = &inst->in_ch[in_off];
-        in_off += in_ch_cnt[i];
+        in_off += ch;
         if (in_off >= inst->alloc_ch) in_off = 0;
     }
     int32_t ch_off = 0;
     for (int32_t i = 0; i < aud_outs; i++) {
-        inst->vst3_out_bus_bufs[i].numChannels = inst->vst3_out_ch[i];
+        int32_t ch = inst->vst3_out_ch[i];
+        if (ch > inst->alloc_ch) ch = inst->alloc_ch;
+        if (ch_off + ch > inst->alloc_ch) ch_off = 0;
+        inst->vst3_out_ch[i] = ch;
+        inst->vst3_out_bus_bufs[i].numChannels = ch;
         inst->vst3_out_bus_bufs[i].silenceFlags = 0;
         inst->vst3_out_bus_bufs[i].channelBuffers32 = &inst->out_ch[ch_off];
-        ch_off += inst->vst3_out_ch[i];
+        ch_off += ch;
         if (ch_off >= inst->alloc_ch) ch_off = 0;
     }
 
@@ -1169,14 +1176,21 @@ int32_t req_vst_create(const uint8_t *path_utf8, size_t path_len, const uint8_t 
     InitializeCriticalSection(&inst->midi_cs);
 
     int wn = MultiByteToWideChar(CP_UTF8, 0, (const char *)path_utf8, (int)path_len, inst->path, 1023);
-    if (wn <= 0) {
+    // Reject empty, UNC network paths (\\server\share), or non-.dll/.vst3 binaries!
+    int path_ok = (wn >= 5);
+    if (path_ok && inst->path[0] == L'\\' && inst->path[1] == L'\\') path_ok = 0;
+    if (path_ok) {
+        inst->path[wn] = L'\0';
+        const wchar_t *dot = wcsrchr(inst->path, L'.');
+        if (!dot || (_wcsicmp(dot, L".vst3") != 0 && _wcsicmp(dot, L".dll") != 0)) path_ok = 0;
+    }
+    if (!path_ok) {
         inst->in_use = 0;
         DeleteCriticalSection(&inst->audio_cs);
         DeleteCriticalSection(&inst->midi_cs);
         LeaveCriticalSection(&g_pool_cs);
         return 0;
     }
-    inst->path[wn] = L'\0';
     wcscpy_s(inst->gui_title, 256, L"Requiem Live VST");
     if (state && state_len > 0) {
         inst->init_state = (uint8_t *)malloc(state_len);
@@ -1186,6 +1200,15 @@ int32_t req_vst_create(const uint8_t *path_utf8, size_t path_len, const uint8_t 
         }
     }
     inst->sta_thread = CreateThread(NULL, 0, req_vst_sta_worker, inst, 0, NULL);
+    if (!inst->sta_thread) {
+        free(inst->init_state);
+        inst->init_state = NULL;
+        inst->in_use = 0;
+        DeleteCriticalSection(&inst->audio_cs);
+        DeleteCriticalSection(&inst->midi_cs);
+        LeaveCriticalSection(&g_pool_cs);
+        return 0;
+    }
     LeaveCriticalSection(&g_pool_cs);
     return slot + 1; // 1-indexed handle
 }
@@ -1199,17 +1222,32 @@ int32_t req_vst_status(int32_t handle) {
 
 void req_vst_destroy(int32_t handle) {
     if (handle <= 0 || handle > REQ_MAX_VSTS) return;
+    ensure_pool_init();
+    EnterCriticalSection(&g_pool_cs);
     ReqVstInst *inst = &g_vsts[handle - 1];
-    if (!inst->in_use) return;
+    if (!inst->in_use) { LeaveCriticalSection(&g_pool_cs); return; }
+    InterlockedExchange(&inst->status, REQ_VST_ST_NONE);
     InterlockedExchange(&inst->want_destroy, 1);
-    if (inst->sta_thread) {
-        WaitForSingleObject(inst->sta_thread, 2500);
-        CloseHandle(inst->sta_thread);
-        inst->sta_thread = NULL;
+    HANDLE th = inst->sta_thread;
+    inst->sta_thread = NULL;
+    LeaveCriticalSection(&g_pool_cs);
+
+    DWORD wait_res = WAIT_OBJECT_0;
+    if (th) {
+        wait_res = WaitForSingleObject(th, 4000);
+        CloseHandle(th);
     }
-    DeleteCriticalSection(&inst->audio_cs);
-    DeleteCriticalSection(&inst->midi_cs);
-    inst->in_use = 0;
+    EnterCriticalSection(&g_pool_cs);
+    if (wait_res == WAIT_OBJECT_0) {
+        // Wait until any in-flight audio/midi callback exits before deleting CS
+        EnterCriticalSection(&inst->audio_cs);
+        LeaveCriticalSection(&inst->audio_cs);
+        DeleteCriticalSection(&inst->audio_cs);
+        DeleteCriticalSection(&inst->midi_cs);
+        inst->in_use = 0;
+    }
+    // If STA thread timed out, leave slot marked in_use (retired) so it is NEVER overwritten (zero UAF)!
+    LeaveCriticalSection(&g_pool_cs);
 }
 
 void req_vst_destroy_all(void) {
@@ -1257,8 +1295,8 @@ int32_t req_vst_process(
     size_t out_r_len
 ) {
     if (handle <= 0 || handle > REQ_MAX_VSTS || !out_l || !out_r) return 0;
-    size_t frames = out_l_len < out_r_len ? out_l_len : out_r_len;
-    if (frames == 0 || frames > REQ_VST_MAX_BLK) return 0;
+    size_t total_frames = out_l_len < out_r_len ? out_l_len : out_r_len;
+    if (total_frames == 0) return 0;
 
     ReqVstInst *inst = &g_vsts[handle - 1];
     if (!inst->in_use || InterlockedCompareExchange(&inst->status, 0, 0) != REQ_VST_ST_READY) return 0;
@@ -1266,7 +1304,7 @@ int32_t req_vst_process(
     // Non-blocking lock so audio thread NEVER stutters during plugin preset switches!
     if (!TryEnterCriticalSection(&inst->audio_cs)) return 0;
 
-    // Drain MIDI queue
+    // Drain MIDI queue once for the first sub-chunk
     ReqMidiMsg local_midi[REQ_VST_MAX_MIDI];
     int32_t mcnt = 0;
     EnterCriticalSection(&inst->midi_cs);
@@ -1277,106 +1315,132 @@ int32_t req_vst_process(
     }
     LeaveCriticalSection(&inst->midi_cs);
 
-    // Zero output buffers
-    for (int32_t c = 0; c < inst->alloc_ch; c++) {
-        memset(inst->out_ch[c], 0, frames * sizeof(float));
-    }
+    // Chunk strictly to <= 512 frames per call to match effSetBlockSize / maxSamplesPerBlock (zero heap overflow!)
+    size_t offset = 0;
+    while (offset < total_frames) {
+        size_t frames = total_frames - offset;
+        if (frames > 512u) frames = 512u;
+        int32_t chunk_mcnt = (offset == 0) ? mcnt : 0;
 
-    if (!inst->is_vst3 && inst->vst2 && inst->vst2->process_replacing) {
-        inst->vst2_time.samplePos = inst->sample_pos;
-        inst->vst2_time.sampleRate = 44100.0;
-        inst->vst2_time.ppqPos = beat;
-        inst->vst2_time.tempo = bpm > 20.0 ? bpm : 120.0;
-        inst->vst2_time.timeSigNumerator = 4;
-        inst->vst2_time.timeSigDenominator = 4;
-        inst->vst2_time.flags = (1 << 9) | (1 << 10) | (1 << 13) | (playing ? (1 << 1) : 0);
-
-        if (mcnt > 0 && inst->vst2->dispatcher) {
-            inst->vst2_evs.numEvents = mcnt;
-            inst->vst2_evs.reserved = 0;
-            for (int32_t i = 0; i < mcnt; i++) {
-                ReqVst2MidiEvent *me = &inst->vst2_ev_pool[i];
-                memset(me, 0, sizeof(*me));
-                me->type = 1;
-                me->byteSize = (int32_t)sizeof(ReqVst2MidiEvent);
-                me->midiData[0] = (char)local_midi[i].status;
-                me->midiData[1] = (char)local_midi[i].data1;
-                me->midiData[2] = (char)local_midi[i].data2;
-                inst->vst2_evs.events[i] = me;
-            }
-            inst->vst2->dispatcher(inst->vst2, 25, 0, 0, &inst->vst2_evs, 0.0f); // effProcessEvents
+        for (int32_t c = 0; c < inst->alloc_ch; c++) {
+            memset(inst->out_ch[c], 0, frames * sizeof(float));
         }
-        inst->vst2->process_replacing(inst->vst2, inst->in_ch, inst->out_ch, (int32_t)frames);
-    } else if (inst->is_vst3 && inst->vst3_proc) {
-        inst->vst3_evlist.count = 0;
-        for (int32_t i = 0; i < mcnt; i++) {
-            uint8_t st = local_midi[i].status & 0xF0u;
-            uint8_t d1 = local_midi[i].data1 & 0x7Fu;
-            uint8_t d2 = local_midi[i].data2 & 0x7Fu;
-            if (st == 0x90u && d2 > 0) {
-                Vst3Event ev;
-                memset(&ev, 0, sizeof(ev));
-                ev.type = 0; // kNoteOnEvent
-                ev.flags = 1;
-                ev.ppqPosition = beat;
-                ev.noteOn.channel = 0;
-                ev.noteOn.pitch = (int16_t)d1;
-                ev.noteOn.velocity = (float)d2 / 127.0f;
-                ev.noteOn.noteId = (int32_t)d1;
-                inst->vst3_evlist.events[inst->vst3_evlist.count++] = ev;
-            } else if (st == 0x80u || (st == 0x90u && d2 == 0)) {
-                Vst3Event ev;
-                memset(&ev, 0, sizeof(ev));
-                ev.type = 1; // kNoteOffEvent
-                ev.flags = 1;
-                ev.ppqPosition = beat;
-                ev.noteOff.channel = 0;
-                ev.noteOff.pitch = (int16_t)d1;
-                ev.noteOff.velocity = 0.0f;
-                ev.noteOff.noteId = (int32_t)d1;
-                inst->vst3_evlist.events[inst->vst3_evlist.count++] = ev;
+
+        if (!inst->is_vst3 && inst->vst2 && inst->vst2->process_replacing) {
+            inst->vst2_time.samplePos = inst->sample_pos;
+            inst->vst2_time.sampleRate = 44100.0;
+            inst->vst2_time.ppqPos = beat;
+            inst->vst2_time.tempo = bpm > 20.0 ? bpm : 120.0;
+            inst->vst2_time.timeSigNumerator = 4;
+            inst->vst2_time.timeSigDenominator = 4;
+            inst->vst2_time.flags = (1 << 9) | (1 << 10) | (1 << 13) | (playing ? (1 << 1) : 0);
+
+            if (chunk_mcnt > 0 && inst->vst2->dispatcher) {
+                inst->vst2_evs.numEvents = chunk_mcnt;
+                inst->vst2_evs.reserved = 0;
+                for (int32_t i = 0; i < chunk_mcnt; i++) {
+                    ReqVst2MidiEvent *me = &inst->vst2_ev_pool[i];
+                    memset(me, 0, sizeof(*me));
+                    me->type = 1;
+                    me->byteSize = (int32_t)sizeof(ReqVst2MidiEvent);
+                    me->midiData[0] = (char)local_midi[i].status;
+                    me->midiData[1] = (char)local_midi[i].data1;
+                    me->midiData[2] = (char)local_midi[i].data2;
+                    inst->vst2_evs.events[i] = me;
+                }
+                inst->vst2->dispatcher(inst->vst2, 25, 0, 0, &inst->vst2_evs, 0.0f); // effProcessEvents
             }
+            inst->vst2->process_replacing(inst->vst2, inst->in_ch, inst->out_ch, (int32_t)frames);
+        } else if (inst->is_vst3 && inst->vst3_proc) {
+            inst->vst3_evlist.count = 0;
+            for (int32_t i = 0; i < chunk_mcnt; i++) {
+                uint8_t st = local_midi[i].status & 0xF0u;
+                uint8_t d1 = local_midi[i].data1 & 0x7Fu;
+                uint8_t d2 = local_midi[i].data2 & 0x7Fu;
+                if (st == 0x90u && d2 > 0) {
+                    if (inst->vst3_evlist.count < REQ_VST_MAX_MIDI) {
+                        Vst3Event ev;
+                        memset(&ev, 0, sizeof(ev));
+                        ev.type = 0; // kNoteOnEvent
+                        ev.flags = 1;
+                        ev.ppqPosition = beat;
+                        ev.noteOn.channel = 0;
+                        ev.noteOn.pitch = (int16_t)d1;
+                        ev.noteOn.velocity = (float)d2 / 127.0f;
+                        ev.noteOn.noteId = (int32_t)d1;
+                        inst->vst3_evlist.events[inst->vst3_evlist.count++] = ev;
+                    }
+                } else if (st == 0x80u || (st == 0x90u && d2 == 0)) {
+                    if (inst->vst3_evlist.count < REQ_VST_MAX_MIDI) {
+                        Vst3Event ev;
+                        memset(&ev, 0, sizeof(ev));
+                        ev.type = 1; // kNoteOffEvent
+                        ev.flags = 1;
+                        ev.ppqPosition = beat;
+                        ev.noteOff.channel = 0;
+                        ev.noteOff.pitch = (int16_t)d1;
+                        ev.noteOff.velocity = 0.0f;
+                        ev.noteOff.noteId = (int32_t)d1;
+                        inst->vst3_evlist.events[inst->vst3_evlist.count++] = ev;
+                    }
+                } else if (st == 0xB0u && (d1 == 123u || d1 == 120u)) {
+                    // Translate MIDI CC 123 (All Notes Off) into VST3 kNoteOffEvent sweep so Stop/Panic NEVER hangs!
+                    for (int16_t p = 0; p < 128 && inst->vst3_evlist.count < REQ_VST_MAX_MIDI; p++) {
+                        Vst3Event ev;
+                        memset(&ev, 0, sizeof(ev));
+                        ev.type = 1;
+                        ev.flags = 1;
+                        ev.ppqPosition = beat;
+                        ev.noteOff.channel = 0;
+                        ev.noteOff.pitch = p;
+                        ev.noteOff.velocity = 0.0f;
+                        ev.noteOff.noteId = (int32_t)p;
+                        inst->vst3_evlist.events[inst->vst3_evlist.count++] = ev;
+                    }
+                }
+            }
+            for (int32_t b = 0; b < inst->vst3_out_buses; b++) inst->vst3_out_bus_bufs[b].silenceFlags = 0;
+
+            ProcessContext ctx;
+            memset(&ctx, 0, sizeof(ctx));
+            ctx.state = (playing ? (1u << 1) : 0u) | (1u << 9) | (1u << 10) | (1u << 13);
+            ctx.sampleRate = 44100.0;
+            ctx.projectTimeSamples = (int64_t)inst->sample_pos;
+            ctx.projectTimeMusic = beat;
+            ctx.tempo = bpm > 20.0 ? bpm : 120.0;
+            ctx.timeSigNumerator = 4;
+            ctx.timeSigDenominator = 4;
+
+            ProcessData pd;
+            memset(&pd, 0, sizeof(pd));
+            pd.numSamples = (int32_t)frames;
+            pd.processMode = 0;
+            pd.symbolicSampleSize = 0;
+            pd.numInputs = inst->vst3_in_buses;
+            pd.numOutputs = inst->vst3_out_buses;
+            pd.inputs = inst->vst3_in_buses > 0 ? inst->vst3_in_bus_bufs : NULL;
+            pd.outputs = inst->vst3_out_bus_bufs;
+            pd.inputParameterChanges = &g_empty_pc;
+            pd.outputParameterChanges = &g_empty_pc;
+            pd.inputEvents = &inst->vst3_evlist;
+            pd.outputEvents = NULL;
+            pd.processContext = &ctx;
+
+            inst->vst3_proc->lpVtbl->process(inst->vst3_proc, &pd);
         }
-        for (int32_t b = 0; b < inst->vst3_out_buses; b++) inst->vst3_out_bus_bufs[b].silenceFlags = 0;
 
-        ProcessContext ctx;
-        memset(&ctx, 0, sizeof(ctx));
-        ctx.state = (playing ? (1u << 1) : 0u) | (1u << 9) | (1u << 10) | (1u << 13);
-        ctx.sampleRate = 44100.0;
-        ctx.projectTimeSamples = (int64_t)inst->sample_pos;
-        ctx.projectTimeMusic = beat;
-        ctx.tempo = bpm > 20.0 ? bpm : 120.0;
-        ctx.timeSigNumerator = 4;
-        ctx.timeSigDenominator = 4;
-
-        ProcessData pd;
-        memset(&pd, 0, sizeof(pd));
-        pd.numSamples = (int32_t)frames;
-        pd.processMode = 0;
-        pd.symbolicSampleSize = 0;
-        pd.numInputs = inst->vst3_in_buses;
-        pd.numOutputs = inst->vst3_out_buses;
-        pd.inputs = inst->vst3_in_buses > 0 ? inst->vst3_in_bus_bufs : NULL;
-        pd.outputs = inst->vst3_out_bus_bufs;
-        pd.inputParameterChanges = &g_empty_pc;
-        pd.outputParameterChanges = &g_empty_pc;
-        pd.inputEvents = &inst->vst3_evlist;
-        pd.outputEvents = NULL;
-        pd.processContext = &ctx;
-
-        inst->vst3_proc->lpVtbl->process(inst->vst3_proc, &pd);
-    }
-
-    inst->sample_pos += (double)frames;
-    float *src_l = inst->out_ch[0];
-    float *src_r = (inst->alloc_ch >= 2 && inst->out_ch[1]) ? inst->out_ch[1] : inst->out_ch[0];
-    for (size_t i = 0; i < frames; i++) {
-        float l = src_l[i];
-        float r = src_r[i];
-        if (!isfinite(l)) l = 0.0f;
-        if (!isfinite(r)) r = 0.0f;
-        out_l[i] = l;
-        out_r[i] = r;
+        inst->sample_pos += (double)frames;
+        float *src_l = inst->out_ch[0];
+        float *src_r = (inst->alloc_ch >= 2 && inst->out_ch[1]) ? inst->out_ch[1] : inst->out_ch[0];
+        for (size_t i = 0; i < frames; i++) {
+            float l = src_l[i];
+            float r = src_r[i];
+            if (!isfinite(l)) l = 0.0f;
+            if (!isfinite(r)) r = 0.0f;
+            out_l[offset + i] = l;
+            out_r[offset + i] = r;
+        }
+        offset += frames;
     }
 
     LeaveCriticalSection(&inst->audio_cs);

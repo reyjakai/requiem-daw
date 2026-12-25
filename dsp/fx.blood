@@ -35,8 +35,9 @@ priv fn Biquad.tick(mut q: Biquad, x: f32) -> f32 {
     y
 }
 
-priv fn Biquad.peaking(sr: f32, freq: f32, q_val: f32, gain_db: f32) -> Biquad {
-    let a = std.f32.exp2((gain_db * 0.5) * 0.1660964)
+priv fn Biquad.peaking(sr_in: f32, freq: f32, q_val: f32, gain_db: f32) -> Biquad {
+    let sr = std.f32.max(sr_in, 8000.0)
+    let a = std.f32.exp2((std.f32.clamp(gain_db, -24.0, 24.0) * 0.5) * 0.1660964)
     let w0 = std.f32.TAU * std.f32.clamp(freq, 20.0, sr * 0.45) / sr
     let cw = std.f32.cos(w0)
     let sw = std.f32.sin(w0)
@@ -51,7 +52,8 @@ priv fn Biquad.peaking(sr: f32, freq: f32, q_val: f32, gain_db: f32) -> Biquad {
     }
 }
 
-priv fn Biquad.lowpass(sr: f32, freq: f32, q_val: f32) -> Biquad {
+priv fn Biquad.lowpass(sr_in: f32, freq: f32, q_val: f32) -> Biquad {
+    let sr = std.f32.max(sr_in, 8000.0)
     let w0 = std.f32.TAU * std.f32.clamp(freq, 40.0, sr * 0.45) / sr
     let cw = std.f32.cos(w0)
     let sw = std.f32.sin(w0)
@@ -66,7 +68,8 @@ priv fn Biquad.lowpass(sr: f32, freq: f32, q_val: f32) -> Biquad {
     }
 }
 
-priv fn Biquad.highpass(sr: f32, freq: f32, q_val: f32) -> Biquad {
+priv fn Biquad.highpass(sr_in: f32, freq: f32, q_val: f32) -> Biquad {
+    let sr = std.f32.max(sr_in, 8000.0)
     let w0 = std.f32.TAU * std.f32.clamp(freq, 20.0, sr * 0.45) / sr
     let cw = std.f32.cos(w0)
     let sw = std.f32.sin(w0)
@@ -138,11 +141,11 @@ pub fn build_builtin_cab_ir(sample_rate: f32, mode: u8) -> Vec<f32> {
 
 /// Convert any loaded mono/stereo `.wav` Cabinet IR into a normalized, resampled <=512-tap FIR impulse.
 pub fn prepare_custom_cab_ir(sample: LoadedSample, target_sr: f32) -> Vec<f32> {
-    if sample.left.is_empty() {
-        return build_builtin_cab_ir(target_sr, 0u8)
+    let src_len = std.num.min(sample.left.len(), sample.right.len())
+    if src_len == 0u64 {
+        return build_builtin_cab_ir(std.f32.max(target_sr, 8000.0), 0u8)
     }
-    let ratio = sample.sample_rate.to_f64() / std.f64.max(target_sr.to_f64(), 8000.0)
-    let src_len = sample.left.len()
+    let ratio = std.f64.clamp(sample.sample_rate.to_f64(), 8000.0, 384000.0) / std.f64.max(target_sr.to_f64(), 8000.0)
     let raw_out_len = std.num.clamp((src_len.to_f64() / ratio).to_u64(), 32u64, 512u64)
     let ir = Vec.filled(raw_out_len, 0.0f32)
     let energy: f32 = 0.0
@@ -265,7 +268,8 @@ pub struct TrackFxProcessor {
     pub sc_env: f32 = 0.0
 }
 
-pub fn TrackFxProcessor.new(sample_rate: f32) -> TrackFxProcessor {
+pub fn TrackFxProcessor.new(sr_in: f32) -> TrackFxProcessor {
+    let sample_rate = std.f32.max(sr_in, 8000.0)
     let dly_len = std.f32.max(sample_rate * 2.1, 8192.0).to_u64()
     let sc = sample_rate / 44100.0
     TrackFxProcessor {
@@ -301,6 +305,19 @@ pub fn TrackFxProcessor.reset(mut p: TrackFxProcessor) {
     p.gate_env = 0.0
     p.prev_in_l = 0.0
     p.prev_in_r = 0.0
+    p.mb_lp_l.z = 0.0; p.mb_lp_r.z = 0.0
+    p.bg_x1_l.z = 0.0; p.bg_x2_l.z = 0.0; p.bg_x1_r.z = 0.0; p.bg_x2_r.z = 0.0
+    p.bg_tone_l.z = 0.0; p.bg_tone_r.z = 0.0
+    p.ts_hp_l.z = 0.0; p.ts_hp_r.z = 0.0; p.ts_lp_l.z = 0.0; p.ts_lp_r.z = 0.0
+    p.pre_dc1_l.z = 0.0; p.pre_dc1_r.z = 0.0; p.pre_dc2_l.z = 0.0; p.pre_dc2_r.z = 0.0
+    p.ovs_aa1_l.z = 0.0; p.ovs_aa2_l.z = 0.0; p.ovs_aa1_r.z = 0.0; p.ovs_aa2_r.z = 0.0
+    p.ts_lo_l.z = 0.0; p.ts_hi_l.z = 0.0; p.ts_lo_r.z = 0.0; p.ts_hi_r.z = 0.0
+    p.eq_hpf_l.z1 = 0.0; p.eq_hpf_l.z2 = 0.0; p.eq_hpf_r.z1 = 0.0; p.eq_hpf_r.z2 = 0.0
+    p.eq_mid_l.z1 = 0.0; p.eq_mid_l.z2 = 0.0; p.eq_mid_r.z1 = 0.0; p.eq_mid_r.z2 = 0.0
+    p.eq_lpf_l.z1 = 0.0; p.eq_lpf_l.z2 = 0.0; p.eq_lpf_r.z1 = 0.0; p.eq_lpf_r.z2 = 0.0
+    p.eq_lo_l.z = 0.0; p.eq_hi_l.z = 0.0; p.eq_lo_r.z = 0.0; p.eq_hi_r.z = 0.0
+    p.crush_cnt = 0.0; p.crush_hold_l = 0.0; p.crush_hold_r = 0.0
+    p.rev_lp_l = 0.0; p.rev_lp_r = 0.0; p.dt_lp.z = 0.0; p.sc_env = 0.0
     p.env_fast = 0.0
     p.env_slow = 0.0
     for x in mut p.conv_hist_l { x = 0.0 }
@@ -372,8 +389,8 @@ pub fn TrackFxProcessor.process_block(
     if !fx.any_active() {
         return
     }
-    let frames = buf_l.len()
-    let sr = p.sample_rate
+    let frames = std.num.min(buf_l.len(), buf_r.len())
+    let sr = std.f32.max(p.sample_rate, 8000.0)
     let sr4 = sr * 4.0
 
     // Precompute coefficients once per block
@@ -487,18 +504,21 @@ pub fn TrackFxProcessor.process_block(
                 r = out_4r
             }
 
-            // 3-band Amp Tone Stack (Bass / Mid Scoop / Treble)
+            // 3-band Amp Tone Stack (Bass / Mid Scoop / Treble — clamped safe against JSON NaN/Inf!)
+            let ab = std.f32.clamp(fx.amp_bass, -1.5, 1.5)
+            let am = std.f32.clamp(fx.amp_mid, -1.5, 1.5)
+            let at = std.f32.clamp(fx.amp_treble, -1.5, 1.5)
             let lo_l = p.ts_lo_l.lp(l, ts_lo_c)
             let rst_l = l - lo_l
             let mid_l = p.ts_hi_l.lp(rst_l, ts_hi_c)
             let hi_l = rst_l - mid_l
-            l = lo_l * (1.0 + fx.amp_bass * 0.55) + mid_l * (1.0 + fx.amp_mid * 0.55) + hi_l * (1.0 + fx.amp_treble * 0.65)
+            l = lo_l * (1.0 + ab * 0.55) + mid_l * (1.0 + am * 0.55) + hi_l * (1.0 + at * 0.65)
 
             let lo_r = p.ts_lo_r.lp(r, ts_lo_c)
             let rst_r = r - lo_r
             let mid_r = p.ts_hi_r.lp(rst_r, ts_hi_c)
             let hi_r = rst_r - mid_r
-            r = lo_r * (1.0 + fx.amp_bass * 0.55) + mid_r * (1.0 + fx.amp_mid * 0.55) + hi_r * (1.0 + fx.amp_treble * 0.65)
+            r = lo_r * (1.0 + ab * 0.55) + mid_r * (1.0 + am * 0.55) + hi_r * (1.0 + at * 0.65)
 
             // Real Zero-Latency FIR 4x12 Speaker Cabinet IR Convolver!
             if fx.amp_cab {
@@ -666,8 +686,8 @@ pub fn TrackFxProcessor.process_block(
             r = (r - lo_r) + lo_m
         }
 
-        buf_l[i] = l
-        buf_r[i] = r
+        buf_l[i] = if l == l && l > -16.0 && l < 16.0 { l } else { 0.0 }
+        buf_r[i] = if r == r && r > -16.0 && r < 16.0 { r } else { 0.0 }
     }
 }
 
@@ -821,7 +841,8 @@ pub struct AuxReturnProcessor {
     rev_lp_r: f32 = 0.0
 }
 
-pub fn AuxReturnProcessor.new(sample_rate: f32) -> AuxReturnProcessor {
+pub fn AuxReturnProcessor.new(sr_in: f32) -> AuxReturnProcessor {
+    let sample_rate = std.f32.max(sr_in, 8000.0)
     let dly_len = std.f32.max(sample_rate * 2.1, 8192.0).to_u64()
     let sc = sample_rate / 44100.0
     AuxReturnProcessor {
@@ -842,6 +863,8 @@ pub fn AuxReturnProcessor.reset(mut a: AuxReturnProcessor) {
     for x in mut a.rev_l1 { x = 0.0 }
     for x in mut a.rev_r0 { x = 0.0 }
     for x in mut a.rev_r1 { x = 0.0 }
+    a.rev_lp_l = 0.0
+    a.rev_lp_r = 0.0
 }
 
 pub fn AuxReturnProcessor.process_and_sum(

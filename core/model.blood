@@ -303,11 +303,11 @@ pub enum PrToolKind {
 
 pub fn PrToolKind.label(t: PrToolKind) -> str {
     match t {
-        .Arpeggiate => "Arp (Alt+A)"
-        .Strum => "Strum (Alt+S)"
-        .Humanize => "Humanize (Alt+R)"
+        .Arpeggiate => "Arp (Ctrl+Shift+A)"
+        .Strum => "Strum (Ctrl+Shift+S)"
+        .Humanize => "Humanize (Ctrl+Shift+R)"
         .Legato => "Legato (Ctrl+L)"
-        .PowerChord => "Power Chord (Alt+P)"
+        .PowerChord => "Power Chord (Ctrl+Shift+P)"
     }
 }
 
@@ -1402,7 +1402,7 @@ pub struct Project {
 }
 
 pub fn Project.bpm_at(p: Project, beat: f64) -> f64 {
-    let cur = std.f64.max(p.bpm, 20.0)
+    let cur = std.f64.clamp(p.bpm, 20.0, 400.0)
     for m in p.tempo_markers {
         if m.beat <= beat + 0.0001 {
             cur = std.f64.clamp(m.bpm, 20.0, 400.0)
@@ -1633,6 +1633,22 @@ pub fn file_basename(path: str) -> str {
         return path[start..path.len()].clone()
     }
     path.clone()
+}
+
+/// Sanitize a track or preset name into a safe single-component filename stem (blocks `..`, `/`, `\`, `:`, control chars).
+pub fn sanitize_filename_stem(name: str) -> str {
+    let out: Vec<u8> = []
+    let max_len = std.num.min(name.len(), 64u64)
+    for i in 0..max_len {
+        let b = name.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 45u8 || b == 95u8
+        out.push(if ok { b } else { 95u8 })
+    }
+    if out.is_empty() { return "track" }
+    std.bytes.to_str(out.view_of()) catch { _ => "track" }
 }
 
 pub fn Project.new_empty() -> Project {
@@ -2294,9 +2310,9 @@ priv fn j_f64(v: std.json.Value, key: str, fb: f64) -> f64 {
 priv fn j_f32(v: std.json.Value, key: str, fb: f32) -> f32 { j_f64(v, key, fb.to_f64()).to_f32() }
 priv fn j_u64(v: std.json.Value, key: str, fb: u64) -> u64 {
     if v.get_view(key) is .Some(sub) {
-        if sub.as_u64() is .Some(x) { return x }
-        if sub.as_i64() is .Some(x) { if x >= 0 { return x.to_u64() } }
-        if sub.as_f64() is .Some(x) { if x >= 0.0 { return x.to_u64() } }
+        if sub.as_u64() is .Some(x) { return std.num.min(x, 1000000000000u64) }
+        if sub.as_i64() is .Some(x) { if x >= 0 { return std.num.min(x.to_u64(), 1000000000000u64) } }
+        if sub.as_f64() is .Some(x) { if x == x && x >= 0.0 && x < 1000000000000.0 { return x.to_u64() } }
     }
     fb
 }
@@ -2372,15 +2388,17 @@ pub fn decode_synth_json(text: str) -> SynthParams fails { std.json.Bad } {
 
 pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
     let root = std.json.Value.parse(text)?
+    let raw_end = std.f64.clamp(j_f64(root, "loop_end_beat", 16.0), 4.0, 8192.0)
+    let raw_start = std.f64.clamp(j_f64(root, "loop_start_beat", 0.0), 0.0, raw_end - 1.0)
     let p = Project {
         name: j_str(root, "name", "Loaded Requiem"),
         bpm: std.f64.clamp(j_f64(root, "bpm", 136.0), 20.0, 400.0),
         time_sig_num: std.num.clamp(j_u64(root, "time_sig_num", 4u64), 1u64, 16u64).to_u8(),
         time_sig_den: std.num.clamp(j_u64(root, "time_sig_den", 4u64), 1u64, 16u64).to_u8(),
         loop_enabled: j_bool(root, "loop_enabled", true),
-        loop_start_beat: j_f64(root, "loop_start_beat", 0.0),
-        loop_end_beat: std.f64.max(j_f64(root, "loop_end_beat", 16.0), 4.0),
-        master_volume: j_f32(root, "master_volume", 0.90),
+        loop_start_beat: raw_start,
+        loop_end_beat: raw_end,
+        master_volume: std.f32.clamp(j_f32(root, "master_volume", 0.90), 0.0, 1.5),
         master_fx: if root.get_view("master_fx") is .Some(mfv) {
             MasterFxParams {
                 glue_comp: j_f32(mfv, "glue_comp", 0.25),
@@ -2522,8 +2540,8 @@ pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
                             clips.push(PlaylistClip {
                                 id: j_u64(cv, "id", p.alloc_id()),
                                 pattern_id: j_u64(cv, "pattern_id", 1u64),
-                                start_beat: j_f64(cv, "start_beat", 0.0),
-                                length_beats: std.f64.max(j_f64(cv, "length_beats", 4.0), 0.25),
+                                start_beat: std.f64.clamp(j_f64(cv, "start_beat", 0.0), 0.0, 8192.0),
+                                length_beats: std.f64.clamp(j_f64(cv, "length_beats", 4.0), 0.25, 4096.0),
                             })
                         }
                     }
@@ -2601,7 +2619,7 @@ pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
                 p.patterns.push(Pattern {
                     id: j_u64(pv, "id", p.alloc_id()),
                     name: j_str(pv, "name", "Pattern ${i + 1u64}"),
-                    length_beats: std.f64.max(j_f64(pv, "length_beats", 16.0), 1.0),
+                    length_beats: std.f64.clamp(j_f64(pv, "length_beats", 16.0), 0.25, 4096.0),
                     notes: move notes,
                 })
             }

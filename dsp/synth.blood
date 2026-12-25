@@ -708,9 +708,11 @@ pub fn RequiemSynth.render_block(
 
             // 16-bit Sega Genesis / YM2612 Phase-Modulation FM Core (blended cleanly with additive engine!)
             if fm_amt > 0.005 {
-                let f_hz = s.voices[vi].f0.to_f64()
+                let nyq = s.sample_rate.to_f64() * 0.48
+                let f_hz = std.f64.clamp(s.voices[vi].f0.to_f64(), 10.0, nyq)
+                let f_mod = std.f64.clamp(f_hz * fm_ratio.to_f64(), 10.0, nyq)
                 let car_inc = (f_hz * hz_to_u32).to_u32()
-                let mod_inc = (f_hz * fm_ratio.to_f64() * hz_to_u32).to_u32()
+                let mod_inc = (f_mod * hz_to_u32).to_u32()
                 let cph = wrap_add_u32(s.voices[vi].fm_car_ph, car_inc)
                 let mph = wrap_add_u32(s.voices[vi].fm_mod_ph, mod_inc)
                 s.voices[vi].fm_car_ph = cph

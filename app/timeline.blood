@@ -320,7 +320,7 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
                             .Send(.PlaylistZoom { factor: fac })
                         } else if ev.mods.shift {
                             .Send(.PlaylistScroll { dx: dy * 2.0, dy: 0.0 })
-                        } else if track_count > 8u64 {
+                        } else if track_count >= 8u64 {
                             .Send(.PlaylistScroll { dx: dx * 2.0, dy: dy * 1.2 })
                         } else {
                             let d_x = if std.f32.abs(dx) > 0.1 { dx * 2.0 } else { dy * 2.0 }

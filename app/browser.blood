@@ -199,11 +199,12 @@ pub fn draw_browser(s: DawState, mut v: ui.View<Msg>) {
                 }
             }
 
-            // 3. Synth Presets (14 Metal & VGM factory + user saved)
-            let pr_lbl = if s.sec_presets { "v  Synth Presets (${14u64 + s.user_presets.len()})" } else { ">  Synth Presets (${14u64 + s.user_presets.len()})" }
+            // 3. Synth Presets (16 Metal & VGM factory + user saved)
+            let presets = requiem_core.SynthParams.presets()
+            let pr_cnt = presets.len() + s.user_presets.len()
+            let pr_lbl = if s.sec_presets { "v  Synth Presets (${pr_cnt})" } else { ">  Synth Presets (${pr_cnt})" }
             v.button_styled("sec_pr", pr_lbl, sec_st, .ToggleBrowserSec { sec: 2u8 })
             if s.sec_presets {
-                let presets = requiem_core.SynthParams.presets()
                 for pi in 0..presets.len() {
                     let pname = presets[pi].preset_name
                     if filter_match(pname, s.browser_filter) {
