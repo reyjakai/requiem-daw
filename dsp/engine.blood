@@ -10,6 +10,7 @@ priv struct ActiveSeqNote {
 
 priv struct TrackSlot {
     track_id: u64
+    vst_handle: i32 = 0
     synth: RequiemSynth
     sampler: SamplerInstrument
     kit: KitPlayer
@@ -96,7 +97,32 @@ pub fn RenderCore.set_track_kit(mut c: RenderCore, track_id: u64, move kit: Opti
     }
 }
 
-pub fn RenderCore.preview_note_on(mut c: RenderCore, track_id: u64, pitch: u8, velocity: f32) {
+pub fn RenderCore.set_track_vst_handle(mut c: RenderCore, track_id: u64, handle: i32) needs { requiem_core.VstHost } {
+    c.sync_slots()
+    if c.slot_index(track_id) is .Some(si) {
+        let old = c.slots[si].vst_handle
+        if old > 0 && old != handle {
+            requiem_core.VstHost.vst_destroy(old)
+        }
+        c.slots[si].vst_handle = handle
+    }
+}
+
+pub fn RenderCore.track_vst_handle(c: RenderCore, track_id: u64) -> i32 {
+    if c.slot_index(track_id) is .Some(si) {
+        return c.slots[si].vst_handle
+    }
+    0
+}
+
+pub fn RenderCore.destroy_all_vsts(mut c: RenderCore) needs { requiem_core.VstHost } {
+    for sl in mut c.slots {
+        sl.vst_handle = 0
+    }
+    requiem_core.VstHost.vst_destroy_all()
+}
+
+pub fn RenderCore.preview_note_on(mut c: RenderCore, track_id: u64, pitch: u8, velocity: f32) needs { requiem_core.VstHost } {
     c.sync_slots()
     let .Some(si) = c.slot_index(track_id) else { return }
     for ti in 0..c.project.tracks.len() {
@@ -105,8 +131,11 @@ pub fn RenderCore.preview_note_on(mut c: RenderCore, track_id: u64, pitch: u8, v
                 .Synth { params } => c.slots[si].synth.note_on(pitch, velocity, params)
                 .Sampler { params } => c.slots[si].sampler.note_on(pitch, velocity, params)
                 .Vst { .. } => {
+                    let vh = c.slots[si].vst_handle
                     if c.slots[si].kit.has_kit() {
                         c.slots[si].kit.note_on(pitch, velocity)
+                    } else if vh > 0 && requiem_core.VstHost.vst_status(vh) == 2 {
+                        requiem_core.VstHost.vst_note_on(vh, pitch, velocity)
                     } else {
                         c.slots[si].synth.note_on(pitch, velocity, requiem_core.SynthParams.preset_cyber_lead())
                     }
@@ -117,7 +146,7 @@ pub fn RenderCore.preview_note_on(mut c: RenderCore, track_id: u64, pitch: u8, v
     }
 }
 
-pub fn RenderCore.preview_note_off(mut c: RenderCore, track_id: u64, pitch: u8) {
+pub fn RenderCore.preview_note_off(mut c: RenderCore, track_id: u64, pitch: u8) needs { requiem_core.VstHost } {
     let .Some(si) = c.slot_index(track_id) else { return }
     for ti in 0..c.project.tracks.len() {
         if c.project.tracks[ti].id == track_id {
@@ -125,8 +154,11 @@ pub fn RenderCore.preview_note_off(mut c: RenderCore, track_id: u64, pitch: u8) 
                 .Synth { .. } => c.slots[si].synth.note_off(pitch)
                 .Sampler { params } => c.slots[si].sampler.note_off(pitch, params)
                 .Vst { .. } => {
+                    let vh = c.slots[si].vst_handle
                     if c.slots[si].kit.has_kit() {
                         c.slots[si].kit.note_off(pitch)
+                    } else if vh > 0 && requiem_core.VstHost.vst_status(vh) == 2 {
+                        requiem_core.VstHost.vst_note_off(vh, pitch)
                     } else {
                         c.slots[si].synth.note_off(pitch)
                     }
@@ -159,16 +191,23 @@ pub fn RenderCore.set_track_sample(mut c: RenderCore, track_id: u64, move sample
     }
 }
 
-pub fn RenderCore.release_all_seq_notes(mut c: RenderCore) {
+pub fn RenderCore.release_all_seq_notes(mut c: RenderCore) needs { requiem_core.VstHost } {
     for ti in 0..c.project.tracks.len() {
         let tid = c.project.tracks[ti].id
         if c.slot_index(tid) is .Some(si) {
+            let vh = c.slots[si].vst_handle
             for an in c.slots[si].active_notes {
                 match c.project.tracks[ti].instrument {
                     .Synth { .. } => c.slots[si].synth.note_off(an.pitch)
                     .Sampler { params } => c.slots[si].sampler.note_off(an.pitch, params)
                     .Vst { .. } => {
-                        if c.slots[si].kit.has_kit() { c.slots[si].kit.note_off(an.pitch) } else { c.slots[si].synth.note_off(an.pitch) }
+                        if c.slots[si].kit.has_kit() {
+                            c.slots[si].kit.note_off(an.pitch)
+                        } else if vh > 0 && requiem_core.VstHost.vst_status(vh) == 2 {
+                            requiem_core.VstHost.vst_note_off(vh, an.pitch)
+                        } else {
+                            c.slots[si].synth.note_off(an.pitch)
+                        }
                     }
                 }
             }
@@ -177,9 +216,10 @@ pub fn RenderCore.release_all_seq_notes(mut c: RenderCore) {
     }
 }
 
-pub fn RenderCore.panic(mut c: RenderCore) {
+pub fn RenderCore.panic(mut c: RenderCore) needs { requiem_core.VstHost } {
     for sl in mut c.slots {
         sl.active_notes.clear()
+        if sl.vst_handle > 0 { requiem_core.VstHost.vst_all_notes_off(sl.vst_handle) }
         sl.synth.panic()
         sl.sampler.panic()
         sl.kit.panic()
@@ -188,14 +228,14 @@ pub fn RenderCore.panic(mut c: RenderCore) {
     c.preview_sampler.panic()
 }
 
-pub fn RenderCore.seek_beat(mut c: RenderCore, beat: f64) {
+pub fn RenderCore.seek_beat(mut c: RenderCore, beat: f64) needs { requiem_core.VstHost } {
     c.release_all_seq_notes()
     c.playhead_beat = std.f64.max(beat, 0.0)
 }
 
 /// Render `frames` stereo samples into `out_l` and `out_r` with sample-accurate seamless loop wrapping,
-/// 64-sample sub-block sequencer precision, automation, per-track FX, LUFS, and soft limiter.
-pub fn RenderCore.render_block(mut c: RenderCore, mut out_l: [f32], mut out_r: [f32]) {
+/// live VST2/VST3 audio & MIDI hosting, automation, per-track FX, LUFS, and soft limiter.
+pub fn RenderCore.render_block(mut c: RenderCore, mut out_l: [f32], mut out_r: [f32]) needs { requiem_core.VstHost } {
     let frames = out_l.len()
     if frames == 0u64 { return }
     if c.scratch_l.len() < frames {
@@ -281,7 +321,7 @@ priv fn RenderCore.render_subblock(
     b0: f64,
     b1: f64,
     do_seq: bool,
-) {
+) needs { requiem_core.VstHost } {
     let frames = out_l.len()
     if frames == 0u64 { return }
     for i in 0..frames {
@@ -302,7 +342,14 @@ priv fn RenderCore.render_subblock(
                         .Synth { .. } => c.slots[si].synth.note_off(an.pitch)
                         .Sampler { params } => c.slots[si].sampler.note_off(an.pitch, params)
                         .Vst { .. } => {
-                            if c.slots[si].kit.has_kit() { c.slots[si].kit.note_off(an.pitch) } else { c.slots[si].synth.note_off(an.pitch) }
+                            let vh = c.slots[si].vst_handle
+                            if c.slots[si].kit.has_kit() {
+                                c.slots[si].kit.note_off(an.pitch)
+                            } else if vh > 0 && requiem_core.VstHost.vst_status(vh) == 2 {
+                                requiem_core.VstHost.vst_note_off(vh, an.pitch)
+                            } else {
+                                c.slots[si].synth.note_off(an.pitch)
+                            }
                         }
                     }
                 } else {
@@ -341,8 +388,11 @@ priv fn RenderCore.render_subblock(
                                         .Synth { params } => c.slots[si].synth.note_on_ex(note.pitch, note.velocity, note.fine_pitch, note.pan, params)
                                         .Sampler { params } => c.slots[si].sampler.note_on(note.pitch, note.velocity, params)
                                         .Vst { .. } => {
+                                            let vh = c.slots[si].vst_handle
                                             if c.slots[si].kit.has_kit() {
                                                 c.slots[si].kit.note_on(note.pitch, note.velocity)
+                                            } else if vh > 0 && requiem_core.VstHost.vst_status(vh) == 2 {
+                                                requiem_core.VstHost.vst_note_on(vh, note.pitch, note.velocity)
                                             } else {
                                                 c.slots[si].synth.note_on_ex(note.pitch, note.velocity, note.fine_pitch, note.pan, requiem_core.SynthParams.preset_cyber_lead())
                                             }
@@ -437,12 +487,22 @@ priv fn RenderCore.render_subblock(
                 1.0,
             )
             .Vst { .. } => {
+                let vh = c.slots[si].vst_handle
                 if c.slots[si].kit.has_kit() {
                     c.slots[si].kit.render_block(
                         mut c.scratch_l.items.slice_mut(0u64, frames),
                         mut c.scratch_r.items.slice_mut(0u64, frames),
                         1.0,
                         1.0,
+                    )
+                } else if vh > 0 && requiem_core.VstHost.vst_status(vh) == 2 {
+                    let _ = requiem_core.VstHost.vst_process(
+                        vh,
+                        bpm,
+                        cur_beat,
+                        c.playing,
+                        mut c.scratch_l.items.slice_mut(0u64, frames),
+                        mut c.scratch_r.items.slice_mut(0u64, frames),
                     )
                 } else {
                     c.slots[si].synth.render_block(
@@ -549,7 +609,7 @@ pub fn render_project_to_wav(
     sample_rate: u32,
     max_seconds: f64,
     path: str,
-) needs { std.sys.Fs } fails { std.sys.IoError } {
+) needs { std.sys.Fs, requiem_core.VstHost } fails { std.sys.IoError } {
     let total_beats = std.f64.max(project.loop_end_beat, 4.0)
     let dur_sec = std.f64.min((total_beats / std.f64.max(project.bpm, 20.0)) * 60.0 + 0.75, max_seconds)
     let total_frames = (dur_sec * sample_rate.to_f64()).to_u64()
@@ -583,7 +643,7 @@ pub fn export_project_stems(
     sample_rate: u32,
     max_seconds: f64,
     out_dir: str,
-) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+) -> u64 needs { std.sys.Fs, requiem_core.VstHost } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(out_dir)?
     render_project_to_wav(project, sample_rate, max_seconds, std.path.join(out_dir, "00_Master.wav"))?
     let exported: u64 = 1u64

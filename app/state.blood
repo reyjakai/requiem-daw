@@ -446,7 +446,7 @@ pub fn save_window_config(maximized: bool) needs { std.sys.Fs, requiem_native.Na
     }
 }
 
-pub fn DawState.init() -> DawState needs { std.sys.Fs, requiem_native.NativeSys } {
+pub fn DawState.init() -> DawState needs { std.sys.Fs, requiem_native.NativeSys, requiem_core.VstHost } {
     let proj = load_cyberspace_project()
     let started = requiem_native.audio_start(44100u32)
     let midi_ok = requiem_native.midi_start()
@@ -510,7 +510,8 @@ pub fn DawState.push_undo(mut s: DawState) {
     s.redo_stack.clear()
 }
 
-pub fn DawState.queue_track_loads(mut s: DawState) {
+pub fn DawState.queue_track_loads(mut s: DawState) needs { requiem_core.VstHost } {
+    s.core.destroy_all_vsts()
     s.track_states.clear()
     for tr in s.core.project.tracks {
         let state = match tr.instrument {
@@ -532,7 +533,7 @@ pub fn DawState.pending_load_count(s: DawState) -> u64 {
     n
 }
 
-pub fn DawState.step_track_loader(mut s: DawState) needs { std.sys.Fs, requiem_native.NativeSys } {
+pub fn DawState.step_track_loader(mut s: DawState) needs { std.sys.Fs, requiem_native.NativeSys, requiem_core.VstHost } {
     while s.track_states.len() < s.core.project.tracks.len() {
         s.track_states.push(.Ready)
     }
@@ -567,13 +568,29 @@ pub fn DawState.step_track_loader(mut s: DawState) needs { std.sys.Fs, requiem_n
                     return
                 }
             }
-            if params.plugin_path.is_empty() {
-                s.track_states[idx] = .Missing
+            let vh = s.core.track_vst_handle(tr_id)
+            if vh == 0 {
+                let target_path = if !params.plugin_path.is_empty() { params.plugin_path.clone() } else { "${params.plugin_name}.vst3" }
+                let empty: Vec<u8> = []
+                let st_slice = if params.state_bytes is .Some(sb) { sb.view_of() } else { empty.view_of() }
+                let nh = requiem_native.vst_create(target_path, st_slice)
+                if nh > 0 {
+                    s.core.set_track_vst_handle(tr_id, nh)
+                    s.status_msg = "Loading live VST (${tr_name})..."
+                } else {
+                    s.track_states[idx] = .Broken
+                }
+                return
+            }
+            let st = requiem_native.vst_status(vh)
+            if st == 2 {
+                s.track_states[idx] = .Ready
+            } else if st == 3 || st == 0 {
+                s.core.set_track_vst_handle(tr_id, 0)
+                s.track_states[idx] = .Broken
             } else {
-                let probe = requiem_native.vst_probe(params.plugin_path)
-                if probe == 1 { s.track_states[idx] = .Ready }
-                else if probe == 2 { s.track_states[idx] = .Fallback }
-                else { s.track_states[idx] = .Broken }
+                // Still loading on background STA thread — leave as .Loading without blocking UI!
+                return
             }
         }
     }
@@ -601,7 +618,7 @@ pub fn DawState.active_pattern_index(s: DawState) -> Option<u64> {
     .None
 }
 
-pub fn DawState.pump_audio(mut s: DawState) needs { requiem_native.NativeSys } {
+pub fn DawState.pump_audio(mut s: DawState) needs { requiem_native.NativeSys, requiem_core.VstHost } {
     if !s.audio_active { return }
     let blocks: u64 = 0u64
     let target: u32 = if s.core.playing { 8192u32 } else { 2048u32 }
@@ -631,7 +648,7 @@ priv fn DawState.record_live_note(mut s: DawState, pitch: u8, vel: f32) {
     }
 }
 
-pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs { std.sys.Fs, requiem_native.NativeSys } {
+pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs { std.sys.Fs, requiem_native.NativeSys, requiem_core.VstHost } {
     match move msg {
         .Noop => {}
         .AudioTick => {
@@ -1137,22 +1154,17 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 match s.core.project.tracks[idx].instrument {
                     .Synth { .. } => s.show_synth_rack = true
                     .Vst { params } => {
-                        let probe = if params.plugin_path.is_empty() { 0 } else { requiem_native.vst_probe(params.plugin_path) }
-                        if probe == 1 {
-                            let ok = requiem_native.open_vst_editor(params.plugin_path, params.plugin_name)
-                            if ok { s.status_msg = "Opened native VST2 GUI: ${params.plugin_name}" }
-                            else {
-                                if idx < s.track_states.len() { s.track_states[idx] = .Broken }
-                                s.status_msg = "Native GUI failed to open for ${params.plugin_name}"
-                            }
-                        } else if probe == 2 {
-                            if idx < s.track_states.len() { s.track_states[idx] = .Fallback }
-                            s.show_inspector = true
-                            s.status_msg = "${params.plugin_name} is VST3 — load a .prismkit or browse VST2 .dll"
+                        let tr_id = s.core.project.tracks[idx].id
+                        let vh = s.core.track_vst_handle(tr_id)
+                        if vh > 0 && requiem_native.vst_status(vh) == 2 {
+                            let ok = requiem_native.vst_show_gui(vh, params.plugin_name)
+                            s.status_msg = if ok { "Opened live VST GUI: ${params.plugin_name}" } else { "Plugin has no native GUI: ${params.plugin_name}" }
+                        } else if vh > 0 && requiem_native.vst_status(vh) == 1 {
+                            s.status_msg = "${params.plugin_name} is still loading in the background..."
                         } else {
                             if idx < s.track_states.len() { s.track_states[idx] = .Broken }
                             s.show_inspector = true
-                            s.status_msg = "Plugin binary missing or broken: ${params.plugin_name}"
+                            s.status_msg = "Live VST unavailable: ${params.plugin_name} — browse VST2/VST3 or load .prismkit"
                         }
                     }
                     .Sampler { .. } => s.show_inspector = true
@@ -1404,14 +1416,21 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             if s.selected_track < s.core.project.tracks.len() {
                 if requiem_native.open_file_dialog(2) is .Some(path) {
                     let nm = requiem_core.file_basename(path)
-                    let probe = requiem_native.vst_probe(path)
+                    let tr_id = s.core.project.tracks[s.selected_track].id
+                    s.core.set_track_vst_handle(tr_id, 0)
                     s.core.project.tracks[s.selected_track].instrument = .Vst {
                         params: requiem_core.VstPluginParams { plugin_name: nm.clone(), plugin_path: path.clone() },
                     }
-                    if s.selected_track < s.track_states.len() {
-                        s.track_states[s.selected_track] = if probe == 1 { .Ready } else if probe == 2 { .Fallback } else { .Broken }
+                    let empty: Vec<u8> = []
+                    let nh = requiem_native.vst_create(path, empty.view_of())
+                    if nh > 0 {
+                        s.core.set_track_vst_handle(tr_id, nh)
+                        if s.selected_track < s.track_states.len() { s.track_states[s.selected_track] = .Loading }
+                        s.status_msg = "Loading live VST2/VST3: ${nm}..."
+                    } else {
+                        if s.selected_track < s.track_states.len() { s.track_states[s.selected_track] = .Broken }
+                        s.status_msg = "Failed to load VST: ${nm}"
                     }
-                    s.status_msg = if probe == 1 { "Loaded native VST2: ${nm}" } else if probe == 2 { "Selected VST3 (fallback): ${nm}" } else { "Broken VST binary: ${nm}" }
                 }
             }
         }
@@ -1423,14 +1442,15 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
         .OpenNativeVstGui => {
             if s.selected_track < s.core.project.tracks.len() {
                 if s.core.project.tracks[s.selected_track].instrument is .Vst { params } {
-                    let probe = if params.plugin_path.is_empty() { 0 } else { requiem_native.vst_probe(params.plugin_path) }
-                    if probe == 1 {
-                        let ok = requiem_native.open_vst_editor(params.plugin_path, params.plugin_name)
-                        if !ok && s.selected_track < s.track_states.len() { s.track_states[s.selected_track] = .Broken }
-                        s.status_msg = if ok { "Opened native VST2 GUI window" } else { "Native VST2 GUI failed to open" }
+                    let tr_id = s.core.project.tracks[s.selected_track].id
+                    let vh = s.core.track_vst_handle(tr_id)
+                    if vh > 0 && requiem_native.vst_status(vh) == 2 {
+                        let ok = requiem_native.vst_show_gui(vh, params.plugin_name)
+                        s.status_msg = if ok { "Opened live VST GUI: ${params.plugin_name}" } else { "Native GUI unavailable for ${params.plugin_name}" }
+                    } else if vh > 0 && requiem_native.vst_status(vh) == 1 {
+                        s.status_msg = "${params.plugin_name} is still loading..."
                     } else {
-                        if s.selected_track < s.track_states.len() { s.track_states[s.selected_track] = if probe == 2 { .Fallback } else { .Broken } }
-                        s.status_msg = "Native VST2 GUI unavailable — load a .prismkit or browse VST2 .dll"
+                        s.status_msg = "Live VST not loaded — click Browse VST2 / VST3..."
                     }
                 }
             }
@@ -1911,7 +1931,7 @@ priv fn DawState.load_harmor_fst_onto_selected(mut s: DawState, path: str) needs
     }
 }
 
-priv fn DawState.load_any_path(mut s: DawState, path: str) needs { std.sys.Fs } {
+priv fn DawState.load_any_path(mut s: DawState, path: str) needs { std.sys.Fs, requiem_core.VstHost } {
     if path.ends_with(".fst") || path.ends_with(".FST") {
         s.load_harmor_fst_onto_selected(path)
         return
