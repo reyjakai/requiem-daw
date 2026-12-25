@@ -574,14 +574,48 @@ priv fn RenderCore.render_subblock(
     }
 }
 
+priv fn push_smpl_chunk(mut out: std.bytes.Bytes, sample_rate: u32, loop_start: u32, loop_end: u32) {
+    // Standard RIFF `smpl` Sampler Loop Chunk (60 bytes payload) read by Unity, Unreal, FMOD, Wwise, RPG Maker
+    out.push_str("smpl")
+    out.push_u32_le(60u32)
+    out.push_u32_le(0u32) // Manufacturer
+    out.push_u32_le(0u32) // Product
+    out.push_u32_le(1000000000u32 / std.num.max(sample_rate, 1u32)) // Sample Period (ns)
+    out.push_u32_le(60u32) // MIDI Unity Note
+    out.push_u32_le(0u32)  // MIDI Pitch Fraction
+    out.push_u32_le(0u32)  // SMPTE Format
+    out.push_u32_le(0u32)  // SMPTE Offset
+    out.push_u32_le(1u32)  // Num Sample Loops
+    out.push_u32_le(0u32)  // Sampler Data
+    // Loop #0
+    out.push_u32_le(0u32)  // Cue Point ID
+    out.push_u32_le(0u32)  // Type: 0 = Forward loop
+    out.push_u32_le(loop_start)
+    out.push_u32_le(loop_end)
+    out.push_u32_le(0u32)  // Fraction
+    out.push_u32_le(0u32)  // Play Count (0 = infinite)
+}
+
 /// Encode stereo float buffers [-1, 1] into a standard 16-bit PCM stereo RIFF WAVE file.
 pub fn encode_wav_pcm16(left: [f32], right: [f32], sample_rate: u32) -> Vec<u8> {
+    encode_wav_pcm16_ex(left, right, sample_rate, false, 0u32, 0u32)
+}
+
+pub fn encode_wav_pcm16_ex(
+    left: [f32],
+    right: [f32],
+    sample_rate: u32,
+    embed_loop: bool,
+    loop_start: u32,
+    loop_end: u32,
+) -> Vec<u8> {
     let frames = std.num.min(left.len(), right.len())
     let data_bytes = (frames * 4u64).to_u32()
-    let out = std.bytes.Bytes.with_capacity(44u64 + frames * 4u64)
+    let extra: u32 = if embed_loop { 68u32 } else { 0u32 }
+    let out = std.bytes.Bytes.with_capacity(44u64 + frames * 4u64 + extra.to_u64())
 
     out.push_str("RIFF")
-    out.push_u32_le(36u32 + data_bytes)
+    out.push_u32_le(36u32 + data_bytes + extra)
     out.push_str("WAVE")
     out.push_str("fmt ")
     out.push_u32_le(16u32)
@@ -600,7 +634,198 @@ pub fn encode_wav_pcm16(left: [f32], right: [f32], sample_rate: u32) -> Vec<u8> 
         out.push_u16_le(std.f32.round(l * 32767.0).to_i16().to_u16())
         out.push_u16_le(std.f32.round(r * 32767.0).to_i16().to_u16())
     }
+    if embed_loop { push_smpl_chunk(mut out, sample_rate, loop_start, loop_end) }
     std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode stereo float buffers into a 24-bit PCM Studio Master RIFF WAVE file.
+pub fn encode_wav_pcm24(
+    left: [f32],
+    right: [f32],
+    sample_rate: u32,
+    embed_loop: bool,
+    loop_start: u32,
+    loop_end: u32,
+) -> Vec<u8> {
+    let frames = std.num.min(left.len(), right.len())
+    let data_bytes = (frames * 6u64).to_u32()
+    let extra: u32 = if embed_loop { 68u32 } else { 0u32 }
+    let out = std.bytes.Bytes.with_capacity(44u64 + frames * 6u64 + extra.to_u64())
+
+    out.push_str("RIFF")
+    out.push_u32_le(36u32 + data_bytes + extra)
+    out.push_str("WAVE")
+    out.push_str("fmt ")
+    out.push_u32_le(16u32)
+    out.push_u16_le(1u16)
+    out.push_u16_le(2u16)
+    out.push_u32_le(sample_rate)
+    out.push_u32_le(sample_rate * 6u32)
+    out.push_u16_le(6u16)
+    out.push_u16_le(24u16)
+    out.push_str("data")
+    out.push_u32_le(data_bytes)
+
+    for i in 0..frames {
+        let l = std.f32.clamp(left[i], -1.0, 1.0)
+        let r = std.f32.clamp(right[i], -1.0, 1.0)
+        let il = std.f64.round(l.to_f64() * 8388607.0).to_i32().to_u32()
+        let ir = std.f64.round(r.to_f64() * 8388607.0).to_i32().to_u32()
+        out.push_byte((il & 0xFFu32).to_u8())
+        out.push_byte(((il >> 8u32) & 0xFFu32).to_u8())
+        out.push_byte(((il >> 16u32) & 0xFFu32).to_u8())
+        out.push_byte((ir & 0xFFu32).to_u8())
+        out.push_byte(((ir >> 8u32) & 0xFFu32).to_u8())
+        out.push_byte(((ir >> 16u32) & 0xFFu32).to_u8())
+    }
+    if embed_loop { push_smpl_chunk(mut out, sample_rate, loop_start, loop_end) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode stereo float buffers into a 32-bit IEEE Float RIFF WAVE file (zero-clipping mastering headroom).
+pub fn encode_wav_f32(
+    left: [f32],
+    right: [f32],
+    sample_rate: u32,
+    embed_loop: bool,
+    loop_start: u32,
+    loop_end: u32,
+) -> Vec<u8> {
+    let frames = std.num.min(left.len(), right.len())
+    let data_bytes = (frames * 8u64).to_u32()
+    let extra: u32 = if embed_loop { 68u32 } else { 0u32 }
+    let out = std.bytes.Bytes.with_capacity(44u64 + frames * 8u64 + extra.to_u64())
+
+    out.push_str("RIFF")
+    out.push_u32_le(36u32 + data_bytes + extra)
+    out.push_str("WAVE")
+    out.push_str("fmt ")
+    out.push_u32_le(16u32)
+    out.push_u16_le(3u16) // WAVE_FORMAT_IEEE_FLOAT
+    out.push_u16_le(2u16)
+    out.push_u32_le(sample_rate)
+    out.push_u32_le(sample_rate * 8u32)
+    out.push_u16_le(8u16)
+    out.push_u16_le(32u16)
+    out.push_str("data")
+    out.push_u32_le(data_bytes)
+
+    for i in 0..frames {
+        out.push_u32_le(left[i].to_bits())
+        out.push_u32_le(right[i].to_bits())
+    }
+    if embed_loop { push_smpl_chunk(mut out, sample_rate, loop_start, loop_end) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode stereo float buffers into a lossless Big-Endian 16-bit Stereo AIFF file.
+pub fn encode_aiff_pcm16(left: [f32], right: [f32], sample_rate: u32) -> Vec<u8> {
+    let frames = std.num.min(left.len(), right.len())
+    let ssnd_bytes = (frames * 4u64).to_u32()
+    let out = std.bytes.Bytes.with_capacity(54u64 + frames * 4u64)
+
+    out.push_str("FORM")
+    out.push_u32_be(46u32 + ssnd_bytes)
+    out.push_str("AIFF")
+    // COMM chunk (18 bytes)
+    out.push_str("COMM")
+    out.push_u32_be(18u32)
+    out.push_u16_be(2u16)                 // 2 channels
+    out.push_u32_be(frames.to_u32())      // numSampleFrames
+    out.push_u16_be(16u16)                // 16 bits
+    // 80-bit IEEE 754 extended sample rate (44100 or 48000 Hz)
+    if sample_rate == 48000u32 {
+        out.push_u16_be(0x400Eu16)
+        out.push_u32_be(0xBB800000u32)
+        out.push_u32_be(0u32)
+    } else {
+        out.push_u16_be(0x400Eu16)
+        out.push_u32_be(0xAC440000u32)
+        out.push_u32_be(0u32)
+    }
+    // SSND chunk
+    out.push_str("SSND")
+    out.push_u32_be(8u32 + ssnd_bytes)
+    out.push_u32_be(0u32) // offset
+    out.push_u32_be(0u32) // blockSize
+    for i in 0..frames {
+        let l = std.f32.clamp(left[i], -1.0, 1.0)
+        let r = std.f32.clamp(right[i], -1.0, 1.0)
+        out.push_u16_be(std.f32.round(l * 32767.0).to_i16().to_u16())
+        out.push_u16_be(std.f32.round(r * 32767.0).to_i16().to_u16())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Render using the LIVE RenderCore (preserving live VST2/VST3, WAV samples, and .prismkit tracks!).
+/// Returns (left, right, loop_start_frame, loop_len_frames).
+pub fn RenderCore.render_offline_stereo(
+    mut c: RenderCore,
+    max_seconds: f64,
+    seamless_vgm_loop: bool,
+) -> (Vec<f32>, Vec<f32>, u32, u32) needs { requiem_core.VstHost } {
+    let prev_play = c.playing
+    let prev_beat = c.playhead_beat
+    let prev_loop = c.project.loop_enabled
+    let prev_pat = c.pattern_mode
+
+    let sr = c.sample_rate.to_f64()
+    let bpm = std.f64.max(c.project.bpm, 20.0)
+    let loop_start_b = std.f64.max(c.project.loop_start_beat, 0.0)
+    let loop_end_b = std.f64.max(c.project.loop_end_beat, 4.0)
+    let exact_sec = (loop_end_b / bpm) * 60.0
+    let dur_sec = if seamless_vgm_loop {
+        std.f64.min(exact_sec, max_seconds)
+    } else {
+        std.f64.min(exact_sec + 1.0, max_seconds)
+    }
+    let total_frames = std.num.max((dur_sec * sr).to_u64(), 512u64)
+    let loop_start_f = std.num.min(((loop_start_b / bpm) * 60.0 * sr).to_u64(), total_frames).to_u32()
+    let loop_len_f = if total_frames.to_u32() > loop_start_f { total_frames.to_u32() - loop_start_f } else { total_frames.to_u32() }
+
+    c.panic()
+    c.pattern_mode = false
+    c.project.loop_enabled = false
+    c.playing = true
+    c.playhead_beat = 0.0
+
+    let left = Vec.filled(total_frames, 0.0f32)
+    let right = Vec.filled(total_frames, 0.0f32)
+    let pos: u64 = 0u64
+    while pos < total_frames {
+        let n = std.num.min(512u64, total_frames - pos)
+        c.render_block(mut left.items.slice_mut(pos, pos + n), mut right.items.slice_mut(pos, pos + n))
+        pos += n
+    }
+
+    // For Seamless VGM Loop: capture 1.0s of reverb/delay tail and wrap-mix it cleanly into the loop start!
+    if seamless_vgm_loop && total_frames > 4410u64 {
+        let tail_frames = std.num.min((sr * 1.0).to_u64(), total_frames - loop_start_f.to_u64())
+        let tl = Vec.filled(tail_frames, 0.0f32)
+        let tr = Vec.filled(tail_frames, 0.0f32)
+        c.release_all_seq_notes()
+        c.playing = false
+        let tp: u64 = 0u64
+        while tp < tail_frames {
+            let n = std.num.min(512u64, tail_frames - tp)
+            c.render_block(mut tl.items.slice_mut(tp, tp + n), mut tr.items.slice_mut(tp, tp + n))
+            tp += n
+        }
+        let base_i = loop_start_f.to_u64()
+        for i in 0..tail_frames {
+            let fade = 1.0 - (i.to_f32() / tail_frames.to_f32())
+            left[base_i + i] = std.f32.clamp(left[base_i + i] + tl[i] * fade, -0.99, 0.99)
+            right[base_i + i] = std.f32.clamp(right[base_i + i] + tr[i] * fade, -0.99, 0.99)
+        }
+    }
+
+    c.panic()
+    c.playing = prev_play
+    c.playhead_beat = prev_beat
+    c.project.loop_enabled = prev_loop
+    c.pattern_mode = prev_pat
+
+    (move left, move right, loop_start_f, loop_len_f)
 }
 
 /// Render an entire Project offline (up to `max_seconds`) and write a stereo 16-bit WAV file.

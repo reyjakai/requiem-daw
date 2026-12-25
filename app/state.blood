@@ -26,6 +26,53 @@ pub enum HeaderMenu {
 }
 
 @derive(Copy, Eq)
+pub enum ExportFormat {
+    Wav16
+    Wav24
+    Wav32f
+    Mp3
+    Ogg
+    Flac
+    M4a
+    Aiff
+}
+
+pub fn ExportFormat.label(f: ExportFormat) -> str {
+    match f {
+        .Wav16 => "WAV 16-bit"
+        .Wav24 => "WAV 24-bit"
+        .Wav32f => "WAV 32-bit Float"
+        .Mp3 => "MP3 (320k)"
+        .Ogg => "OGG Vorbis"
+        .Flac => "FLAC Lossless"
+        .M4a => "M4A (AAC)"
+        .Aiff => "AIFF 16-bit"
+    }
+}
+
+pub fn ExportFormat.ext(f: ExportFormat) -> str {
+    match f {
+        .Wav16 | .Wav24 | .Wav32f => "wav"
+        .Mp3 => "mp3"
+        .Ogg => "ogg"
+        .Flac => "flac"
+        .M4a => "m4a"
+        .Aiff => "aiff"
+    }
+}
+
+pub fn ExportFormat.dialog_filter(f: ExportFormat) -> i32 {
+    match f {
+        .Wav16 | .Wav24 | .Wav32f => 4
+        .Mp3 => 9
+        .Ogg => 10
+        .Flac => 11
+        .M4a => 12
+        .Aiff => 13
+    }
+}
+
+@derive(Copy, Eq)
 pub enum InspectorTab {
     Instrument
     FxRack
@@ -158,6 +205,13 @@ pub enum Msg {
     ExportMidi
     ExportWav
     ExportStems
+    OpenExportModal
+    CloseExportModal
+    SetExportFormat { fmt: ExportFormat }
+    SetExportRate { rate: u32 }
+    ToggleExportVgmLoop
+    ToggleExportStemsMode
+    RunExportAudio
     LoadBrowserFlp { path: str }
     LoadKitPath { path: str }
 
@@ -286,6 +340,11 @@ pub struct DawState {
     pub show_mixer: bool = true
     pub show_inspector: bool = true
     pub show_synth_rack: bool = false
+    pub show_export_modal: bool = false
+    pub export_fmt: ExportFormat = ExportFormat.Wav24
+    pub export_sr: u32 = 44100u32
+    pub export_vgm_loop: bool = false
+    pub export_stems_mode: bool = false
     pub follow_playhead: bool = true
     pub recording: bool = false
     pub typing_piano: bool = false
@@ -1157,17 +1216,40 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
         }
         .ExportWav => {
             s.open_menu = .None
-            if requiem_native.save_file_dialog(4) is .Some(path) {
-                let _ = requiem_dsp.render_project_to_wav(s.core.project, 44100u32, 180.0, path) catch { _ => () }
-                s.status_msg = "Exported stereo WAV to ${requiem_core.file_basename(path)}"
-            }
+            s.show_export_modal = true
+            s.export_stems_mode = false
         }
         .ExportStems => {
             s.open_menu = .None
-            if requiem_native.save_file_dialog(4) is .Some(path) {
-                let stem_dir = "${path}_stems"
-                let cnt = requiem_dsp.export_project_stems(s.core.project, 44100u32, 180.0, stem_dir) catch { _ => 0u64 }
-                s.status_msg = "Exported ${cnt} WAV stems into ${requiem_core.file_basename(stem_dir)}"
+            s.show_export_modal = true
+            s.export_stems_mode = true
+        }
+        .OpenExportModal => {
+            s.open_menu = .None
+            s.show_export_modal = true
+        }
+        .CloseExportModal => s.show_export_modal = false
+        .SetExportFormat { fmt } => s.export_fmt = fmt
+        .SetExportRate { rate } => s.export_sr = rate
+        .ToggleExportVgmLoop => s.export_vgm_loop = !s.export_vgm_loop
+        .ToggleExportStemsMode => s.export_stems_mode = !s.export_stems_mode
+        .RunExportAudio => {
+            s.show_export_modal = false
+            let flt = s.export_fmt.dialog_filter()
+            if requiem_native.save_file_dialog(flt) is .Some(path) {
+                if s.export_stems_mode {
+                    let stem_dir = "${path}_stems"
+                    let cnt = s.export_stems_formatted(stem_dir)
+                    s.status_msg = "Exported ${cnt} ${s.export_fmt.label()} stems into ${requiem_core.file_basename(stem_dir)}"
+                } else {
+                    let ok = s.export_master_to_path(path)
+                    if ok {
+                        let tag = if s.export_vgm_loop { " [VGM Loop]" } else { "" }
+                        s.status_msg = "Exported ${s.export_fmt.label()}${tag}: ${requiem_core.file_basename(path)}"
+                    } else {
+                        s.status_msg = "Export failed for ${s.export_fmt.label()} (MP3/OGG/FLAC/M4A need ffmpeg on PATH)"
+                    }
+                }
             }
         }
 
@@ -2119,6 +2201,101 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             }
         }
     }
+}
+
+priv fn DawState.write_rendered_format(
+    s: DawState,
+    left: [f32],
+    right: [f32],
+    loop_start: u32,
+    loop_len: u32,
+    out_path: str,
+) -> bool needs { std.sys.Fs, requiem_native.NativeSys } {
+    let sr = 44100u32
+    let target_sr = s.export_sr
+    let vgm = s.export_vgm_loop
+    let loop_end = if loop_len > 0u32 { loop_start + loop_len - 1u32 } else { 0u32 }
+
+    match s.export_fmt {
+        .Wav16 => {
+            let bytes = requiem_dsp.encode_wav_pcm16_ex(left, right, sr, vgm, loop_start, loop_end)
+            let ok_w: Option<()> = try std.sys.Fs.write(out_path, bytes)
+            if ok_w.is_none() { return false }
+            true
+        }
+        .Wav24 => {
+            let bytes = requiem_dsp.encode_wav_pcm24(left, right, sr, vgm, loop_start, loop_end)
+            let ok_w: Option<()> = try std.sys.Fs.write(out_path, bytes)
+            if ok_w.is_none() { return false }
+            true
+        }
+        .Wav32f => {
+            let bytes = requiem_dsp.encode_wav_f32(left, right, sr, vgm, loop_start, loop_end)
+            let ok_w: Option<()> = try std.sys.Fs.write(out_path, bytes)
+            if ok_w.is_none() { return false }
+            true
+        }
+        .Aiff => {
+            let bytes = requiem_dsp.encode_aiff_pcm16(left, right, sr)
+            let ok_w: Option<()> = try std.sys.Fs.write(out_path, bytes)
+            if ok_w.is_none() { return false }
+            true
+        }
+        .Mp3 | .Ogg | .Flac | .M4a => {
+            let tmp_wav = "${out_path}.requiem_tmp.wav"
+            let bytes = requiem_dsp.encode_wav_pcm24(left, right, sr, false, 0u32, 0u32)
+            let ok_w: Option<()> = try std.sys.Fs.write(tmp_wav, bytes)
+            if ok_w.is_none() { return false }
+            let fk: i32 = match s.export_fmt {
+                .Mp3 => 0
+                .Ogg => 1
+                .Flac => 2
+                _ => 3
+            }
+            let ls = if vgm { loop_start } else { 0u32 }
+            let ll = if vgm { loop_len } else { 0u32 }
+            let ok = requiem_native.transcode_audio(tmp_wav, out_path, fk, target_sr, ls, ll)
+            let _ = std.sys.Fs.remove(tmp_wav) catch { _ => () }
+            ok
+        }
+    }
+}
+
+pub fn DawState.export_master_to_path(mut s: DawState, out_path: str) -> bool needs { std.sys.Fs, requiem_native.NativeSys, requiem_core.VstHost } {
+    let rendered = s.core.render_offline_stereo(300.0, s.export_vgm_loop)
+    s.write_rendered_format(rendered.0.view_of(), rendered.1.view_of(), rendered.2, rendered.3, out_path)
+}
+
+pub fn DawState.export_stems_formatted(mut s: DawState, out_dir: str) -> u64 needs { std.sys.Fs, requiem_native.NativeSys, requiem_core.VstHost } {
+    let _ = std.sys.Fs.make_dir_all(out_dir) catch { _ => return 0u64 }
+    let ext = s.export_fmt.ext()
+    let count: u64 = 0u64
+    if s.export_master_to_path(std.path.join(out_dir, "00_Master.${ext}")) { count += 1u64 }
+
+    // Save mute/solo state so live VSTs & samples stay intact while rendering each isolated stem!
+    let saved_mutes: Vec<bool> = []
+    let saved_solos: Vec<bool> = []
+    for tr in s.core.project.tracks {
+        saved_mutes.push(tr.mute)
+        saved_solos.push(tr.solo)
+    }
+
+    for ti in 0..s.core.project.tracks.len() {
+        if saved_mutes[ti] { continue }
+        for j in 0..s.core.project.tracks.len() {
+            s.core.project.tracks[j].mute = j != ti
+            s.core.project.tracks[j].solo = false
+        }
+        let clean = s.core.project.tracks[ti].name.replace(" ", "_").replace("/", "_")
+        let fname = "${ti + 1u64}_${clean}.${ext}"
+        if s.export_master_to_path(std.path.join(out_dir, fname)) { count += 1u64 }
+    }
+
+    for j in 0..s.core.project.tracks.len() {
+        s.core.project.tracks[j].mute = saved_mutes[j]
+        s.core.project.tracks[j].solo = saved_solos[j]
+    }
+    count
 }
 
 priv fn DawState.load_kit_onto_selected(mut s: DawState, path: str) needs { std.sys.Fs } {

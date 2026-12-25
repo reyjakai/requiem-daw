@@ -139,3 +139,21 @@ test "fl studio style slide note glides pitch smoothly without retriggering" {
     let rms = rms_stereo(l.view_of(), r.view_of())
     assert(rms > 0.05)
 }
+
+test "multi-format pure-blood encoders produce valid wav16/24/32f with smpl loop and aiff" {
+    let l = Vec.filled(1024u64, 0.25f32)
+    let r = Vec.filled(1024u64, -0.25f32)
+    let w16 = encode_wav_pcm16_ex(l.view_of(), r.view_of(), 44100u32, true, 0u32, 1023u32)
+    let w24 = encode_wav_pcm24(l.view_of(), r.view_of(), 44100u32, true, 0u32, 1023u32)
+    let w32 = encode_wav_f32(l.view_of(), r.view_of(), 44100u32, false, 0u32, 0u32)
+    let aif = encode_aiff_pcm16(l.view_of(), r.view_of(), 48000u32)
+    assert(w16.len() == 44u64 + 1024u64 * 4u64 + 68u64)
+    assert(w24.len() == 44u64 + 1024u64 * 6u64 + 68u64)
+    assert(w32.len() == 44u64 + 1024u64 * 8u64)
+    assert(aif.len() == 54u64 + 1024u64 * 4u64)
+    // Verify decoded 24-bit and 32-bit float round-trip cleanly with our own WAV reader!
+    let d24 = decode_wav_bytes(w24.view_of(), "t24.wav") catch { _ => LoadedSample { path: "", sample_rate: 44100.0, left: [], right: [] } }
+    let d32 = decode_wav_bytes(w32.view_of(), "t32.wav") catch { _ => LoadedSample { path: "", sample_rate: 44100.0, left: [], right: [] } }
+    assert(d24.left.len() == 1024u64)
+    assert(d32.left.len() == 1024u64)
+}

@@ -68,3 +68,7 @@ int32_t req_vst_process(int32_t h, double bpm, double beat, int32_t playing, flo
     (void)h;(void)bpm;(void)beat;(void)playing;(void)l;(void)ll;(void)r;(void)rl;
     return 0;
 }
+int32_t req_transcode_audio(const uint8_t *iw, size_t il, const uint8_t *op, size_t ol, int32_t fk, uint32_t sr, uint32_t ls, uint32_t ll) {
+    (void)iw;(void)il;(void)op;(void)ol;(void)fk;(void)sr;(void)ls;(void)ll;
+    return 0;
+}
