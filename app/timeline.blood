@@ -199,19 +199,20 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
                     }
                 }
 
-                // Render Real Waveform AudioClips (recorded guitar/vocals or imported WAV stems)!
+                // Render Interactive Real Waveform AudioClips (clickable, movable, trimmable, splittable, fade-shaded)!
                 for ac in tr.audio_clips {
                     let cx = ac.start_beat.to_f32() * zoom - scroll
                     let cw = std.f32.max(ac.length_beats.to_f32() * zoom, 8.0)
                     if cx + cw < 0.0 || cx > view_w { continue }
                     let vis_x = std.f32.max(cx, 0.0)
                     let vis_w = std.f32.min(cx + cw, view_w) - vis_x
+                    let is_sel_ac = s.selected_clip_id is .Some(sc) && sc == ac.id
                     let _ = v.paint_rect(ui.PaintRect {
                         at: ui.Rect { x: vis_x, y: ly + 2.0, w: vis_w, h: lane_h - 4.0 },
-                        fill: ui.Color.srgb(24u8, 66u8, 58u8, if tr.mute { 0.35 } else { 0.85 }),
+                        fill: ui.Color.srgb(24u8, 66u8, 58u8, if tr.mute { 0.35 } else if is_sel_ac { 0.96 } else { 0.85 }),
                         radius: 3.0,
-                        border_w: 1.0,
-                        border_color: c_emerald(),
+                        border_w: if is_sel_ac { 1.5 } else { 1.0 },
+                        border_color: if is_sel_ac { c_text_pri() } else { c_emerald() },
                     })
                     let num_bars = std.num.clamp((vis_w / 3.0).to_u64(), 4u64, 96u64)
                     let peaks = s.core.audio_clip_peaks_ex(tr.id, ac, num_bars)
@@ -226,12 +227,21 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
                             fill: ui.Color.srgb(96u8, 232u8, 178u8, 0.85),
                         })
                     }
+                    // Visual right-edge trim handle on selected AudioClip (only when true right edge is visible on screen!)
+                    if is_sel_ac && vis_w >= 14.0 && (cx + cw) <= view_w + 1.0 {
+                        let _ = v.paint_rect(ui.PaintRect {
+                            at: ui.Rect { x: vis_x + vis_w - 4.0, y: ly + 4.0, w: 3.0, h: lane_h - 8.0 },
+                            fill: c_text_pri(),
+                            radius: 1.0,
+                        })
+                    }
                     if vis_w > 48.0 {
                         let aname = if ac.sample_idx < tr.audio_clip_paths.len() {
                             requiem_core.file_basename(tr.audio_clip_paths[ac.sample_idx])
                         } else { "Audio Clip" }
-                        let _ = v.paint_text(aname, ui.PaintText {
-                            at: ui.Rect { x: vis_x + 5.0, y: ly + 4.0, w: vis_w - 8.0, h: 13.0 },
+                        let rev_tag = if ac.reversed { " [REV]" } else { "" }
+                        let _ = v.paint_text("${aname}${rev_tag}", ui.PaintText {
+                            at: ui.Rect { x: vis_x + 5.0, y: ly + 4.0, w: vis_w - 10.0, h: 13.0 },
                             color: c_text_pri(),
                             font: f_micro(),
                         })
@@ -360,6 +370,15 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
                                         trim_r = true; break
                                     }
                                 }
+                                if !trim_r {
+                                    for ac in s.core.project.tracks[ti].audio_clips {
+                                        let cx1 = (ac.start_beat + ac.length_beats).to_f32() * zoom - scroll
+                                        let cx0 = ac.start_beat.to_f32() * zoom - scroll
+                                        if ev.x >= cx0 && ev.x <= cx1 && (cx1 - ev.x) <= 9.0 && (cx1 - cx0) >= 16.0 {
+                                            trim_r = true; break
+                                        }
+                                    }
+                                }
                             }
                             .Send(.PlaylistClick { track_idx: ti, beat, right_click: button == .Right, trim_right: trim_r })
                         }
@@ -396,12 +415,14 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
             let ah_st = v.style(ui.Style { bg: .Some(c_panel()), pad: ui.Insets { left: 10.0, top: 2.0, right: 10.0, bottom: 2.0 } })
             v.row("auto_hdr", ui.Box { h: .Fixed { pt: 24.0 }, align: .Center, justify: .SpaceBetween, style: ah_st }) { mut v =>
                 v.row("ah_l", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                    v.text("ah_t", "AUTOMATION  -  ${tr.name}", hdr_st)
+                    let active_cnt = tr.active_auto_lane_count()
+                    let cnt_tag = if active_cnt > 1u64 { "  [${active_cnt} lanes active]" } else { "" }
+                    v.text("ah_t", "AUTOMATION  -  ${tr.name}${cnt_tag}", hdr_st)
                     draw_pill(mut v, "au_en", if lane.enabled { "ON" } else { "OFF" }, lane.enabled, c_emerald(), .ToggleTrackAuto)
                     draw_pill(mut v, "au_tgt", lane.target.label(), false, c_crimson(), .CycleAutoTarget)
                     draw_pill(mut v, "au_clr", "Clear", false, c_crimson(), .ClearAutoLane)
                 }
-                v.text("ah_hint", "Click or drag along curve to automate live", dim_st)
+                v.text("ah_hint", "Multi-lane: Cycle target keeps curves | REC records live MIDI CC/Bend", dim_st)
             }
             let as_st = v.style(ui.Style { bg: .Some(c_well()), clip_children: true })
             v.row("auto_surf", ui.Box { w: .Fill, h: .Fixed { pt: auto_h }, style: as_st }) { mut v =>

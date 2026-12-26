@@ -684,6 +684,11 @@ typedef struct ReqVstInst {
     volatile LONG    status;      // REQ_VST_ST_*
     volatile LONG    want_gui;    // set to 1 to show native GUI on STA thread
     volatile LONG    want_destroy;// set to 1 to terminate STA thread & unload
+    volatile LONG    want_state;  // set to 1 to serialize plugin state on STA thread
+    HANDLE           state_ev;
+    uint8_t         *state_buf;
+    size_t           state_cap;
+    int32_t          state_res;
     wchar_t          path[1024];
     wchar_t          gui_title[256];
     uint8_t         *init_state;
@@ -1221,10 +1226,46 @@ static DWORD WINAPI req_vst_sta_worker(LPVOID raw) {
 
     InterlockedExchange(&inst->status, REQ_VST_ST_READY);
 
-    // STA message loop: handles live native GUI open/pump/close & clean shutdown
+    // STA message loop: handles live native GUI open/pump/close, state serialization & clean shutdown
     while (InterlockedCompareExchange(&inst->want_destroy, 0, 0) == 0) {
         if (InterlockedExchange(&inst->want_gui, 0) != 0) {
             open_gui_on_sta(inst);
+        }
+        if (InterlockedExchange(&inst->want_state, 0) != 0) {
+            int32_t written = 0;
+            uint8_t *dst = inst->state_buf;
+            size_t cap = inst->state_cap;
+            if (dst && cap > 0) {
+                if (inst->is_vst3 && inst->vst3_comp) {
+                    MemBStream bs = { &g_mem_bstream_vtbl, NULL, 0, 0, 0 };
+                    if (inst->vst3_comp->lpVtbl->getState(inst->vst3_comp, &bs) == kResultOk && bs.data && bs.len > 0) {
+                        if (bs.len <= cap) {
+                            memcpy(dst, bs.data, bs.len);
+                            written = (int32_t)bs.len;
+                        } else {
+                            written = -1; // Refuse silent truncation (would corrupt saved preset!)
+                        }
+                    }
+                    if (bs.data) free(bs.data);
+                } else if (!inst->is_vst3 && inst->vst2 && inst->vst2->dispatcher) {
+                    void *chunk_ptr = NULL;
+                    intptr_t sz = inst->vst2->dispatcher(inst->vst2, 23, 0, 0, &chunk_ptr, 0.0f);
+                    if (sz <= 0 || !chunk_ptr) {
+                        chunk_ptr = NULL;
+                        sz = inst->vst2->dispatcher(inst->vst2, 23, 1, 0, &chunk_ptr, 0.0f);
+                    }
+                    if (sz > 0 && chunk_ptr) {
+                        if ((size_t)sz <= cap) {
+                            memcpy(dst, chunk_ptr, (size_t)sz);
+                            written = (int32_t)sz;
+                        } else {
+                            written = -1;
+                        }
+                    }
+                }
+            }
+            inst->state_res = written;
+            if (inst->state_ev) SetEvent(inst->state_ev);
         }
         MSG msg;
         while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
@@ -1301,6 +1342,7 @@ int32_t req_vst_create(const uint8_t *path_utf8, size_t path_len, const uint8_t 
     InterlockedExchange(&inst->status, REQ_VST_ST_LOADING);
     InitializeCriticalSection(&inst->audio_cs);
     InitializeCriticalSection(&inst->midi_cs);
+    inst->state_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
 
     int wn = MultiByteToWideChar(CP_UTF8, 0, (const char *)path_utf8, (int)path_len, inst->path, 1023);
     // Reject empty, UNC network paths (\\server\share), or non-.dll/.vst3 binaries!
@@ -1371,6 +1413,7 @@ void req_vst_destroy(int32_t handle) {
         LeaveCriticalSection(&inst->audio_cs);
         DeleteCriticalSection(&inst->audio_cs);
         DeleteCriticalSection(&inst->midi_cs);
+        if (inst->state_ev) { CloseHandle(inst->state_ev); inst->state_ev = NULL; }
         inst->in_use = 0;
     }
     // If STA thread timed out, leave slot marked in_use (retired) so it is NEVER overwritten (zero UAF)!
@@ -1416,6 +1459,8 @@ static int32_t req_vst_process_impl(
     double bpm,
     double beat,
     int32_t playing,
+    int32_t sig_num,
+    int32_t sig_den,
     float *out_l,
     size_t out_l_len,
     float *out_r,
@@ -1479,8 +1524,8 @@ static int32_t req_vst_process_impl(
             inst->vst2_time.sampleRate = 44100.0;
             inst->vst2_time.ppqPos = beat;
             inst->vst2_time.tempo = bpm > 20.0 ? bpm : 120.0;
-            inst->vst2_time.timeSigNumerator = 4;
-            inst->vst2_time.timeSigDenominator = 4;
+            inst->vst2_time.timeSigNumerator = (sig_num >= 1 && sig_num <= 32) ? sig_num : 4;
+            inst->vst2_time.timeSigDenominator = (sig_den >= 1 && sig_den <= 32) ? sig_den : 4;
             inst->vst2_time.flags = (1 << 9) | (1 << 10) | (1 << 13) | (playing ? (1 << 1) : 0);
 
             if (chunk_mcnt > 0 && inst->vst2->dispatcher) {
@@ -1561,13 +1606,17 @@ static int32_t req_vst_process_impl(
 
             ProcessContext ctx;
             memset(&ctx, 0, sizeof(ctx));
-            ctx.state = (playing ? (1u << 1) : 0u) | (1u << 9) | (1u << 10) | (1u << 13);
+            int32_t eff_sn = (sig_num >= 1 && sig_num <= 32) ? sig_num : 4;
+            int32_t eff_sd = (sig_den >= 1 && sig_den <= 32) ? sig_den : 4;
+            double bar_beats = (double)eff_sn * (4.0 / (double)eff_sd);
+            ctx.state = (playing ? (1u << 1) : 0u) | (1u << 9) | (1u << 10) | (1u << 11) | (1u << 13);
             ctx.sampleRate = 44100.0;
             ctx.projectTimeSamples = (int64_t)inst->sample_pos;
             ctx.projectTimeMusic = beat;
+            ctx.barPositionMusic = (bar_beats > 0.1) ? floor(beat / bar_beats) * bar_beats : 0.0;
             ctx.tempo = bpm > 20.0 ? bpm : 120.0;
-            ctx.timeSigNumerator = 4;
-            ctx.timeSigDenominator = 4;
+            ctx.timeSigNumerator = eff_sn;
+            ctx.timeSigDenominator = eff_sd;
 
             ProcessData pd;
             memset(&pd, 0, sizeof(pd));
@@ -1610,12 +1659,14 @@ int32_t req_vst_process(
     double bpm,
     double beat,
     int32_t playing,
+    int32_t sig_num,
+    int32_t sig_den,
     float *out_l,
     size_t out_l_len,
     float *out_r,
     size_t out_r_len
 ) {
-    return req_vst_process_impl(handle, bpm, beat, playing, out_l, out_l_len, out_r, out_r_len, 0);
+    return req_vst_process_impl(handle, bpm, beat, playing, sig_num, sig_den, out_l, out_l_len, out_r, out_r_len, 0);
 }
 
 int32_t req_vst_process_fx(
@@ -1623,10 +1674,32 @@ int32_t req_vst_process_fx(
     double bpm,
     double beat,
     int32_t playing,
+    int32_t sig_num,
+    int32_t sig_den,
     float *io_l,
     size_t io_l_len,
     float *io_r,
     size_t io_r_len
 ) {
-    return req_vst_process_impl(handle, bpm, beat, playing, io_l, io_l_len, io_r, io_r_len, 1);
+    return req_vst_process_impl(handle, bpm, beat, playing, sig_num, sig_den, io_l, io_l_len, io_r, io_r_len, 1);
+}
+
+int32_t req_vst_get_state(int32_t handle, uint8_t *out_buf, size_t out_cap) {
+    if (handle <= 0 || handle > REQ_MAX_VSTS || !out_buf || out_cap == 0) return 0;
+    ReqVstInst *inst = &g_vsts[handle - 1];
+    if (!inst->in_use || InterlockedCompareExchange(&inst->status, 0, 0) != REQ_VST_ST_READY) return 0;
+    if (!inst->state_ev || !inst->sta_tid) return 0;
+
+    // Marshal getState / effGetChunk cleanly onto the plugin's COM STA thread (never holds audio_cs or violates STA!)
+    ResetEvent(inst->state_ev);
+    inst->state_buf = out_buf;
+    inst->state_cap = out_cap;
+    inst->state_res = 0;
+    InterlockedExchange(&inst->want_state, 1);
+    PostThreadMessageW(inst->sta_tid, WM_NULL, 0, 0);
+    DWORD wr = WaitForSingleObject(inst->state_ev, 2000);
+    inst->state_buf = NULL;
+    inst->state_cap = 0;
+    if (wr != WAIT_OBJECT_0 || inst->state_res < 0) return 0;
+    return inst->state_res;
 }

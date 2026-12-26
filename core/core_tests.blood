@@ -46,7 +46,7 @@ test "midi export and import round-trip" {
 
 test "all 20 drums and 37 presets are registered" {
     assert(BuiltinDrum.all().len() == 20u64)
-    assert(SynthParams.presets().len() == 37u64)
+    assert(SynthParams.presets().len() == 39u64)
     assert(note_name(60u8) == "C4")
     assert(is_in_scale(65u8, 4u8, .Phrygian))
 }
@@ -345,7 +345,7 @@ test "8-bit and 16-bit retro suites and cyberspace retro edition load cleanly" {
 
 test "all 37 synth presets, Chiptune Arp JSON, and Argent chaos generator round-trip cleanly" {
     let presets = SynthParams.presets()
-    assert(presets.len() == 37u64)
+    assert(presets.len() == 39u64)
     let nes = SynthParams.preset_nes_037_arp()
     let dec_nes = decode_synth_json(encode_synth_json(nes)) catch { _ => SynthParams {} }
     assert(dec_nes.arp_mode == 1u8 && dec_nes.arp_rate_mode == 0u8 && dec_nes.arp_semi_x == 3u8 && dec_nes.arp_semi_y == 7u8)
@@ -478,4 +478,58 @@ test "Piano Roll Reverse/Flip/DoubleTime/HalfTime tools, AudioClip reversed JSON
     assert(nes.tracks.len() == 4u64 && nes.bpm > 150.0)
     let b54 = Project.orchestral_boss_5_4()
     assert(b54.time_sig_num == 5u8 && b54.time_sig_den == 4u8 && b54.tracks.len() == 3u64)
+}
+
+test "Cycle 5: Multi-lane automation, AudioClip split offset continuity, VST state hex, and 4-Op FM JSON" {
+    let p = Project.new_empty()
+    p.bpm = 120.0
+    // 1. Multi-lane automation preserves independent lanes across target switches & JSON roundtrip!
+    p.tracks[0u64].set_auto_target_point(.FilterCutoff, 0.0, 0.25)
+    p.tracks[0u64].set_auto_target_point(.PitchBend, 0.0, 0.5)
+    p.tracks[0u64].set_auto_target_point(.PitchBend, 4.0, 1.0)
+    p.tracks[0u64].set_auto_target_point(.ModWheel, 2.0, 0.8)
+    assert(p.tracks[0u64].active_auto_lane_count() == 3u64)
+    p.tracks[0u64].switch_active_auto_lane(.PitchBend)
+    assert(p.tracks[0u64].auto_lane.target == .PitchBend && p.tracks[0u64].active_auto_lane_count() == 3u64)
+    assert(p.tracks[0u64].eval_auto_target(.PitchBend, 2.0) is .Some(v) && std.f32.abs(v - 0.75) < 0.01)
+    assert(p.tracks[0u64].eval_auto_target(.FilterCutoff, 0.0) is .Some(v2) && std.f32.abs(v2 - 0.25) < 0.01)
+
+    // 2. AudioClip split computes sample-accurate offset_sec on BOTH forward AND asymmetric reversed clips!
+    p.tracks[0u64].audio_clips.push(AudioClip { id: 501u64, sample_idx: 0u64, start_beat: 0.0, length_beats: 4.0, offset_sec: 0.5, reversed: false })
+    let split_r = p.split_audio_clip_at(0u64, 501u64, 2.0)
+    assert(split_r.is_some() && p.tracks[0u64].audio_clips.len() == 2u64)
+    assert(std.f64.abs(p.tracks[0u64].audio_clips[1u64].offset_sec - 1.5) < 0.01)
+
+    p.tracks[0u64].audio_clips.push(AudioClip { id: 502u64, sample_idx: 0u64, start_beat: 4.0, length_beats: 4.0, offset_sec: 0.0, reversed: true })
+    let split_rev = p.split_audio_clip_at(0u64, 502u64, 5.0) // 1 beat (0.5s) left / 3 beats (1.5s) right!
+    assert(split_rev.is_some() && p.tracks[0u64].audio_clips.len() == 4u64)
+    // Left half keeps offset 0.0 (plays sample_dur -> sample_dur - 0.5s), Right half starts at offset 0.5s (plays sample_dur - 0.5s -> sample_dur - 2.0s)!
+    assert(std.f64.abs(p.tracks[0u64].audio_clips[2u64].offset_sec - 0.0) < 0.01)
+    assert(std.f64.abs(p.tracks[0u64].audio_clips[3u64].offset_sec - 0.5) < 0.01)
+
+    // 2b. High-res live MIDI record_auto_target_point never snowballs continuous bends into 1 point!
+    p.tracks[0u64].record_auto_target_point(.AmpGain, 0.0, 0.2)
+    p.tracks[0u64].record_auto_target_point(.AmpGain, 0.06, 0.5)
+    p.tracks[0u64].record_auto_target_point(.AmpGain, 0.12, 0.9)
+    assert(p.tracks[0u64].eval_auto_target(.AmpGain, 0.0) is .Some(v0) && std.f32.abs(v0 - 0.2) < 0.02)
+    assert(p.tracks[0u64].eval_auto_target(.AmpGain, 0.125) is .Some(v1) && std.f32.abs(v1 - 0.9) < 0.02)
+    assert(hex_to_bytes("abc").is_empty()) // odd-length hex rejected!
+
+    // 3. VST instrument + FX insert state_bytes hex round-trip + 4-Op FM preset JSON round-trip!
+    let raw_state: Vec<u8> = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x01u8, 0x42u8]
+    p.tracks.push(Track {
+        id: p.alloc_id(), name: "VST Patch", color: track_palette(1u64),
+        instrument: .Vst { params: VstPluginParams { plugin_name: "Vital", state_bytes: .Some(raw_state.clone()) } },
+        vst_fx_state_bytes: .Some([0xCAu8, 0xFEu8, 0xBAu8, 0xBEu8]),
+    })
+    p.tracks[0u64].instrument = .Synth { params: SynthParams.preset_ym2612_funk_slap() }
+    let dec = decode_project_json(encode_project_json(p)) catch { _ => Project.new_empty() }
+    assert(dec.tracks[0u64].active_auto_lane_count() == 4u64)
+    if dec.tracks[0u64].instrument is .Synth { params } {
+        assert(params.fm_algo == 2u8 && params.fm_feedback > 0.75)
+    } else { assert(false) }
+    if dec.tracks[1u64].instrument is .Vst { params } {
+        assert(params.state_bytes is .Some(sb) && sb.len() == 6u64 && sb[0u64] == 0xDEu8 && sb[5u64] == 0x42u8)
+    } else { assert(false) }
+    assert(dec.tracks[1u64].vst_fx_state_bytes is .Some(fsb) && fsb.len() == 4u64 && fsb[0u64] == 0xCAu8 && fsb[3u64] == 0xBEu8)
 }

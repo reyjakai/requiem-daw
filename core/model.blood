@@ -12,8 +12,9 @@ pub service VstHost default VstHost.Null {
     fn vst_midi(handle: i32, status: u32, data1: u32, data2: u32)
     fn vst_destroy(handle: i32)
     fn vst_destroy_all()
-    fn vst_process(handle: i32, bpm: f64, beat: f64, playing: bool, mut out_l: [f32], mut out_r: [f32]) -> bool
-    fn vst_process_fx(handle: i32, bpm: f64, beat: f64, playing: bool, mut io_l: [f32], mut io_r: [f32]) -> bool
+    fn vst_process(handle: i32, bpm: f64, beat: f64, playing: bool, sig_num: i32, sig_den: i32, mut out_l: [f32], mut out_r: [f32]) -> bool
+    fn vst_process_fx(handle: i32, bpm: f64, beat: f64, playing: bool, sig_num: i32, sig_den: i32, mut io_l: [f32], mut io_r: [f32]) -> bool
+    fn vst_get_state(handle: i32) -> Vec<u8>
 }
 
 pub layer VstHost.Null: VstHost {
@@ -24,8 +25,9 @@ pub layer VstHost.Null: VstHost {
     fn vst_midi(handle: i32, status: u32, data1: u32, data2: u32) {}
     fn vst_destroy(handle: i32) {}
     fn vst_destroy_all() {}
-    fn vst_process(handle: i32, bpm: f64, beat: f64, playing: bool, mut out_l: [f32], mut out_r: [f32]) -> bool { false }
-    fn vst_process_fx(handle: i32, bpm: f64, beat: f64, playing: bool, mut io_l: [f32], mut io_r: [f32]) -> bool { false }
+    fn vst_process(handle: i32, bpm: f64, beat: f64, playing: bool, sig_num: i32, sig_den: i32, mut out_l: [f32], mut out_r: [f32]) -> bool { false }
+    fn vst_process_fx(handle: i32, bpm: f64, beat: f64, playing: bool, sig_num: i32, sig_den: i32, mut io_l: [f32], mut io_r: [f32]) -> bool { false }
+    fn vst_get_state(handle: i32) -> Vec<u8> { [] }
 }
 
 /// Pure-Blood Neural Amp Modeler (`.nam`) inference service — answered by `NamHost.Null` in headless
@@ -734,6 +736,8 @@ pub struct SynthParams {
     pub reverb_mix: f32 = 0.16
     pub fm_amount: f32 = 0.0
     pub fm_ratio: f32 = 2.0
+    pub fm_algo: u8 = 0u8            // 0=DX Dual, 1=YM2612 4-Op Serial, 2=Genesis Dual-Pair, 3=OPL3 3-Mod->Carrier
+    pub fm_feedback: f32 = 0.25      // 0..1 Operator 4 self-feedback (metallic bite / slap-bass grit!)
     // --- ARGENT & HYPER-SYNTH ENGINE EXTENSIONS (100% backward-compatible neutral defaults!) ---
     // Sub-Bass Sculptor, Hard-Sync, Noise, Ring Mod, Pitch-Drop Envelope, Mono/Glide
     pub sub_level: f32 = 0.0
@@ -2219,6 +2223,65 @@ pub fn SynthParams.preset_gb_boss_shred() -> SynthParams {
     }
 }
 
+/// Authentic Sega Genesis / Streets of Rage 2 YM2612 4-Op Dual-Pair FM Slap Bass (Algo 2 + High Feedback!).
+pub fn SynthParams.preset_ym2612_funk_slap() -> SynthParams {
+    SynthParams {
+        preset_name: "YM2612 4-Op Slap",
+        timbre_morph: 0.12,
+        even_odd: 0.15,
+        harmonic_slope: 0.78,
+        filter_cutoff: 6800.0,
+        filter_resonance: 0.18,
+        filter_env_amt: 2.20,
+        filter_decay: 0.14,
+        unison_voices: 1u8,
+        attack: 0.002,
+        decay: 0.22,
+        sustain: 0.42,
+        release: 0.10,
+        drive: 0.28,
+        chorus_mix: 0.04,
+        reverb_mix: 0.05,
+        fm_amount: 0.88,
+        fm_ratio: 1.0,
+        fm_algo: 2u8, // Genesis Dual-Pair Slap
+        fm_feedback: 0.82,
+        sub_level: 0.28,
+        sub_shape: 0.20,
+        ott_mix: 0.28,
+    }
+}
+
+/// Screaming Thunder Force IV / Mega Drive 4-Op Serial Stack FM Heroic Brass Fanfare (Algo 1)!
+pub fn SynthParams.preset_thunder_force_brass() -> SynthParams {
+    SynthParams {
+        preset_name: "Thunder Force Brass",
+        timbre_morph: 0.24,
+        even_odd: -0.18,
+        harmonic_slope: 0.86,
+        filter_cutoff: 5400.0,
+        filter_resonance: 0.22,
+        filter_env_amt: 1.85,
+        filter_decay: 0.28,
+        unison_voices: 3u8,
+        unison_detune: 8.5,
+        unison_pan: 0.52,
+        attack: 0.018,
+        decay: 0.30,
+        sustain: 0.76,
+        release: 0.22,
+        drive: 0.34,
+        chorus_mix: 0.22,
+        reverb_mix: 0.24,
+        fm_amount: 0.74,
+        fm_ratio: 2.0,
+        fm_algo: 1u8, // YM2612 4-Op Serial Stack
+        fm_feedback: 0.64,
+        eq_mid_db: 2.0,
+        eq_high_db: 1.5,
+    }
+}
+
 pub fn SynthParams.presets() -> Vec<SynthParams> {
     [
         SynthParams.preset_cyber_lead(),
@@ -2260,6 +2323,9 @@ pub fn SynthParams.presets() -> Vec<SynthParams> {
         SynthParams.preset_nes_037_arp(),
         SynthParams.preset_c64_sid_50hz(),
         SynthParams.preset_gb_boss_shred(),
+        // Sega Genesis YM2612 4-Op FM Suite (indices 37..38)
+        SynthParams.preset_ym2612_funk_slap(),
+        SynthParams.preset_thunder_force_brass(),
     ]
 }
 
@@ -2401,6 +2467,10 @@ pub enum AutoTarget {
     FilterCutoff
     Drive
     ReverbMix
+    PitchBend
+    ModWheel
+    AmpGain
+    DelayMix
 }
 
 pub fn AutoTarget.label(t: AutoTarget) -> str {
@@ -2410,6 +2480,10 @@ pub fn AutoTarget.label(t: AutoTarget) -> str {
         .FilterCutoff => "Filter Cutoff"
         .Drive => "Drive / Amp"
         .ReverbMix => "Reverb Mix"
+        .PitchBend => "Pitch Bend"
+        .ModWheel => "Mod Wheel"
+        .AmpGain => "Amp Gain"
+        .DelayMix => "Delay Mix"
     }
 }
 
@@ -2417,8 +2491,12 @@ pub fn AutoTarget.next(t: AutoTarget) -> AutoTarget {
     match t {
         .Volume => .FilterCutoff
         .FilterCutoff => .Drive
-        .Drive => .ReverbMix
-        .ReverbMix => .Pan
+        .Drive => .AmpGain
+        .AmpGain => .PitchBend
+        .PitchBend => .ModWheel
+        .ModWheel => .ReverbMix
+        .ReverbMix => .DelayMix
+        .DelayMix => .Pan
         .Pan => .Volume
     }
 }
@@ -2430,6 +2508,10 @@ pub fn AutoTarget.to_key(t: AutoTarget) -> str {
         .FilterCutoff => "FilterCutoff"
         .Drive => "Drive"
         .ReverbMix => "ReverbMix"
+        .PitchBend => "PitchBend"
+        .ModWheel => "ModWheel"
+        .AmpGain => "AmpGain"
+        .DelayMix => "DelayMix"
     }
 }
 
@@ -2438,6 +2520,10 @@ pub fn AutoTarget.from_key(s: str) -> AutoTarget {
     if s == "Pan" { return .Pan }
     if s == "Drive" { return .Drive }
     if s == "ReverbMix" { return .ReverbMix }
+    if s == "PitchBend" { return .PitchBend }
+    if s == "ModWheel" { return .ModWheel }
+    if s == "AmpGain" { return .AmpGain }
+    if s == "DelayMix" { return .DelayMix }
     .FilterCutoff
 }
 
@@ -2497,6 +2583,23 @@ pub fn AutomationLane.set_point(mut lane: AutomationLane, beat: f64, value: f32)
     }
 }
 
+/// High-resolution live MIDI CC / Pitch-Bend recording: quantizes to 1/32-beat slots and NEVER snowballs timestamps!
+pub fn AutomationLane.record_point(mut lane: AutomationLane, beat: f64, value: f32) {
+    let qb = std.f64.max(std.f64.round(beat * 32.0) / 32.0, 0.0)
+    let v = std.f32.clamp(value, 0.0, 1.0)
+    lane.enabled = true
+    for i in 0..lane.points.len() {
+        if std.f64.abs(lane.points[i].beat - qb) < 0.015 {
+            lane.points[i].value = v
+            return
+        }
+    }
+    lane.points.push(AutoPoint { beat: qb, value: v })
+    lane.points.sort_by { (a: AutoPoint, c: AutoPoint) -> Ordering =>
+        if a.beat < c.beat { .Less } else if a.beat > c.beat { .Greater } else { .Equal }
+    }
+}
+
 pub enum Instrument {
     Synth { params: SynthParams }
     Sampler { params: SamplerParams }
@@ -2546,11 +2649,99 @@ pub struct Track {
     pub nam_model_path: Option<str> = Option.None
     pub vst_fx_path: Option<str> = Option.None
     pub vst_fx_name: str = ""
+    pub vst_fx_state_bytes: Option<Vec<u8>> = Option.None
     pub frozen: bool = false
     pub auto_lane: AutomationLane = AutomationLane {}
+    pub extra_auto_lanes: Vec<AutomationLane> = []
     pub clips: Vec<PlaylistClip> = []
     pub audio_clips: Vec<AudioClip> = []
     pub audio_clip_paths: Vec<str> = []
+}
+
+/// Evaluate any active automation lane matching `target` (checks primary `auto_lane` + all `extra_auto_lanes`).
+pub fn Track.eval_auto_target(tr: Track, target: AutoTarget, beat: f64) -> Option<f32> {
+    if tr.auto_lane.target == target {
+        if tr.auto_lane.eval(beat) is .Some(v) { return .Some(v) }
+    }
+    for lane in tr.extra_auto_lanes {
+        if lane.target == target {
+            if lane.eval(beat) is .Some(v) { return .Some(v) }
+        }
+    }
+    .None
+}
+
+/// Record/update an automation point for `target` without erasing other targets' automation curves!
+pub fn Track.set_auto_target_point(mut tr: Track, target: AutoTarget, beat: f64, value: f32) {
+    if tr.auto_lane.target == target {
+        tr.auto_lane.set_point(beat, value)
+        return
+    }
+    for i in 0..tr.extra_auto_lanes.len() {
+        if tr.extra_auto_lanes[i].target == target {
+            tr.extra_auto_lanes[i].set_point(beat, value)
+            return
+        }
+    }
+    let nl = AutomationLane { enabled: true, target }
+    nl.set_point(beat, value)
+    tr.extra_auto_lanes.push(move nl)
+}
+
+/// High-resolution live MIDI gesture recorder (1/32-beat resolution, never collapses continuous bends into 1 point!).
+pub fn Track.record_auto_target_point(mut tr: Track, target: AutoTarget, beat: f64, value: f32) {
+    if tr.auto_lane.target == target {
+        tr.auto_lane.record_point(beat, value)
+        return
+    }
+    for i in 0..tr.extra_auto_lanes.len() {
+        if tr.extra_auto_lanes[i].target == target {
+            tr.extra_auto_lanes[i].record_point(beat, value)
+            return
+        }
+    }
+    let nl = AutomationLane { enabled: true, target }
+    nl.record_point(beat, value)
+    tr.extra_auto_lanes.push(move nl)
+}
+
+/// Swap the visible/editable primary `auto_lane` to `next_target`, preserving existing curves in `extra_auto_lanes`!
+pub fn Track.switch_active_auto_lane(mut tr: Track, next_target: AutoTarget) {
+    if tr.auto_lane.target == next_target { return }
+    let prev = tr.auto_lane.clone()
+    if prev.enabled || !prev.points.is_empty() {
+        let updated = false
+        for i in 0..tr.extra_auto_lanes.len() {
+            if tr.extra_auto_lanes[i].target == prev.target {
+                tr.extra_auto_lanes[i] = prev.clone()
+                updated = true
+                break
+            }
+        }
+        if !updated { tr.extra_auto_lanes.push(move prev) }
+    }
+    let found_ix: Option<u64> = .None
+    for i in 0..tr.extra_auto_lanes.len() {
+        if tr.extra_auto_lanes[i].target == next_target { found_ix = .Some(i); break }
+    }
+    if found_ix is .Some(fi) {
+        tr.auto_lane = tr.extra_auto_lanes[fi].clone()
+        let keep: Vec<AutomationLane> = []
+        for i in 0..tr.extra_auto_lanes.len() {
+            if i != fi { keep.push(tr.extra_auto_lanes[i].clone()) }
+        }
+        tr.extra_auto_lanes = move keep
+    } else {
+        tr.auto_lane = AutomationLane { enabled: false, target: next_target }
+    }
+}
+
+pub fn Track.active_auto_lane_count(tr: Track) -> u64 {
+    let n: u64 = if tr.auto_lane.enabled && !tr.auto_lane.points.is_empty() { 1u64 } else { 0u64 }
+    for lane in tr.extra_auto_lanes {
+        if lane.enabled && !lane.points.is_empty() { n += 1u64 }
+    }
+    n
 }
 
 /// Song structure section marker (Intro / Verse / Chorus / Breakdown / Solo / Boss Phase 2 / Outro).
@@ -2749,6 +2940,39 @@ pub fn Project.split_clip_at(mut p: Project, track_idx: u64, clip_id: u64, split
                 start_beat: split_beat,
                 length_beats: en - split_beat,
             })
+            return .Some(new_id)
+        }
+    }
+    .None
+}
+
+/// Split an AudioClip cleanly at `split_beat` with sample-accurate `offset_sec` continuity (both forward and reversed!).
+pub fn Project.split_audio_clip_at(mut p: Project, track_idx: u64, clip_id: u64, split_beat: f64) -> Option<u64> {
+    if track_idx >= p.tracks.len() { return .None }
+    for ci in 0..p.tracks[track_idx].audio_clips.len() {
+        if p.tracks[track_idx].audio_clips[ci].id == clip_id {
+            let ac = p.tracks[track_idx].audio_clips[ci]
+            let st = ac.start_beat
+            let en = st + ac.length_beats
+            if split_beat <= st + 0.5 || split_beat >= en - 0.5 { return .None }
+            let left_dur_sec = std.f64.max(p.beat_to_seconds(split_beat) - p.beat_to_seconds(st), 0.0)
+            let new_id = p.alloc_id()
+            // Both forward (offset + rel_sec) and reversed (sample_dur - (offset + rel_sec)) measure offset from clip start!
+            let right_ac = AudioClip {
+                id: new_id,
+                sample_idx: ac.sample_idx,
+                start_beat: split_beat,
+                length_beats: en - split_beat,
+                offset_sec: ac.offset_sec + left_dur_sec,
+                gain: ac.gain,
+                norm_gain: ac.norm_gain,
+                fade_in_sec: 0.008,
+                fade_out_sec: ac.fade_out_sec,
+                reversed: ac.reversed,
+            }
+            p.tracks[track_idx].audio_clips[ci].length_beats = split_beat - st
+            p.tracks[track_idx].audio_clips[ci].fade_out_sec = 0.008
+            p.tracks[track_idx].audio_clips.push(right_ac)
             return .Some(new_id)
         }
     }
@@ -3786,6 +4010,8 @@ pub fn write_synth_json(mut w: std.json.Writer, s: SynthParams) {
     if s.fm_amount > 0.001 {
         w.field_f32("fm_amount", s.fm_amount)
         w.field_f32("fm_ratio", s.fm_ratio)
+        if s.fm_algo != 0u8 { w.field_u64("fm_algo", s.fm_algo.to_u64()) }
+        if std.f32.abs(s.fm_feedback - 0.25) > 0.002 { w.field_f32("fm_feedback", s.fm_feedback) }
     }
     if s.sub_level > 0.001 {
         w.field_f32("sub_level", s.sub_level)
@@ -3881,6 +4107,38 @@ pub fn encode_synth_json(s: SynthParams) -> str {
     let w = std.json.Writer.new()
     write_synth_json(mut w, s)
     w.finish()
+}
+
+pub fn bytes_to_hex(data: [u8]) -> str {
+    let hex_ch: [u8] = [48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8]
+    let out: Vec<u8> = Vec.with_capacity(data.len() * 2u64)
+    for b in data {
+        out.push(hex_ch[((b >> 4u8) & 0xFu8).to_u64()])
+        out.push(hex_ch[(b & 0xFu8).to_u64()])
+    }
+    std.text.from_utf8_slice(out.view_of()) catch { _ => "" }
+}
+
+priv fn hex_nibble(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 { return .Some(c - 48u8) }
+    if c >= 97u8 && c <= 102u8 { return .Some(c - 87u8) }
+    if c >= 65u8 && c <= 70u8 { return .Some(c - 55u8) }
+    .None
+}
+
+pub fn hex_to_bytes(s: str) -> Vec<u8> {
+    let bs = std.bytes.of_str(s)
+    if (bs.len() & 1u64) != 0u64 { return [] }
+    let n = bs.len() / 2u64
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        if hex_nibble(bs[i * 2u64]) is .Some(hi) {
+            if hex_nibble(bs[i * 2u64 + 1u64]) is .Some(lo) {
+                out.push((hi << 4u8) | lo)
+            } else { return [] }
+        } else { return [] }
+    }
+    out
 }
 
 pub fn encode_project_json(p: Project) -> str {
@@ -3985,6 +4243,9 @@ pub fn encode_project_json(p: Project) -> str {
                 let bm = match params.backend_mode { .NativeVst => "NativeVst", .PortableKit => "PortableKit" }
                 w.field_str("backend_mode", bm)
                 w.field_bool("is_drum_kit", params.is_drum_kit)
+                if params.state_bytes is .Some(sb) && !sb.is_empty() && sb.len() <= 524288u64 {
+                    w.field_str("state_hex", bytes_to_hex(sb.view_of()))
+                }
                 w.end_object()
             }
             .AudioTrack { input_monitor } => {
@@ -4094,6 +4355,9 @@ pub fn encode_project_json(p: Project) -> str {
         if tr.nam_model_path is .Some(nmp) { w.field_str("nam_model_path", nmp) }
         if tr.vst_fx_path is .Some(vfp) { w.field_str("vst_fx_path", vfp) }
         if !tr.vst_fx_name.is_empty() { w.field_str("vst_fx_name", tr.vst_fx_name) }
+        if tr.vst_fx_state_bytes is .Some(fsb) && !fsb.is_empty() && fsb.len() <= 524288u64 {
+            w.field_str("vst_fx_state_hex", bytes_to_hex(fsb.view_of()))
+        }
         if tr.auto_lane.enabled || !tr.auto_lane.points.is_empty() {
             w.key("auto_lane")
             w.begin_object()
@@ -4109,6 +4373,27 @@ pub fn encode_project_json(p: Project) -> str {
             }
             w.end_array()
             w.end_object()
+        }
+        if !tr.extra_auto_lanes.is_empty() {
+            w.key("extra_auto_lanes")
+            w.begin_array()
+            for el in tr.extra_auto_lanes {
+                if !el.enabled && el.points.is_empty() { continue }
+                w.begin_object()
+                w.field_bool("enabled", el.enabled)
+                w.field_str("target", el.target.to_key())
+                w.key("points")
+                w.begin_array()
+                for ap in el.points {
+                    w.begin_object()
+                    w.field_f64("beat", ap.beat)
+                    w.field_f32("value", ap.value)
+                    w.end_object()
+                }
+                w.end_array()
+                w.end_object()
+            }
+            w.end_array()
         }
         w.end_object()
     }
@@ -4223,6 +4508,8 @@ pub fn decode_synth_value(v: std.json.Value) -> SynthParams {
         reverb_mix: j_f32(v, "reverb_mix", 0.08),
         fm_amount: j_f32(v, "fm_amount", 0.0),
         fm_ratio: j_f32(v, "fm_ratio", 2.0),
+        fm_algo: (j_u64(v, "fm_algo", 0u64) % 4u64).to_u8(),
+        fm_feedback: std.f32.clamp(j_f32(v, "fm_feedback", 0.25), 0.0, 1.0),
         sub_level: j_f32(v, "sub_level", 0.0),
         sub_oct2: j_bool(v, "sub_oct2", false),
         sub_shape: j_f32(v, "sub_shape", 0.0),
@@ -4392,6 +4679,11 @@ pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
                     } else if iv.get_view("VstPlugin") is .Some(vv) {
                         let bm_str = j_str(vv, "backend_mode", "NativeVst")
                         let bm = if bm_str == "PortableKit" { VstBackendMode.PortableKit } else { VstBackendMode.NativeVst }
+                        let st_hex = j_str(vv, "state_hex", "")
+                        let st_opt: Option<Vec<u8>> = if !st_hex.is_empty() {
+                            let dec_b = hex_to_bytes(st_hex)
+                            if dec_b.is_empty() { .None } else { .Some(move dec_b) }
+                        } else { .None }
                         inst = .Vst {
                             params: VstPluginParams {
                                 plugin_name: j_str(vv, "plugin_name", "VST"),
@@ -4399,7 +4691,7 @@ pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
                                 kit_path: j_opt_str(vv, "kit_path"),
                                 backend_mode: bm,
                                 is_drum_kit: j_bool(vv, "is_drum_kit", false),
-                                state_bytes: .None,
+                                state_bytes: move st_opt,
                             },
                         }
                     } else if iv.get_view("AudioTrack") is .Some(av) {
@@ -4515,6 +4807,32 @@ pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
                     }
                 }
 
+                let extra_auto_lanes: Vec<AutomationLane> = []
+                if tv.get_view("extra_auto_lanes") is .Some(elarr) {
+                    for li in 0..elarr.len() {
+                        if elarr.at_view(li) is .Some(elv) {
+                            let el = AutomationLane {
+                                enabled: j_bool(elv, "enabled", false),
+                                target: AutoTarget.from_key(j_str(elv, "target", "Volume")),
+                            }
+                            if elv.get_view("points") is .Some(ptarr) {
+                                for pi in 0..ptarr.len() {
+                                    if ptarr.at_view(pi) is .Some(ptv) {
+                                        el.points.push(AutoPoint {
+                                            beat: std.f64.clamp(j_f64(ptv, "beat", 0.0), 0.0, 8192.0),
+                                            value: std.f32.clamp(j_f32(ptv, "value", 0.5), 0.0, 1.0),
+                                        })
+                                    }
+                                }
+                                el.points.sort_by { (a: AutoPoint, b: AutoPoint) -> Ordering =>
+                                    if a.beat < b.beat { .Less } else if a.beat > b.beat { .Greater } else { .Equal }
+                                }
+                            }
+                            extra_auto_lanes.push(move el)
+                        }
+                    }
+                }
+
                 p.tracks.push(Track {
                     id: j_u64(tv, "id", p.alloc_id()),
                     name: j_str(tv, "name", "Track ${i + 1u64}"),
@@ -4532,7 +4850,15 @@ pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
                     nam_model_path: j_opt_str(tv, "nam_model_path"),
                     vst_fx_path: j_opt_str(tv, "vst_fx_path"),
                     vst_fx_name: j_str(tv, "vst_fx_name", ""),
+                    vst_fx_state_bytes: {
+                        let fhx = j_str(tv, "vst_fx_state_hex", "")
+                        if !fhx.is_empty() {
+                            let fb = hex_to_bytes(fhx)
+                            if fb.is_empty() { .None } else { .Some(move fb) }
+                        } else { .None }
+                    },
                     auto_lane: move auto_lane,
+                    extra_auto_lanes: move extra_auto_lanes,
                     clips: move clips,
                     audio_clips: move aclips,
                     audio_clip_paths: move apaths,

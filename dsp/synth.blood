@@ -677,10 +677,12 @@ pub struct RequiemSynth {
     held_arp_acc: f32 = 0.0
     held_arp_step: u64 = 0u64
     prev_held_count: u64 = 0u64
-    // Live Hardware MIDI Expression (Pitch-Bend ±2st smoothed, Mod-Wheel CC1 5.5Hz vibrato, Sustain Pedal CC64, Cutoff CC74)
+    // Live Hardware MIDI Expression + Track Automation Pitch-Bend / Mod-Wheel
     pitch_bend_st: f32 = 0.0
     pitch_bend_cur: f32 = 0.0
+    auto_pitch_bend_st: f32 = 0.0
     mod_wheel: f32 = 0.0
+    auto_mod_wheel: f32 = 0.0
     vib_phase: f32 = 0.0
     cc_cutoff_oct: f32 = 0.0
     sustain_held: bool = false
@@ -883,6 +885,18 @@ pub fn RequiemSynth.set_mod_wheel(mut s: RequiemSynth, norm: f32) {
     s.mod_wheel = std.f32.clamp(norm, 0.0, 1.0)
 }
 
+/// Set automation-driven pitch bend (semitones) & mod wheel (0..1), waking control block when bend moves!
+pub fn RequiemSynth.set_auto_expression(mut s: RequiemSynth, bend_st: f32, mod_w: f32) {
+    let nb = std.f32.clamp(bend_st, -12.0, 12.0)
+    if std.f32.abs(nb - s.auto_pitch_bend_st) > 0.002 {
+        for v in mut s.voices {
+            if v.active { v.control_counter = 0u64 }
+        }
+    }
+    s.auto_pitch_bend_st = nb
+    s.auto_mod_wheel = std.f32.clamp(mod_w, 0.0, 1.0)
+}
+
 pub fn RequiemSynth.set_cc_cutoff(mut s: RequiemSynth, norm: f32) {
     s.cc_cutoff_oct = (std.f32.clamp(norm, 0.0, 1.0) - 0.5) * 4.0
     for v in mut s.voices {
@@ -903,6 +917,9 @@ pub fn RequiemSynth.set_sustain(mut s: RequiemSynth, held: bool) {
 }
 
 pub fn RequiemSynth.panic(mut s: RequiemSynth) {
+    s.auto_pitch_bend_st = 0.0
+    s.auto_mod_wheel = 0.0
+    s.pitch_bend_cur = s.pitch_bend_st
     for v in mut s.voices {
         v.active = false
         v.sustained = false
@@ -1079,8 +1096,10 @@ pub fn RequiemSynth.render_block_at_bpm(
 
     for fi in 0..frames {
         s.phaser_phase = std.f32.rem_euclid(s.phaser_phase + phaser_inc, std.f32.TAU)
-        // Smooth pitch-bend (5ms one-pole) + dedicated 5.5 Hz sine Mod-Wheel vibrato once per sample!
-        s.pitch_bend_cur += (s.pitch_bend_st - s.pitch_bend_cur) * pb_coeff
+        // Smooth combined live+automated pitch-bend (5ms one-pole) + dedicated 5.5 Hz sine Mod-Wheel vibrato once per sample!
+        let pb_tgt = s.pitch_bend_st + s.auto_pitch_bend_st
+        s.pitch_bend_cur += (pb_tgt - s.pitch_bend_cur) * pb_coeff
+        let eff_mw = std.f32.clamp(std.f32.max(s.mod_wheel, s.auto_mod_wheel), 0.0, 1.0)
         s.vib_phase = std.f32.rem_euclid(s.vib_phase + vib_inc, std.f32.TAU)
         let vib_val = std.f32.sin(s.vib_phase)
         // Advance Dual Multi-Wave LFOs (with Sample & Hold Chaos refresh on wrap!)
@@ -1184,20 +1203,20 @@ pub fn RequiemSynth.render_block_at_bpm(
             }
 
             // Refresh spectral partial table + ZDF filter target every control block (8 samples during slides/pitch-env/LFO/bend!)
-            let has_bend_mod = std.f32.abs(s.pitch_bend_st) > 0.002 || std.f32.abs(s.pitch_bend_cur) > 0.002 || s.mod_wheel > 0.01
+            let has_bend_mod = std.f32.abs(pb_tgt) > 0.002 || std.f32.abs(s.pitch_bend_cur) > 0.002 || eff_mw > 0.01
             let fast_ctrl = s.voices[vi].sliding || has_pitch_env || has_lfo1_mod || has_bend_mod
             if s.voices[vi].control_counter == 0u64 {
                 let blk_dt = (if fast_ctrl { SLIDE_CONTROL_BLOCK } else { CONTROL_BLOCK }).to_f32() * inv_sr
                 s.voices[vi].drift_phase = std.f32.rem_euclid(s.voices[vi].drift_phase + s.voices[vi].drift_rate * std.f32.TAU * blk_dt, std.f32.TAU)
                 let drift_st: f32 = if arp_mode > 0u8 { 0.0 } else { std.f32.sin(s.voices[vi].drift_phase) * 0.015 }
                 let penv_st = if has_pitch_env { params.pitch_env_st * s.voices[vi].pitch_env } else { 0.0 }
-                let lfo_p_st = lfo1_val * params.lfo1_to_pitch + vib_val * s.mod_wheel * 0.42
+                let lfo_p_st = lfo1_val * params.lfo1_to_pitch + vib_val * eff_mw * 0.42
                 s.voices[vi].f0 = midi_f_to_hz(std.f32.clamp(s.voices[vi].cur_midi + s.voices[vi].arp_offset_st + s.pitch_bend_cur + drift_st + penv_st + lfo_p_st, 10.0, 126.0))
 
                 // Cytomic ZDF Analog SVF cutoff with +45% keyboard tracking + velocity + LFO1 + Mod-Wheel + CC74!
                 let key_oct = (s.voices[vi].cur_midi - 60.0) * 0.0375
                 let vel_oct = (s.voices[vi].velocity - 0.70) * 0.85
-                let lfo_c_oct = lfo1_val * params.lfo1_to_cutoff + s.mod_wheel * 0.85 + s.cc_cutoff_oct
+                let lfo_c_oct = lfo1_val * params.lfo1_to_cutoff + eff_mw * 0.85 + s.cc_cutoff_oct
                 let svf_fc = std.f32.clamp(
                     params.filter_cutoff * std.f32.exp2(params.filter_env_amt * s.voices[vi].filter_env + key_oct + vel_oct + lfo_c_oct),
                     55.0,
@@ -1372,13 +1391,15 @@ pub fn RequiemSynth.render_block_at_bpm(
                 v_r += n_sig * ng
             }
 
-            // True Stereo 4-Operator YM2612 / DX7 FM Core routed BEFORE the ZDF SVF + key-scaled anti-aliasing!
+            // True Stereo 4-Operator YM2612 / OPL3 / DX7 FM Core (4 Algorithms + Variable Op4 Feedback!)
             if fm_amt > 0.005 {
                 let nyq = sr.to_f64() * 0.44
                 let f_hz = std.f64.clamp(s.voices[vi].f0.to_f64(), 10.0, nyq)
+                let fm_algo = params.fm_algo % 4u8
+                let fb_amt = std.f32.clamp(params.fm_feedback, 0.0, 1.0)
                 let f_op2 = std.f64.clamp(f_hz * fm_ratio.to_f64(), 10.0, nyq)
-                let f_op3 = std.f64.clamp(f_hz * (fm_ratio.to_f64() * 1.5), 10.0, nyq)
-                let f_op4 = std.f64.clamp(f_hz * (fm_ratio.to_f64() * 2.0), 10.0, nyq)
+                let f_op3 = std.f64.clamp(f_hz * (if fm_algo == 2u8 { fm_ratio.to_f64() * 2.0 } else { fm_ratio.to_f64() * 1.5 }), 10.0, nyq)
+                let f_op4 = std.f64.clamp(f_hz * (if fm_algo == 1u8 { fm_ratio.to_f64() * 3.0 } else { fm_ratio.to_f64() * 2.0 }), 10.0, nyq)
                 let c_inc = (f_hz * hz_to_u32).to_u32()
                 let c_inc_r = (f_hz * 1.0012 * hz_to_u32).to_u32()
                 let op1_l = wrap_add_u32(s.voices[vi].fm_op1_l, c_inc)
@@ -1390,20 +1411,51 @@ pub fn RequiemSynth.render_block_at_bpm(
                 s.voices[vi].fm_op2_ph = op2; s.voices[vi].fm_op3_ph = op3; s.voices[vi].fm_op4_ph = op4
 
                 let key_aa = std.f32.clamp(1.0 - ((f_hz.to_f32() - 380.0) / 3400.0), 0.24, 1.0)
-                let fb_off = (s.voices[vi].fm_op4_prev * 85000000.0 * key_aa).to_i32().to_u32()
+                let fb_scale = (45000000.0 + fb_amt * 280000000.0) * key_aa
+                let fb_off = (s.voices[vi].fm_op4_prev * fb_scale).to_i32().to_u32()
                 let v_op4 = fast_sin_u32(wrap_add_u32(op4, fb_off), s.lut.view_of())
                 s.voices[vi].fm_op4_prev = v_op4
-                let op4_idx = (v_op4 * s.voices[vi].filter_env * key_aa * 220000000.0).to_i32().to_u32()
-                let v_op3 = fast_sin_u32(wrap_add_u32(op3, op4_idx), s.lut.view_of())
-                let v_op2 = fast_sin_u32(op2, s.lut.view_of())
 
                 let vel_fm = 0.55 + 0.55 * s.voices[vi].velocity
                 let mod_idx = fm_amt * vel_fm * key_aa * (0.38 + 1.85 * s.voices[vi].filter_env)
-                let pm_l = ((v_op2 * 0.62 + v_op3 * 0.38) * mod_idx * 360000000.0).to_i32().to_u32()
-                let pm_r = ((v_op2 * 0.38 + v_op3 * 0.62) * mod_idx * 360000000.0).to_i32().to_u32()
                 let fm_w = 1.65 * fm_amt
-                v_l += fast_sin_u32(wrap_add_u32(op1_l, pm_l), s.lut.view_of()) * fm_w
-                v_r += fast_sin_u32(wrap_add_u32(op1_r, pm_r), s.lut.view_of()) * fm_w
+                if fm_algo == 1u8 {
+                    // Algo 1: YM2612 4-Op Serial Stack (Op4 -> Op3 -> Op2 -> Op1: screaming metallic brass & leads!)
+                    let p3 = (v_op4 * s.voices[vi].filter_env * key_aa * 260000000.0).to_i32().to_u32()
+                    let v_op3 = fast_sin_u32(wrap_add_u32(op3, p3), s.lut.view_of())
+                    let p2 = (v_op3 * mod_idx * 280000000.0).to_i32().to_u32()
+                    let v_op2 = fast_sin_u32(wrap_add_u32(op2, p2), s.lut.view_of())
+                    let p1 = (v_op2 * mod_idx * 380000000.0).to_i32().to_u32()
+                    v_l += fast_sin_u32(wrap_add_u32(op1_l, p1), s.lut.view_of()) * fm_w
+                    v_r += fast_sin_u32(wrap_add_u32(op1_r, p1), s.lut.view_of()) * fm_w
+                } else if fm_algo == 2u8 {
+                    // Algo 2: Genesis Dual-Pair (Op4->Op3 + Op2->Op1 summed: Streets of Rage / Sonic FM Slap Bass!)
+                    let p3 = (v_op4 * (0.35 + 1.65 * s.voices[vi].filter_env) * key_aa * 310000000.0).to_i32().to_u32()
+                    let car_b = fast_sin_u32(wrap_add_u32(op3, p3), s.lut.view_of())
+                    let v_op2 = fast_sin_u32(op2, s.lut.view_of())
+                    let p1 = (v_op2 * mod_idx * 360000000.0).to_i32().to_u32()
+                    let car_al = fast_sin_u32(wrap_add_u32(op1_l, p1), s.lut.view_of())
+                    let car_ar = fast_sin_u32(wrap_add_u32(op1_r, p1), s.lut.view_of())
+                    v_l += (car_al * 0.68 + car_b * 0.42) * fm_w
+                    v_r += (car_ar * 0.68 + car_b * 0.42) * fm_w
+                } else if fm_algo == 3u8 {
+                    // Algo 3: OPL3 3-Mod -> Carrier (Op2 + Op3 + Op4 all into Op1: shimmering bells, organs & synth hits!)
+                    let v_op3 = fast_sin_u32(op3, s.lut.view_of())
+                    let v_op2 = fast_sin_u32(op2, s.lut.view_of())
+                    let pm_l = ((v_op2 * 0.46 + v_op3 * 0.34 + v_op4 * 0.28) * mod_idx * 360000000.0).to_i32().to_u32()
+                    let pm_r = ((v_op2 * 0.34 + v_op3 * 0.46 + v_op4 * 0.28) * mod_idx * 360000000.0).to_i32().to_u32()
+                    v_l += fast_sin_u32(wrap_add_u32(op1_l, pm_l), s.lut.view_of()) * fm_w
+                    v_r += fast_sin_u32(wrap_add_u32(op1_r, pm_r), s.lut.view_of()) * fm_w
+                } else {
+                    // Algo 0: Classic DX Dual (Op4->Op3 + Op2 -> Op1: original Requiem FM signature!)
+                    let op4_idx = (v_op4 * s.voices[vi].filter_env * key_aa * 220000000.0).to_i32().to_u32()
+                    let v_op3 = fast_sin_u32(wrap_add_u32(op3, op4_idx), s.lut.view_of())
+                    let v_op2 = fast_sin_u32(op2, s.lut.view_of())
+                    let pm_l = ((v_op2 * 0.62 + v_op3 * 0.38) * mod_idx * 360000000.0).to_i32().to_u32()
+                    let pm_r = ((v_op2 * 0.38 + v_op3 * 0.62) * mod_idx * 360000000.0).to_i32().to_u32()
+                    v_l += fast_sin_u32(wrap_add_u32(op1_l, pm_l), s.lut.view_of()) * fm_w
+                    v_r += fast_sin_u32(wrap_add_u32(op1_r, pm_r), s.lut.view_of()) * fm_w
+                }
             }
 
             // Carrier x Sideband Ring Modulator (Sci-Fi Dalek / Cyber-Demon Metallic Clang!)

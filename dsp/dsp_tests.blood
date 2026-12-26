@@ -12,7 +12,7 @@ priv fn rms_stereo(l: [f32], r: [f32]) -> f32 {
 
 test "all 37 synth presets (including majestic hybrid, 4-op fm, argent doom & chiptune arp suite) produce clean stereo audio" {
     let presets = requiem_core.SynthParams.presets()
-    assert(presets.len() == 37u64)
+    assert(presets.len() == 39u64)
     for pr in presets {
         let synth = RequiemSynth.new(44100.0)
         synth.note_on(60u8, 0.90, pr)
@@ -573,7 +573,7 @@ test "fl studio polyphonic pitch drop slides held B5 down to F#5 in both Requiem
 
 test "all 37 RequiemSynth presets and extreme Argent DOOM chaos feedback render cleanly with zero NaN or blowup" {
     let presets = requiem_core.SynthParams.presets()
-    assert(presets.len() == 37u64)
+    assert(presets.len() == 39u64)
     for pi in 0..presets.len() {
         let s = RequiemSynth.new(44100.0)
         let pr = presets[pi]
@@ -932,5 +932,43 @@ test "O(1) monotonic-deque limiter, live MIDI Pitch-Bend/CC64 Sustain, and Audio
         let il2 = Vec.filled(8192u64, 0.0f32); let ir2 = Vec.filled(8192u64, 0.0f32)
         sy2.render_block(p_dry, mut il2.items.slice_mut(0u64, 8192u64), mut ir2.items.slice_mut(0u64, 8192u64), 1.0, 1.0)
         assert(rms_stereo(il2.view_of()[4096..8192], ir2.view_of()[4096..8192]) < 0.005)
+    }
+}
+
+test "Cycle 5: 4-Op YM2612/OPL3 FM algorithms produce distinct timbres + multi-lane PitchBend/ModWheel automation" {
+    provide { requiem_core.VstHost.Null, requiem_core.NamHost.Null } {
+        // 1. All 4 FM algorithms (DX Dual, YM2612 Serial, Genesis Dual-Pair, OPL3 3-Mod) render finite, energetic, distinct waveforms!
+        let energies: Vec<f32> = []
+        let first_samples: Vec<f32> = []
+        for algo in 0..4u64 {
+            let fp = requiem_core.SynthParams.preset_ym2612_funk_slap()
+            fp.fm_algo = algo.to_u8()
+            fp.reverb_mix = 0.0; fp.chorus_mix = 0.0
+            let sy = RequiemSynth.new(44100.0)
+            sy.note_on(40u8, 0.95, fp) // E2 Genesis slap bass!
+            let fl = Vec.filled(4096u64, 0.0f32); let fr = Vec.filled(4096u64, 0.0f32)
+            sy.render_block(fp, mut fl.items.slice_mut(0u64, 4096u64), mut fr.items.slice_mut(0u64, 4096u64), 1.0, 1.0)
+            for i in 0..4096u64 { assert(fl[i] == fl[i] && fr[i] == fr[i]) }
+            let e = rms_stereo(fl.view_of(), fr.view_of())
+            assert(e > 0.05)
+            energies.push(e)
+            first_samples.push(fl[600u64])
+        }
+        // Serial (1) and Dual-Pair (2) MUST differ measurably from DX Dual (0)!
+        assert(std.f32.abs(first_samples[1u64] - first_samples[0u64]) > 0.005 || std.f32.abs(energies[1u64] - energies[0u64]) > 0.005)
+        assert(std.f32.abs(first_samples[2u64] - first_samples[0u64]) > 0.005 || std.f32.abs(energies[2u64] - energies[0u64]) > 0.005)
+
+        // 2. Multi-lane PitchBend + ModWheel + FilterCutoff automation renders cleanly without NaNs & bends pitch!
+        let p = requiem_core.Project.new_empty()
+        p.bpm = 120.0; p.loop_end_beat = 4.0
+        p.patterns[0u64].notes.push(requiem_core.Note { id: p.alloc_id(), pitch: 64u8, start_beat: 0.0, duration_beats: 3.5, velocity: 0.92 })
+        p.tracks[0u64].instrument = .Synth { params: requiem_core.SynthParams.preset_thunder_force_brass() }
+        p.tracks[0u64].set_auto_target_point(.PitchBend, 0.0, 0.5)
+        p.tracks[0u64].set_auto_target_point(.PitchBend, 2.0, 1.0)
+        p.tracks[0u64].set_auto_target_point(.ModWheel, 0.0, 0.9)
+        p.tracks[0u64].set_auto_target_point(.FilterCutoff, 0.0, 0.85)
+        let core = RenderCore.new(44100.0, move p)
+        let off = core.render_offline_stereo(1.5, false)
+        assert(rms_stereo(off.0.view_of(), off.1.view_of()) > 0.05)
     }
 }

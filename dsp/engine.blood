@@ -24,6 +24,8 @@ priv struct TrackSlot {
     cur_gl: f32 = 0.0
     cur_gr: f32 = 0.0
     gain_inited: bool = false
+    last_auto_pb: i32 = 8192
+    last_auto_mw: i32 = 0
 }
 
 priv fn TrackSlot.new(track_id: u64, sample_rate: f32) -> TrackSlot {
@@ -371,6 +373,8 @@ pub fn RenderCore.freeze_track(mut c: RenderCore, track_idx: u64) -> bool needs 
     let saved_pan = c.project.tracks[track_idx].pan
     let saved_auto_en = c.project.tracks[track_idx].auto_lane.enabled
     let auto_is_vol_pan = c.project.tracks[track_idx].auto_lane.target == .Volume || c.project.tracks[track_idx].auto_lane.target == .Pan
+    let saved_extra_en: Vec<bool> = []
+    for el in c.project.tracks[track_idx].extra_auto_lanes { saved_extra_en.push(el.enabled) }
     for ti in 0..c.project.tracks.len() {
         saved_mutes.push(c.project.tracks[ti].mute)
         saved_solos.push(c.project.tracks[ti].solo)
@@ -389,6 +393,12 @@ pub fn RenderCore.freeze_track(mut c: RenderCore, track_idx: u64) -> bool needs 
     c.project.tracks[track_idx].pan = 0.0
     if auto_is_vol_pan {
         c.project.tracks[track_idx].auto_lane.enabled = false
+    }
+    for eli in 0..c.project.tracks[track_idx].extra_auto_lanes.len() {
+        let et = c.project.tracks[track_idx].extra_auto_lanes[eli].target
+        if et == .Volume || et == .Pan {
+            c.project.tracks[track_idx].extra_auto_lanes[eli].enabled = false
+        }
     }
     c.project.master_volume = 1.0
     c.project.loop_enabled = false
@@ -430,6 +440,9 @@ pub fn RenderCore.freeze_track(mut c: RenderCore, track_idx: u64) -> bool needs 
     c.project.tracks[track_idx].volume = saved_vol
     c.project.tracks[track_idx].pan = saved_pan
     c.project.tracks[track_idx].auto_lane.enabled = saved_auto_en
+    for eli in 0..std.num.min(saved_extra_en.len(), c.project.tracks[track_idx].extra_auto_lanes.len()) {
+        c.project.tracks[track_idx].extra_auto_lanes[eli].enabled = saved_extra_en[eli]
+    }
     c.project.master_volume = saved_master_vol
     c.project.loop_enabled = saved_loop
     c.pattern_mode = saved_pat_mode
@@ -885,6 +898,17 @@ pub fn RenderCore.release_all_seq_notes(mut c: RenderCore) needs { requiem_core.
                 }
             }
             c.slots[si].active_notes.clear()
+            c.slots[si].synth.set_auto_expression(0.0, 0.0)
+            if vh > 0 && requiem_core.VstHost.vst_status(vh) == 2 {
+                if c.slots[si].last_auto_pb != 8192 {
+                    requiem_core.VstHost.vst_midi(vh, 0xE0u32, 0u32, 64u32)
+                    c.slots[si].last_auto_pb = 8192
+                }
+                if c.slots[si].last_auto_mw != 0 {
+                    requiem_core.VstHost.vst_midi(vh, 0xB0u32, 1u32, 0u32)
+                    c.slots[si].last_auto_mw = 0
+                }
+            }
         }
     }
 }
@@ -894,7 +918,13 @@ pub fn RenderCore.panic(mut c: RenderCore) needs { requiem_core.VstHost } {
         sl.active_notes.clear()
         sl.last_sc_peak = 0.0
         sl.gain_inited = false
-        if sl.vst_handle > 0 { requiem_core.VstHost.vst_all_notes_off(sl.vst_handle) }
+        if sl.vst_handle > 0 {
+            requiem_core.VstHost.vst_all_notes_off(sl.vst_handle)
+            if sl.last_auto_pb != 8192 { requiem_core.VstHost.vst_midi(sl.vst_handle, 0xE0u32, 0u32, 64u32) }
+            if sl.last_auto_mw != 0 { requiem_core.VstHost.vst_midi(sl.vst_handle, 0xB0u32, 1u32, 0u32) }
+        }
+        sl.last_auto_pb = 8192
+        sl.last_auto_mw = 0
         sl.synth.panic()
         sl.sampler.panic()
         sl.kit.panic()
@@ -1311,23 +1341,40 @@ priv fn RenderCore.render_subblock(
             c.scratch_r[fi] = 0.0
         }
 
-        // Apply automation lane override for this block if enabled
+        // Apply ALL active Multi-Lane Track Automation curves for this block!
         let eff_vol = c.project.tracks[ti].volume
         let eff_pan = c.project.tracks[ti].pan
         let eff_fx = c.project.tracks[ti].fx
-        let auto_val = c.project.tracks[ti].auto_lane.eval(cur_beat)
-        let auto_target = c.project.tracks[ti].auto_lane.target
-        if auto_val is .Some(av) {
-            match auto_target {
-                .Volume => eff_vol = av * 1.25
-                .Pan => eff_pan = av * 2.0 - 1.0
-                .Drive => {
-                    if eff_fx.amp_enabled { eff_fx.amp_gain = av }
-                }
-                .ReverbMix => eff_fx.reverb_mix = av
-                .FilterCutoff => {}
+        if c.project.tracks[ti].eval_auto_target(.Volume, cur_beat) is .Some(av) { eff_vol = av * 1.25 }
+        if c.project.tracks[ti].eval_auto_target(.Pan, cur_beat) is .Some(av) { eff_pan = av * 2.0 - 1.0 }
+        let auto_drive = c.project.tracks[ti].eval_auto_target(.Drive, cur_beat)
+        if auto_drive is .Some(av) && eff_fx.amp_enabled { eff_fx.amp_gain = av }
+        if c.project.tracks[ti].eval_auto_target(.AmpGain, cur_beat) is .Some(av) { eff_fx.amp_gain = av }
+        if c.project.tracks[ti].eval_auto_target(.ReverbMix, cur_beat) is .Some(av) { eff_fx.reverb_mix = av }
+        if c.project.tracks[ti].eval_auto_target(.DelayMix, cur_beat) is .Some(av) { eff_fx.delay_mix = av }
+        let auto_cut = c.project.tracks[ti].eval_auto_target(.FilterCutoff, cur_beat)
+        let auto_pb: Option<f32> = if do_seq { c.project.tracks[ti].eval_auto_target(.PitchBend, cur_beat) } else { .None }
+        let auto_mw: Option<f32> = if do_seq { c.project.tracks[ti].eval_auto_target(.ModWheel, cur_beat) } else { .None }
+        let pb_st_auto: f32 = if auto_pb is .Some(pv) { (pv * 2.0 - 1.0) * 2.0 } else { 0.0 }
+        let mw_auto: f32 = if auto_mw is .Some(mv) { mv } else { 0.0 }
+        c.slots[si].synth.set_auto_expression(pb_st_auto, mw_auto)
+        // Forward automated Pitch-Bend & Mod-Wheel to live VST2/VST3 instruments on change!
+        let vh_auto = c.slots[si].vst_handle
+        if vh_auto > 0 && requiem_core.VstHost.vst_status(vh_auto) == 2 {
+            let tgt_pb = if auto_pb is .Some(pv) { std.num.clamp((pv * 16383.0).to_i32(), 0, 16383) } else { 8192 }
+            if tgt_pb != c.slots[si].last_auto_pb {
+                requiem_core.VstHost.vst_midi(vh_auto, 0xE0u32, (tgt_pb & 0x7F).to_u32(), ((tgt_pb >> 7) & 0x7F).to_u32())
+                c.slots[si].last_auto_pb = tgt_pb
+            }
+            let tgt_mw = if auto_mw is .Some(mv) { std.num.clamp((mv * 127.0).to_i32(), 0, 127) } else { 0 }
+            if tgt_mw != c.slots[si].last_auto_mw {
+                requiem_core.VstHost.vst_midi(vh_auto, 0xB0u32, 1u32, tgt_mw.to_u32())
+                c.slots[si].last_auto_mw = tgt_mw
             }
         }
+        let cur_sig = c.project.sig_at(cur_beat)
+        let sig_n_i32 = cur_sig.0.to_i32()
+        let sig_d_i32 = cur_sig.1.to_i32()
 
         let pan = std.f32.clamp(eff_pan, -1.0, 1.0)
         let angle = (pan + 1.0) * 0.25 * std.f32.PI
@@ -1359,12 +1406,13 @@ priv fn RenderCore.render_subblock(
         if !did_frozen {
         match c.project.tracks[ti].instrument {
             .Synth { params } => {
-                if auto_val is .Some(av) && (auto_target == .FilterCutoff || auto_target == .Drive) {
+                if auto_cut.is_some() || auto_drive.is_some() {
                     let mod_p = params.clone()
-                    if auto_target == .FilterCutoff {
-                        mod_p.filter_cutoff = 80.0 * std.f32.exp2(av * 7.8)
-                    } else {
-                        mod_p.drive = av
+                    if auto_cut is .Some(cv) {
+                        mod_p.filter_cutoff = 80.0 * std.f32.exp2(cv * 7.8)
+                    }
+                    if auto_drive is .Some(dv) {
+                        mod_p.drive = dv
                     }
                     c.slots[si].synth.render_block_at_bpm(
                         mod_p,
@@ -1407,6 +1455,8 @@ priv fn RenderCore.render_subblock(
                         bpm,
                         cur_beat,
                         c.playing,
+                        sig_n_i32,
+                        sig_d_i32,
                         mut c.scratch_l.items.slice_mut(0u64, frames),
                         mut c.scratch_r.items.slice_mut(0u64, frames),
                     )
@@ -1509,6 +1559,8 @@ priv fn RenderCore.render_subblock(
                 bpm,
                 cur_beat,
                 c.playing,
+                sig_n_i32,
+                sig_d_i32,
                 mut c.scratch_l.items.slice_mut(0u64, frames),
                 mut c.scratch_r.items.slice_mut(0u64, frames),
             )
