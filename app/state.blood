@@ -301,6 +301,11 @@ pub enum Msg {
     StopRewind
     ToggleLoop
     ToggleRecord
+    ToggleMetronome
+    CycleMetronomeSound
+    ToggleCountIn
+    TapTempo
+    CycleMonoCheck
     ToggleInputMonitor
     ToggleTypingPiano
     TogglePatternMode
@@ -367,6 +372,13 @@ pub enum Msg {
     AddAudioTrack
     AddVstTrack
     DeleteTrack { idx: u64 }
+    StartTrackRename { idx: u64 }
+    SetRenameBuf { text: str }
+    CommitTrackRename
+    CancelTrackRename
+    DuplicateTrack { idx: u64 }
+    MoveTrack { idx: u64, delta: i64 }
+    SetTrackColor { idx: u64, palette_idx: u64 }
     ToggleMute { idx: u64 }
     ToggleSolo { idx: u64 }
     SetTrackVolume { idx: u64, norm: f32 }
@@ -449,6 +461,8 @@ pub enum Msg {
 
     // Playlist & Mixer viewports
     SeekBeat { beat: f64 }
+    SetLoopStartBeat { beat: f64 }
+    SetLoopEndBeat { beat: f64 }
     PlaylistScroll { dx: f32, dy: f32 }
     PlaylistZoom { factor: f32 }
     PlaylistClick { track_idx: u64, beat: f64, right_click: bool, trim_right: bool }
@@ -472,6 +486,11 @@ pub enum Msg {
     SetPianoTool { tool: PianoTool }
     TogglePrTools
     ApplyPrTool { kind: requiem_core.PrToolKind }
+    QuantizeSelected
+    CycleSwing
+    ToggleSnapToScale
+    CycleChordStamp
+    StampMetalRiff { kind: requiem_core.RiffChugKind }
     ToggleDrawSlideMode
     ToggleSelectedSlide
     OpenNoteProps
@@ -553,6 +572,12 @@ pub struct DawState {
     pub follow_playhead: bool = true
     pub recording: bool = false
     pub typing_piano: bool = false
+    pub tap_times: Vec<u64> = []
+    pub renaming_track_id: Option<u64> = Option.None
+    pub rename_buf: str = ""
+    pub swing_pct: u8 = 0u8
+    pub snap_to_scale: bool = false
+    pub chord_stamp: requiem_core.ChordStampKind = requiem_core.ChordStampKind.Off
 
     // Undo / Redo snapshot stacks (up to 24 steps)
     pub undo_stack: Vec<requiem_core.Project> = []
@@ -956,6 +981,8 @@ pub fn DawState.reset_view_for_project(mut s: DawState) {
     s.selected_notes.clear()
     s.selected_clip_id = .None
     s.pl_drag_clip_id = .None
+    s.renaming_track_id = .None
+    s.rename_buf = ""
     s.selected_pattern_id = if s.core.project.first_pattern_for_track(s.selected_track) is .Some(pid) { pid } else { 0u64 }
     s.core.active_pattern_id = s.selected_pattern_id
     s.playlist_zoom = std.f32.clamp(680.0 / total, 10.0, 32.0)
@@ -1030,6 +1057,8 @@ pub fn DawState.sync_selection_and_track_states(mut s: DawState) {
     s.selected_clip_id = .None
     s.pl_drag_clip_id = .None
     s.selected_notes.clear()
+    s.renaming_track_id = .None
+    s.rename_buf = ""
 }
 
 pub fn DawState.queue_track_loads(mut s: DawState) needs { requiem_core.VstHost, requiem_core.NamHost } {
@@ -1187,8 +1216,17 @@ pub fn DawState.pump_audio(mut s: DawState) needs { requiem_native.NativeSys, re
     }
 }
 
+priv fn DawState.is_selected_drum_kit(s: DawState) -> bool {
+    if s.selected_track >= s.core.project.tracks.len() { return false }
+    match s.core.project.tracks[s.selected_track].instrument {
+        .Sampler { params } => params.drum_map_mode
+        .Vst { params } => params.is_drum_kit
+        _ => false
+    }
+}
+
 priv fn DawState.record_live_note(mut s: DawState, pitch: u8, vel: f32) {
-    if !s.recording || !s.core.playing { return }
+    if !s.recording || !s.core.playing || s.core.count_in_beats_left > 0.0 { return }
     if s.active_pattern_index() is .Some(pix) {
         let sb = s.snap_beat(s.core.playhead_beat)
         let dur = std.f64.max(s.snap_step(), 0.25)
@@ -1221,7 +1259,7 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                     if s.input_monitor {
                         s.core.feed_live_input(s.in_tmp_l.view_of()[0u64..n_in], s.in_tmp_r.view_of()[0u64..n_in])
                     }
-                    if s.recording && s.core.playing && s.selected_track < s.core.project.tracks.len() {
+                    if s.recording && s.core.playing && s.core.count_in_beats_left <= 0.0 && s.selected_track < s.core.project.tracks.len() {
                         if s.core.project.tracks[s.selected_track].instrument is .AudioTrack { .. } {
                             for fi in 0..n_in {
                                 s.rec_buf_l.push(s.in_tmp_l[fi])
@@ -1419,16 +1457,23 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 s.rec_buf_l.clear()
                 s.rec_buf_r.clear()
                 s.rec_start_beat = s.core.playhead_beat
+                if s.core.count_in_enabled {
+                    s.core.start_count_in_bar()
+                }
             } else if !s.core.playing {
+                s.core.count_in_beats_left = 0.0
                 s.core.release_all_seq_notes()
                 s.finalize_audio_recording()
             }
             s.status_msg = if s.core.playing {
-                if s.recording { "RECORDING live into active track..." } else { "Playing..." }
+                if s.recording {
+                    if s.core.count_in_beats_left > 0.0 { "COUNT-IN (1 Bar) -> RECORDING..." } else { "RECORDING live into active track..." }
+                } else { "Playing..." }
             } else { "Paused" }
         }
         .StopRewind => {
             s.core.playing = false
+            s.core.count_in_beats_left = 0.0
             s.finalize_audio_recording()
             s.recording = false
             s.core.panic()
@@ -1439,6 +1484,57 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             s.status_msg = "Stopped — rewound to bar 1"
         }
         .ToggleLoop => s.core.project.loop_enabled = !s.core.project.loop_enabled
+        .ToggleMetronome => {
+            s.core.metronome_enabled = !s.core.metronome_enabled
+            let snd = match s.core.metronome_sound { 1u8 => "Cowbell", 2u8 => "8-Bit Beep", _ => "Woodblock" }
+            s.status_msg = if s.core.metronome_enabled { "Metronome Click: ON (${snd})" } else { "Metronome Click: OFF" }
+        }
+        .CycleMetronomeSound => {
+            s.core.metronome_sound = (s.core.metronome_sound + 1u8) % 3u8
+            let snd = match s.core.metronome_sound { 1u8 => "Metal Cowbell", 2u8 => "8-Bit Beep", _ => "Studio Woodblock" }
+            s.status_msg = "Metronome Sound: ${snd}"
+        }
+        .ToggleCountIn => {
+            s.core.count_in_enabled = !s.core.count_in_enabled
+            s.status_msg = if s.core.count_in_enabled { "REC 1-Bar Count-In: ON" } else { "REC 1-Bar Count-In: OFF" }
+        }
+        .TapTempo => {
+            let now = requiem_native.monotonic_ms()
+            if now > 0u64 {
+                let n = s.tap_times.len()
+                if n > 0u64 && (now < s.tap_times[n - 1u64] || (now - s.tap_times[n - 1u64]) > 2000u64) {
+                    s.tap_times.clear()
+                }
+                s.tap_times.push(now)
+                if s.tap_times.len() > 5u64 {
+                    let keep_t: Vec<u64> = []
+                    for i in (s.tap_times.len() - 5u64)..s.tap_times.len() { keep_t.push(s.tap_times[i]) }
+                    s.tap_times = move keep_t
+                }
+                if s.tap_times.len() >= 2u64 {
+                    let span = s.tap_times[s.tap_times.len() - 1u64] - s.tap_times[0u64]
+                    let intervals = (s.tap_times.len() - 1u64).to_f64()
+                    if span > 0u64 {
+                        let avg_ms = span.to_f64() / intervals
+                        let new_bpm = std.f64.clamp(std.f64.round((60000.0 / avg_ms) * 2.0) * 0.5, 30.0, 300.0)
+                        s.core.project.bpm = new_bpm
+                        s.project_dirty = true; s.autosave_dirty = true
+                        s.status_msg = "Tap Tempo: ${fmt_f1(new_bpm.to_f32())} BPM (${s.tap_times.len()} taps)"
+                    }
+                } else {
+                    s.status_msg = "Tap Tempo: tap again on the beat..."
+                }
+            }
+        }
+        .CycleMonoCheck => {
+            s.core.mono_check_mode = (s.core.mono_check_mode + 1u8) % 3u8
+            let lbl = match s.core.mono_check_mode {
+                1u8 => "MONO SUM (Phase Check — Export Unaffected)"
+                2u8 => "RETRO / HANDHELD SPEAKER (300Hz-3.5kHz — Export Unaffected)"
+                _ => "FULL STEREO (Normal Monitoring)"
+            }
+            s.status_msg = "Master Monitor: ${lbl}"
+        }
         .ToggleRecord => {
             s.recording = !s.recording
             if s.recording {
@@ -1452,6 +1548,7 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 }
                 s.status_msg = "Record ARMED — press Space to capture MIDI, Keys, or Live Audio!"
             } else {
+                s.core.count_in_beats_left = 0.0
                 s.finalize_audio_recording()
                 s.status_msg = "Record disarmed"
             }
@@ -1500,7 +1597,8 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             s.project_dirty = true; s.autosave_dirty = true
         }
         .AdjustBars { delta } => {
-            s.core.project.loop_end_beat = std.f64.clamp(s.core.project.loop_end_beat + delta * 4.0, 4.0, 1024.0)
+            let min_end = std.f64.max(s.core.project.loop_start_beat + 4.0, 4.0)
+            s.core.project.loop_end_beat = std.f64.clamp(s.core.project.loop_end_beat + delta * 4.0, min_end, 1024.0)
             s.project_dirty = true; s.autosave_dirty = true
         }
 
@@ -1643,10 +1741,15 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             if !s.selected_notes.is_empty() {
                 if s.active_pattern_index() is .Some(pix) {
                     s.push_undo()
+                    let do_scale = s.snap_to_scale && s.scale_kind != .Off && !s.is_selected_drum_kit()
                     for ni in 0..s.core.project.patterns[pix].notes.len() {
                         if s.selected_notes.contains(s.core.project.patterns[pix].notes[ni].id) {
-                            let p = s.core.project.patterns[pix].notes[ni].pitch.to_i32() + semitones
-                            s.core.project.patterns[pix].notes[ni].pitch = std.num.clamp(p, 12, 108).to_u8()
+                            let cur_p = s.core.project.patterns[pix].notes[ni].pitch
+                            s.core.project.patterns[pix].notes[ni].pitch = if do_scale {
+                                requiem_core.step_pitch_in_scale(cur_p, semitones, s.scale_root, s.scale_kind)
+                            } else {
+                                std.num.clamp(cur_p.to_i32() + semitones, 12, 108).to_u8()
+                            }
                         }
                     }
                     s.status_msg = "Transposed ${semitones} st"
@@ -1836,6 +1939,8 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
 
         .SelectTrack { idx } => {
             if idx < s.core.project.tracks.len() {
+                s.renaming_track_id = .None
+                s.rename_buf = ""
                 if s.core.pattern_mode && idx != s.selected_track {
                     s.core.release_all_seq_notes()
                 }
@@ -2023,6 +2128,139 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 s.track_states = move keep_st
                 s.sync_selection_and_track_states()
                 s.status_msg = "Removed track"
+            }
+        }
+        .StartTrackRename { idx } => {
+            if idx < s.core.project.tracks.len() {
+                s.renaming_track_id = .Some(s.core.project.tracks[idx].id)
+                s.rename_buf = s.core.project.tracks[idx].name.clone()
+                s.status_msg = "Type track name and press Enter (Esc to cancel)"
+            }
+        }
+        .SetRenameBuf { text } => {
+            s.rename_buf = move text
+        }
+        .CommitTrackRename => {
+            if s.renaming_track_id is .Some(rtid) {
+                let cleaned = s.rename_buf.trim()
+                if !cleaned.is_empty() {
+                    s.push_undo()
+                    for ti in 0..s.core.project.tracks.len() {
+                        if s.core.project.tracks[ti].id == rtid {
+                            s.core.project.tracks[ti].name = cleaned.clone()
+                            s.status_msg = "Renamed track -> ${cleaned}"
+                            break
+                        }
+                    }
+                }
+                s.renaming_track_id = .None
+                s.rename_buf = ""
+            }
+        }
+        .CancelTrackRename => {
+            s.renaming_track_id = .None
+            s.rename_buf = ""
+            s.status_msg = "Cancelled rename"
+        }
+        .DuplicateTrack { idx } => {
+            if idx < s.core.project.tracks.len() {
+                s.push_undo()
+                let orig = s.core.project.tracks[idx].clone()
+                let new_tid = s.core.project.alloc_id()
+                orig.id = new_tid
+                orig.name = "${orig.name} Copy"
+                orig.frozen = false
+                let old_pids: Vec<u64> = []
+                let new_pids: Vec<u64> = []
+                for ci in 0..orig.clips.len() {
+                    let opid = orig.clips[ci].pattern_id
+                    let mapped: Option<u64> = .None
+                    for mi in 0..old_pids.len() {
+                        if old_pids[mi] == opid { mapped = .Some(new_pids[mi]); break }
+                    }
+                    let npid = if mapped is .Some(mp) {
+                        mp
+                    } else if s.core.project.pattern_index(opid) is .Some(pix) {
+                        let pclone = s.core.project.patterns[pix].clone()
+                        let pid_alloc = s.core.project.alloc_id()
+                        pclone.id = pid_alloc
+                        pclone.name = "${pclone.name} Copy"
+                        for ni in 0..pclone.notes.len() {
+                            pclone.notes[ni].id = s.core.project.alloc_id()
+                        }
+                        s.core.project.patterns.push(move pclone)
+                        old_pids.push(opid)
+                        new_pids.push(pid_alloc)
+                        pid_alloc
+                    } else {
+                        opid
+                    }
+                    orig.clips[ci].id = s.core.project.alloc_id()
+                    orig.clips[ci].pattern_id = npid
+                }
+                for aci in 0..orig.audio_clips.len() {
+                    orig.audio_clips[aci].id = s.core.project.alloc_id()
+                }
+                let has_fx_assets = orig.cab_ir_path.is_some() || orig.nam_model_path.is_some() || orig.vst_fx_path.is_some()
+                let dup_state = match orig.instrument {
+                    .Synth { .. } => if has_fx_assets { TrackLoadState.Loading } else { TrackLoadState.Ready }
+                    .Sampler { params } => if has_fx_assets || (params.sample_path is .Some(sp) && !sp.is_empty()) { TrackLoadState.Loading } else { TrackLoadState.Ready }
+                    .Vst { .. } => TrackLoadState.Loading
+                    .AudioTrack { .. } => if has_fx_assets || !orig.audio_clip_paths.is_empty() { TrackLoadState.Loading } else { TrackLoadState.Ready }
+                }
+                let dup_name = orig.name.clone()
+                let new_tracks: Vec<requiem_core.Track> = []
+                let new_states: Vec<TrackLoadState> = []
+                for i in 0..s.core.project.tracks.len() {
+                    new_tracks.push(s.core.project.tracks[i].clone())
+                    new_states.push(if i < s.track_states.len() { s.track_states[i] } else { TrackLoadState.Ready })
+                    if i == idx {
+                        new_tracks.push(orig.clone())
+                        new_states.push(dup_state)
+                    }
+                }
+                s.core.project.tracks = move new_tracks
+                s.track_states = move new_states
+                s.core.sync_slots()
+                s.selected_track = idx + 1u64
+                s.sync_selection_and_track_states()
+                s.status_msg = "Duplicated track -> ${dup_name} (with unique patterns & full FX rack)"
+            }
+        }
+        .MoveTrack { idx, delta } => {
+            let n = s.core.project.tracks.len()
+            let dst_i = idx.to_i64() + delta
+            if idx < n && dst_i >= 0 && dst_i.to_u64() < n && dst_i.to_u64() != idx {
+                let dst = dst_i.to_u64()
+                s.renaming_track_id = .None
+                s.rename_buf = ""
+                s.push_undo()
+                let ta = s.core.project.tracks[idx].clone()
+                let tb = s.core.project.tracks[dst].clone()
+                s.core.project.tracks[idx] = move tb
+                s.core.project.tracks[dst] = move ta
+                if idx < s.track_states.len() && dst < s.track_states.len() {
+                    let sa = s.track_states[idx]
+                    s.track_states[idx] = s.track_states[dst]
+                    s.track_states[dst] = sa
+                }
+                if idx < s.core.track_peaks_l.len() && dst < s.core.track_peaks_l.len() {
+                    let pl = s.core.track_peaks_l[idx]
+                    let pr = s.core.track_peaks_r[idx]
+                    s.core.track_peaks_l[idx] = s.core.track_peaks_l[dst]
+                    s.core.track_peaks_r[idx] = s.core.track_peaks_r[dst]
+                    s.core.track_peaks_l[dst] = pl
+                    s.core.track_peaks_r[dst] = pr
+                }
+                s.selected_track = dst
+                s.core.active_track_ix = dst
+                s.status_msg = "Moved ${s.core.project.tracks[dst].name} to slot ${dst + 1u64}"
+            }
+        }
+        .SetTrackColor { idx, palette_idx } => {
+            if idx < s.core.project.tracks.len() {
+                s.push_undo()
+                s.core.project.tracks[idx].color = requiem_core.track_palette(palette_idx)
             }
         }
         .ToggleMute { idx } => { if idx < s.core.project.tracks.len() { s.core.project.tracks[idx].mute = !s.core.project.tracks[idx].mute } }
@@ -2896,6 +3134,23 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
         }
 
         .SeekBeat { beat } => { s.core.seek_beat(beat); requiem_native.audio_flush() }
+        .SetLoopStartBeat { beat } => {
+            let snapped = std.f64.max(std.f64.round(beat), 0.0)
+            let max_s = std.f64.max(s.core.project.loop_end_beat - 1.0, 0.0)
+            s.core.project.loop_start_beat = std.f64.min(snapped, max_s)
+            s.core.project.loop_enabled = true
+            s.project_dirty = true; s.autosave_dirty = true
+            let bar_n = (s.core.project.loop_start_beat / 4.0).to_u64() + 1u64
+            s.status_msg = "Set Loop Start (VGM Loop-In) -> Bar ${bar_n} (beat ${fmt_f1(s.core.project.loop_start_beat.to_f32())})"
+        }
+        .SetLoopEndBeat { beat } => {
+            let snapped = std.f64.max(std.f64.round(beat), s.core.project.loop_start_beat + 1.0)
+            s.core.project.loop_end_beat = std.f64.clamp(snapped, 4.0, 1024.0)
+            s.core.project.loop_enabled = true
+            s.project_dirty = true; s.autosave_dirty = true
+            let bar_n = (s.core.project.loop_end_beat / 4.0).to_u64()
+            s.status_msg = "Set Loop End -> Bar ${bar_n} (beat ${fmt_f1(s.core.project.loop_end_beat.to_f32())})"
+        }
         .PlaylistScroll { dx, dy } => {
             if std.f32.abs(dx) > 0.1 { s.follow_playhead = false }
             s.playlist_scroll_x = std.f32.max(s.playlist_scroll_x + dx, 0.0)
@@ -3324,6 +3579,47 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             s.scale_kind = s.scale_kind.next()
             s.status_msg = "Scale Highlight: ${root_name(s.scale_root)} ${s.scale_kind.label()} (brightens in-key Piano Roll rows)"
         }
+        .QuantizeSelected => {
+            if s.active_pattern_index() is .Some(pix) {
+                s.push_undo()
+                let sw = s.swing_pct.to_f64() / 100.0
+                let n = requiem_core.quantize_notes(mut s.core.project, pix, s.selected_notes.view_of(), s.snap_step(), sw)
+                s.status_msg = "Quantized ${n} notes to 1/${s.snap_div} (Swing ${s.swing_pct}%)"
+            }
+        }
+        .CycleSwing => {
+            s.swing_pct = match s.swing_pct {
+                0u8 => 15u8
+                15u8 => 33u8
+                33u8 => 50u8
+                _ => 0u8
+            }
+            s.status_msg = "Quantize Swing: ${s.swing_pct}% (press Ctrl+Q to apply)"
+        }
+        .ToggleSnapToScale => {
+            s.snap_to_scale = !s.snap_to_scale
+            if s.snap_to_scale && s.scale_kind == .Off {
+                s.scale_kind = .NaturalMinor
+            }
+            s.status_msg = if s.snap_to_scale {
+                "Scale Lock ON: notes snap to ${root_name(s.scale_root)} ${s.scale_kind.label()}"
+            } else {
+                "Scale Lock OFF (chromatic input)"
+            }
+        }
+        .CycleChordStamp => {
+            s.chord_stamp = s.chord_stamp.next()
+            s.status_msg = "Chord Stamp: ${s.chord_stamp.label()} (click in Draw mode to stamp!)"
+        }
+        .StampMetalRiff { kind } => {
+            if s.active_pattern_index() is .Some(pix) {
+                s.push_undo()
+                requiem_core.stamp_metal_riff(mut s.core.project, pix, s.scale_root, s.scale_kind, kind)
+                s.selected_notes.clear()
+                s.auto_focus_roll_pitch()
+                s.status_msg = "Stamped ${kind.label()} Metal Riff in ${root_name(s.scale_root)}!"
+            }
+        }
         .DuplicatePattern => {
             if s.active_pattern_index() is .Some(pix) {
                 s.push_undo()
@@ -3452,29 +3748,49 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                         s.push_undo()
                         let sb = s.snap_beat(beat)
                         let dur = std.f64.max(s.snap_step(), 0.25)
-                        let nid = s.core.project.alloc_id()
-                        s.core.project.patterns[pix].notes.push(requiem_core.Note {
-                            id: nid,
-                            pitch,
-                            start_beat: sb,
-                            duration_beats: dur,
-                            velocity: 0.88,
-                            slide: s.draw_slide_mode,
-                        })
+                        let is_drum = s.is_selected_drum_kit()
+                        let eff_pitch = if s.snap_to_scale && s.scale_kind != .Off && !is_drum {
+                            requiem_core.snap_pitch_to_scale(pitch, s.scale_root, s.scale_kind)
+                        } else { pitch }
+                        let chord_ps: Vec<u8> = if s.chord_stamp != .Off && !is_drum && !s.draw_slide_mode {
+                            requiem_core.scale_chord_pitches(eff_pitch, s.scale_root, s.scale_kind, s.chord_stamp)
+                        } else { [eff_pitch] }
                         s.selected_notes.clear()
-                        s.selected_notes.push(nid)
-                        s.last_note_click_id = nid
+                        let first_nid: u64 = 0u64
+                        for ci in 0..chord_ps.len() {
+                            let nid = s.core.project.alloc_id()
+                            if ci == 0u64 { first_nid = nid }
+                            s.core.project.patterns[pix].notes.push(requiem_core.Note {
+                                id: nid,
+                                pitch: chord_ps[ci],
+                                start_beat: sb,
+                                duration_beats: dur,
+                                velocity: 0.88,
+                                slide: s.draw_slide_mode,
+                            })
+                            s.selected_notes.push(nid)
+                        }
+                        s.last_note_click_id = first_nid
                         s.last_note_click_tick = s.load_anim_tick
-                        s.drag_note_id = nid
+                        s.drag_note_id = first_nid
                         s.drag_mode = .Resize
                         s.drag_start_beat = sb
                         s.drag_last_beat = sb
-                        s.drag_last_pitch = pitch
-                        s.status_msg = if s.draw_slide_mode { "Placed Slide Note -> ${requiem_core.note_name(pitch)}" } else { "Placed ${requiem_core.note_name(pitch)}" }
+                        s.drag_last_pitch = eff_pitch
+                        s.status_msg = if s.draw_slide_mode {
+                            "Placed Slide Note -> ${requiem_core.note_name(eff_pitch)}"
+                        } else if chord_ps.len() > 1u64 {
+                            "Stamped ${s.chord_stamp.label()} on ${requiem_core.note_name(eff_pitch)}"
+                        } else {
+                            "Placed ${requiem_core.note_name(eff_pitch)}"
+                        }
                     }
                     if s.selected_track < s.core.project.tracks.len() {
-                        s.core.preview_note_on(s.core.project.tracks[s.selected_track].id, pitch, 0.85)
-                        s.audition_pitch = .Some(pitch)
+                        let aud_p = if s.snap_to_scale && s.scale_kind != .Off && !s.is_selected_drum_kit() {
+                            requiem_core.snap_pitch_to_scale(pitch, s.scale_root, s.scale_kind)
+                        } else { pitch }
+                        s.core.preview_note_on(s.core.project.tracks[s.selected_track].id, aud_p, 0.85)
+                        s.audition_pitch = .Some(aud_p)
                     }
                 }
                 .Select => {
@@ -3559,23 +3875,42 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                     if std.f64.abs(db) > 0.001 || dp != 0 {
                         s.drag_last_beat = sb
                         s.drag_last_pitch = pitch
+                        let do_scale = dp != 0 && s.snap_to_scale && s.scale_kind != .Off && !s.is_selected_drum_kit()
                         for ni in 0..s.core.project.patterns[pix].notes.len() {
                             if s.selected_notes.contains(s.core.project.patterns[pix].notes[ni].id) {
                                 s.core.project.patterns[pix].notes[ni].start_beat = std.f64.max(s.core.project.patterns[pix].notes[ni].start_beat + db, 0.0)
-                                let np = s.core.project.patterns[pix].notes[ni].pitch.to_i32() + dp
-                                s.core.project.patterns[pix].notes[ni].pitch = std.num.clamp(np, 12, 108).to_u8()
+                                let cur_p = s.core.project.patterns[pix].notes[ni].pitch
+                                s.core.project.patterns[pix].notes[ni].pitch = if do_scale {
+                                    requiem_core.step_pitch_in_scale(cur_p, dp, s.scale_root, s.scale_kind)
+                                } else {
+                                    std.num.clamp(cur_p.to_i32() + dp, 12, 108).to_u8()
+                                }
                             }
                         }
                     }
                 }
                 .Resize => {
                     let sb = s.snap_beat(beat + s.snap_step() * 0.5)
+                    let min_d = std.f64.max(s.snap_step(), 0.125)
+                    let resize_sel = s.selected_notes.len() > 1u64 && s.selected_notes.contains(s.drag_note_id)
+                    let anchor_dur_delta: f64 = 0.0
+                    let anchor_new_dur: f64 = min_d
                     for ni in 0..s.core.project.patterns[pix].notes.len() {
                         if s.core.project.patterns[pix].notes[ni].id == s.drag_note_id {
                             let st = s.core.project.patterns[pix].notes[ni].start_beat
-                            let min_d = std.f64.max(s.snap_step(), 0.125)
-                            s.core.project.patterns[pix].notes[ni].duration_beats = std.f64.max(sb - st, min_d)
+                            let old_d = s.core.project.patterns[pix].notes[ni].duration_beats
+                            anchor_new_dur = std.f64.max(sb - st, min_d)
+                            anchor_dur_delta = anchor_new_dur - old_d
                             break
+                        }
+                    }
+                    for ni in 0..s.core.project.patterns[pix].notes.len() {
+                        let nid = s.core.project.patterns[pix].notes[ni].id
+                        if nid == s.drag_note_id {
+                            s.core.project.patterns[pix].notes[ni].duration_beats = anchor_new_dur
+                        } else if resize_sel && s.selected_notes.contains(nid) {
+                            let old_d = s.core.project.patterns[pix].notes[ni].duration_beats
+                            s.core.project.patterns[pix].notes[ni].duration_beats = std.f64.max(old_d + anchor_dur_delta, min_d)
                         }
                     }
                 }

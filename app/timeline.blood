@@ -339,7 +339,13 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
                     .Down { button, .. } => {
                         let beat = std.f64.max(((ev.x + scroll) / std.f32.max(zoom, 1.0)).to_f64(), 0.0)
                         if ev.y <= ruler_h {
-                            .Send(.SeekBeat { beat })
+                            if ev.mods.shift {
+                                .Send(.SetLoopStartBeat { beat })
+                            } else if ev.mods.opt {
+                                .Send(.SetLoopEndBeat { beat })
+                            } else {
+                                .Send(.SeekBeat { beat })
+                            }
                         } else {
                             let ti = std.f32.floor((ev.y - ruler_h + scroll_y) / lane_h).to_u64()
                             let trim_r = false
@@ -518,6 +524,7 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                 v.text("pr_scl_lbl", "Scale:", dim_st)
                 draw_pill(mut v, "pr_sroot", root_name(s.scale_root), s.scale_kind != .Off, c_crimson(), .CycleScaleRoot)
                 draw_pill(mut v, "pr_skind", s.scale_kind.label(), s.scale_kind != .Off, c_crimson(), .CycleScaleKind)
+                draw_pill(mut v, "pr_slock", "Lock", s.snap_to_scale, c_emerald(), .ToggleSnapToScale)
             }
             v.row("pr_tb_r", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
                 draw_pill(mut v, "pr_zout", "-", false, c_crimson(), .PrZoomX { factor: 0.80 })
@@ -525,7 +532,7 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
             }
         }
 
-        // Optional FL Piano Roll Power Tools & Drum Kit Grooves Bar
+        // Optional FL Piano Roll Power Tools, Quantize/Swing, Chord Stamper & Riff/Groove Bar
         if s.show_pr_tools {
             let pwr_st = v.style(ui.Style {
                 bg: .Some(c_panel()),
@@ -535,12 +542,13 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
             })
             v.row("pr_tools_bar", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, justify: .SpaceBetween, style: pwr_st }) { mut v =>
                 v.row("pr_tl_l", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
-                    v.text("pr_tl_h", "TOOLS:", dim_st)
+                    draw_pill(mut v, "pt_qnt", "Quant", false, c_emerald(), .QuantizeSelected)
+                    draw_pill(mut v, "pt_swg", "Swg:${s.swing_pct}%", s.swing_pct > 0u8, c_amber(), .CycleSwing)
+                    draw_pill(mut v, "pt_chd", "Chd:${s.chord_stamp.label()}", s.chord_stamp != .Off, c_crimson_hi(), .CycleChordStamp)
                     draw_pill(mut v, "pt_arp", "Arp", false, c_crimson(), .ApplyPrTool { kind: .Arpeggiate })
                     draw_pill(mut v, "pt_str", "Strum", false, c_amber(), .ApplyPrTool { kind: .Strum })
-                    draw_pill(mut v, "pt_hum", "Humanize", false, c_emerald(), .ApplyPrTool { kind: .Humanize })
+                    draw_pill(mut v, "pt_hum", "Human", false, c_emerald(), .ApplyPrTool { kind: .Humanize })
                     draw_pill(mut v, "pt_leg", "Legato", false, c_crimson(), .ApplyPrTool { kind: .Legato })
-                    draw_pill(mut v, "pt_pwr", "PwrChord", false, c_crimson_hi(), .ApplyPrTool { kind: .PowerChord })
                     draw_pill(mut v, "pr_cp", "Copy", false, c_crimson(), .CopyNotes)
                     draw_pill(mut v, "pr_ps", "Paste", !s.note_clipboard.is_empty(), c_emerald(), .PasteNotes)
                     draw_pill(mut v, "pr_dup", "Dup", false, c_crimson(), .DuplicatePattern)
@@ -556,11 +564,12 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                     }
                 } else {
                     v.row("pr_ks_r", ui.Box { w: .Hug, align: .Center, gap: 3.0 }) { mut v =>
-                        v.text("pr_ks_h", "GUITAR KS:", dim_st)
-                        draw_pill(mut v, "ks_sus", "Sust(C0)", false, c_emerald(), .StampKeyswitch { pitch: 24u8, label: "Sustain" })
-                        draw_pill(mut v, "ks_pm", "PM(C#0)", false, c_crimson_hi(), .StampKeyswitch { pitch: 25u8, label: "Palm Mute" })
-                        draw_pill(mut v, "ks_hrm", "Harm(D0)", false, c_amber(), .StampKeyswitch { pitch: 26u8, label: "Pinch Harm" })
-                        draw_pill(mut v, "ks_ded", "Dead(E0)", false, c_crimson(), .StampKeyswitch { pitch: 28u8, label: "Dead Note" })
+                        v.text("pr_rf_h", "RIFF:", dim_st)
+                        draw_pill(mut v, "rf_gal", "Gallop", false, c_crimson_hi(), .StampMetalRiff { kind: .Gallop })
+                        draw_pill(mut v, "rf_djn", "Djent", false, c_amber(), .StampMetalRiff { kind: .DjentSyncopated })
+                        draw_pill(mut v, "rf_trm", "Trem", false, c_emerald(), .StampMetalRiff { kind: .TremoloPedal })
+                        draw_pill(mut v, "rf_brk", "Chug", false, c_crimson(), .StampMetalRiff { kind: .PowerBreakdown })
+                        draw_pill(mut v, "ks_pm", "PM", false, c_crimson_hi(), .StampKeyswitch { pitch: 25u8, label: "Palm Mute" })
                     }
                 }
             }

@@ -11,13 +11,21 @@ fn draw_studio(s: DawState, mut v: ui.View<Msg>) {
     let stat_txt_st = v.style(ui.Style { color: .Some(c_text_sec()), font: f_micro() })
     let stat_r_st = v.style(ui.Style { color: .Some(c_text_dim()), font: f_micro_mono() })
 
-    // Global Studio Keyboard Shortcuts
+    // Global Studio Keyboard Shortcuts (strictly gated while inline-renaming a track so Space/Esc/Enter/letters never hijack typing!)
     let ctrl = ui.Mods { ctrl: true }
     let shift = ui.Mods { shift: true }
     let csh = ui.Mods { ctrl: true, shift: true }
-    let no_modal = !s.any_modal_open()
-    v.key(.Space, ui.Mods {}, .TogglePlay)
-    v.key(.Escape, ui.Mods {}, .CloseTopModal)
+    let is_renaming = s.renaming_track_id.is_some()
+    let no_modal = !s.any_modal_open() && !is_renaming
+    if is_renaming {
+        v.key(.Enter, ui.Mods {}, .CommitTrackRename)
+        v.key(.Escape, ui.Mods {}, .CancelTrackRename)
+    } else {
+        v.key(.Escape, ui.Mods {}, .CloseTopModal)
+        if no_modal {
+            v.key(.Space, ui.Mods {}, .TogglePlay)
+        }
+    }
     if no_modal {
         v.key(.Delete, ui.Mods {}, .DeleteSelectedNotes)
         v.key(.Backspace, ui.Mods {}, .DeleteSelectedNotes)
@@ -27,6 +35,7 @@ fn draw_studio(s: DawState, mut v: ui.View<Msg>) {
         v.key(.Char { ch: 99u32 }, ctrl, .CopyNotes)                   // Ctrl+C
         v.key(.Char { ch: 118u32 }, ctrl, .PasteNotes)                 // Ctrl+V
         v.key(.Char { ch: 100u32 }, ctrl, .DuplicateSelectedNotes)     // Ctrl+D
+        v.key(.Char { ch: 113u32 }, ctrl, .QuantizeSelected)           // Ctrl+Q
         v.key(.Char { ch: 108u32 }, ctrl, .ApplyPrTool { kind: .Legato })      // Ctrl+L
         v.key(.Char { ch: 97u32 }, csh, .ApplyPrTool { kind: .Arpeggiate })    // Ctrl+Shift+A
         v.key(.Char { ch: 115u32 }, csh, .ApplyPrTool { kind: .Strum })        // Ctrl+Shift+S

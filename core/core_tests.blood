@@ -406,3 +406,41 @@ test "automation lane, mono_bass_hz, and multi-tempo GM drum MIDI import round-t
     assert(std.f64.abs(imp.bpm_at(4.0) - 180.0) < 0.5)
     assert(imp.tracks[0u64].instrument is .Sampler { params } && params.drum_map_mode)
 }
+
+test "idempotent swing quantize, scale snap, chord stamper, and metal riff generator" {
+    let p = Project.new_empty()
+    p.patterns[0u64].notes = [
+        Note { id: 1u64, pitch: 60u8, start_beat: 0.04, duration_beats: 0.25, velocity: 0.9 },
+        Note { id: 2u64, pitch: 64u8, start_beat: 0.23, duration_beats: 0.25, velocity: 0.9 },
+        Note { id: 3u64, pitch: 67u8, start_beat: 0.52, duration_beats: 0.25, velocity: 0.9 },
+    ]
+    let sel: [u64] = []
+    let n1 = quantize_notes(mut p, 0u64, sel, 0.25, 0.33)
+    assert(n1 == 3u64)
+    let b0_a = p.patterns[0u64].notes[0u64].start_beat
+    let b1_a = p.patterns[0u64].notes[1u64].start_beat
+    let b2_a = p.patterns[0u64].notes[2u64].start_beat
+    assert(std.f64.abs(b0_a - 0.0) < 0.001)
+    assert(std.f64.abs(b1_a - (0.25 + 0.33 * 0.125)) < 0.001)
+    assert(std.f64.abs(b2_a - 0.5) < 0.001)
+    // Pressing Ctrl+Q a second time MUST be 100% idempotent!
+    let _ = quantize_notes(mut p, 0u64, sel, 0.25, 0.33)
+    assert(std.f64.abs(p.patterns[0u64].notes[1u64].start_beat - b1_a) < 0.0001)
+
+    // E Natural Minor (root=4: E, F#, G, A, B, C, D)
+    assert(snap_pitch_to_scale(61u8, 4u8, .NaturalMinor) == 62u8) // C#4 -> D4
+    // Directional scale stepping NEVER traps D4 on Down (-1) in C Major!
+    assert(step_pitch_in_scale(62u8, -1, 0u8, .Major) == 60u8)
+    assert(step_pitch_in_scale(60u8, 1, 0u8, .Major) == 62u8)
+    let triad = scale_chord_pitches(64u8, 4u8, .NaturalMinor, .Triad) // E4, G4, B4
+    assert(triad.len() == 3u64 && triad[0u64] == 64u8 && triad[1u64] == 67u8 && triad[2u64] == 71u8)
+    // Pitch 108 ceiling must NOT emit duplicate 108 notes!
+    let top_triad = scale_chord_pitches(108u8, 0u8, .Major, .Triad)
+    assert(top_triad.len() == 1u64 && top_triad[0u64] == 108u8)
+
+    // 1-Click Metal Riff Stamper populates a full 4-bar riff cleanly
+    stamp_metal_riff(mut p, 0u64, 4u8, .Phrygian, .Gallop)
+    assert(p.patterns[0u64].notes.len() >= 48u64)
+    stamp_metal_riff(mut p, 0u64, 4u8, .Phrygian, .DjentSyncopated)
+    assert(p.patterns[0u64].notes.len() >= 32u64)
+}

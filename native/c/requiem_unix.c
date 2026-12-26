@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdatomic.h>
+#include <time.h>
 
 #if defined(__linux__)
 #include <dlfcn.h>
@@ -413,6 +414,13 @@ int32_t req_poll_middle_drag(float *out_vals, size_t out_len) { (void)out_vals; 
 void req_maximize_window(void) {}
 int32_t req_is_maximized(void) { return 0; }
 int32_t req_poll_wheel(float *out_vals, size_t out_len) { (void)out_vals; (void)out_len; return 0; }
+uint64_t req_monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+    }
+    return 0;
+}
 int32_t req_vst_create(const uint8_t *p, size_t pl, const uint8_t *s, size_t sl) { (void)p;(void)pl;(void)s;(void)sl; return 0; }
 int32_t req_vst_status(int32_t h) { (void)h; return 0; }
 void req_vst_destroy(int32_t h) { (void)h; }

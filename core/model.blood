@@ -2610,6 +2610,262 @@ pub fn is_in_scale(pitch: u8, root: u8, scale: ScaleKind) -> bool {
     }
 }
 
+/// Snap any MIDI pitch to the nearest in-scale note (no-op when `scale == .Off`).
+pub fn snap_pitch_to_scale(pitch: u8, root: u8, scale: ScaleKind) -> u8 {
+    if scale == .Off || is_in_scale(pitch, root, scale) {
+        return pitch
+    }
+    let p_i = pitch.to_i32()
+    for d in 1..7u64 {
+        let di = d.to_i32()
+        let up = p_i + di
+        if up <= 108 && is_in_scale(up.to_u8(), root, scale) { return up.to_u8() }
+        let dn = p_i - di
+        if dn >= 12 && is_in_scale(dn.to_u8(), root, scale) { return dn.to_u8() }
+    }
+    pitch
+}
+
+/// Directional scale step: moves strictly up (`delta > 0`) or down (`delta < 0`) to the next in-scale note so Scale Lock NEVER traps notes!
+pub fn step_pitch_in_scale(pitch: u8, delta: i32, root: u8, scale: ScaleKind) -> u8 {
+    if scale == .Off || delta == 0 {
+        return std.num.clamp(pitch.to_i32() + delta, 12, 108).to_u8()
+    }
+    if delta == 12 || delta == -12 {
+        let oct = std.num.clamp(pitch.to_i32() + delta, 12, 108).to_u8()
+        return snap_pitch_to_scale(oct, root, scale)
+    }
+    let dir: i32 = if delta > 0 { 1 } else { -1 }
+    let steps = if delta > 0 { delta } else { -delta }
+    let cur = pitch.to_i32()
+    let rem = steps
+    while rem > 0 {
+        let nxt = cur + dir
+        while nxt >= 12 && nxt <= 108 && !is_in_scale(nxt.to_u8(), root, scale) {
+            nxt += dir
+        }
+        if nxt < 12 || nxt > 108 { break }
+        cur = nxt
+        rem -= 1
+    }
+    std.num.clamp(cur, 12, 108).to_u8()
+}
+
+@derive(Copy, Eq)
+pub enum ChordStampKind {
+    Off
+    Power5
+    Drop5
+    Triad
+    Seventh
+    Sus2
+    Octave
+}
+
+pub fn ChordStampKind.label(c: ChordStampKind) -> str {
+    match c {
+        .Off => "Single"
+        .Power5 => "Pow 5th"
+        .Drop5 => "Drop 5th"
+        .Triad => "Triad"
+        .Seventh => "7th"
+        .Sus2 => "Sus2"
+        .Octave => "Octave"
+    }
+}
+
+pub fn ChordStampKind.next(c: ChordStampKind) -> ChordStampKind {
+    match c {
+        .Off => .Power5
+        .Power5 => .Drop5
+        .Drop5 => .Triad
+        .Triad => .Seventh
+        .Seventh => .Sus2
+        .Sus2 => .Octave
+        .Octave => .Off
+    }
+}
+
+priv fn step_scale_degrees(start_pitch: u8, root: u8, scale: ScaleKind, degrees: u64) -> u8 {
+    let cur = start_pitch.to_i32()
+    let left = degrees
+    while left > 0u64 && cur < 108 {
+        cur += 1
+        if is_in_scale(cur.to_u8(), root, scale) {
+            left -= 1u64
+        }
+    }
+    std.num.clamp(cur, 12, 108).to_u8()
+}
+
+/// Compute scale-aware chord pitches for 1-click Piano Roll chord stamping!
+pub fn scale_chord_pitches(root_pitch: u8, scale_root: u8, scale: ScaleKind, kind: ChordStampKind) -> Vec<u8> {
+    let base = if scale != .Off { snap_pitch_to_scale(root_pitch, scale_root, scale) } else { root_pitch }
+    let bi = base.to_i32()
+    match kind {
+        .Off => [base]
+        .Power5 => {
+            let out: Vec<u8> = [base]
+            if bi + 7 <= 108 { out.push((bi + 7).to_u8()) }
+            out
+        }
+        .Drop5 => {
+            let out: Vec<u8> = [base]
+            if bi + 7 <= 108 { out.push((bi + 7).to_u8()) }
+            if bi + 12 <= 108 { out.push((bi + 12).to_u8()) }
+            out
+        }
+        .Octave => {
+            let out: Vec<u8> = [base]
+            if bi + 12 <= 108 { out.push((bi + 12).to_u8()) }
+            out
+        }
+        .Sus2 => {
+            let out: Vec<u8> = [base]
+            if bi + 2 <= 108 { out.push((bi + 2).to_u8()) }
+            if bi + 7 <= 108 { out.push((bi + 7).to_u8()) }
+            out
+        }
+        .Triad => {
+            if scale == .Off {
+                let out: Vec<u8> = [base]
+                if bi + 3 <= 108 { out.push((bi + 3).to_u8()) }
+                if bi + 7 <= 108 { out.push((bi + 7).to_u8()) }
+                return out
+            }
+            let out: Vec<u8> = [base]
+            let third = step_scale_degrees(base, scale_root, scale, 2u64)
+            if third > base { out.push(third) }
+            let fifth = step_scale_degrees(base, scale_root, scale, 4u64)
+            if fifth > third { out.push(fifth) }
+            out
+        }
+        .Seventh => {
+            if scale == .Off {
+                let out: Vec<u8> = [base]
+                if bi + 3 <= 108 { out.push((bi + 3).to_u8()) }
+                if bi + 7 <= 108 { out.push((bi + 7).to_u8()) }
+                if bi + 10 <= 108 { out.push((bi + 10).to_u8()) }
+                return out
+            }
+            let out: Vec<u8> = [base]
+            let third = step_scale_degrees(base, scale_root, scale, 2u64)
+            if third > base { out.push(third) }
+            let fifth = step_scale_degrees(base, scale_root, scale, 4u64)
+            if fifth > third { out.push(fifth) }
+            let sev = step_scale_degrees(base, scale_root, scale, 6u64)
+            if sev > fifth { out.push(sev) }
+            out
+        }
+    }
+}
+
+/// Idempotent Piano Roll Quantize + Swing (Ctrl+Q). `swing` in [0.0..0.5] (0.33 = classic triplet swing).
+pub fn quantize_notes(mut proj: Project, pat_idx: u64, selected: [u64], step: f64, swing: f64) -> u64 {
+    if pat_idx >= proj.patterns.len() { return 0u64 }
+    let g = std.f64.max(step, 0.0625)
+    let sw = std.f64.clamp(swing, 0.0, 0.5)
+    let use_all = selected.len() == 0u64
+    let touched: u64 = 0u64
+    for ni in 0..proj.patterns[pat_idx].notes.len() {
+        let id = proj.patterns[pat_idx].notes[ni].id
+        if !use_all && !selected_has(selected, id) { continue }
+        let b = proj.patterns[pat_idx].notes[ni].start_beat
+        let k = std.f64.max(std.f64.round(b / g), 0.0).to_u64()
+        let off = if (k % 2u64) == 1u64 { sw * g * 0.5 } else { 0.0 }
+        proj.patterns[pat_idx].notes[ni].start_beat = k.to_f64() * g + off
+        touched += 1u64
+    }
+    touched
+}
+
+@derive(Copy, Eq)
+pub enum RiffChugKind {
+    Gallop
+    DjentSyncopated
+    TremoloPedal
+    PowerBreakdown
+}
+
+pub fn RiffChugKind.label(r: RiffChugKind) -> str {
+    match r {
+        .Gallop => "Gallop"
+        .DjentSyncopated => "Djent"
+        .TremoloPedal => "Tremolo"
+        .PowerBreakdown => "Chug Brk"
+    }
+}
+
+/// Stamp a 4-bar Metal/VGM Guitar Riff in the active key & scale!
+pub fn stamp_metal_riff(mut proj: Project, pat_idx: u64, scale_root: u8, scale: ScaleKind, kind: RiffChugKind) {
+    if pat_idx >= proj.patterns.len() { return }
+    let eff_scale = if scale == .Off { ScaleKind.Phrygian } else { scale }
+    let root_p: u8 = 36u8 + (scale_root % 12u8) // E2=40, D2=38, C2=36
+    let pat_len = std.f64.max(proj.patterns[pat_idx].length_beats, 16.0)
+    let bars = std.num.max(std.f64.floor(pat_len / 4.0).to_u64(), 4u64)
+    proj.patterns[pat_idx].notes.clear()
+    let deg_seq: [u64] = [0u64, 1u64, 3u64, 2u64]
+    for bar in 0..bars {
+        let bb = bar.to_f64() * 4.0
+        let deg = deg_seq[bar % 4u64]
+        let accent_p = step_scale_degrees(root_p, scale_root, eff_scale, deg)
+        match kind {
+            .Gallop => {
+                // Classic Iron Maiden / Power Metal 16th gallop: 8th + 16th + 16th per beat!
+                for q in 0..4u64 {
+                    let qb = bb + q.to_f64()
+                    let p0 = if q == 3u64 { accent_p } else { root_p }
+                    let offs: [f64] = [0.0, 0.5, 0.75]
+                    let durs: [f64] = [0.42, 0.20, 0.20]
+                    for k in 0..3u64 {
+                        let n1 = proj.alloc_id()
+                        proj.patterns[pat_idx].notes.push(Note { id: n1, pitch: p0, start_beat: qb + offs[k], duration_beats: durs[k], velocity: if k == 0u64 { 0.96 } else { 0.84 } })
+                        if k == 0u64 && q == 3u64 && p0.to_i32() + 7 <= 108 {
+                            let n5 = proj.alloc_id()
+                            proj.patterns[pat_idx].notes.push(Note { id: n5, pitch: (p0.to_i32() + 7).to_u8(), start_beat: qb + offs[k], duration_beats: durs[k], velocity: 0.90 })
+                        }
+                    }
+                }
+            }
+            .DjentSyncopated => {
+                // Meshuggah / DOOM 3+3+3+3+4 polymetric 16th chug groove!
+                let hits: [f64] = [0.0, 0.25, 0.75, 1.5, 1.75, 2.25, 3.0, 3.5]
+                let durs: [f64] = [0.20, 0.22, 0.45, 0.20, 0.22, 0.45, 0.40, 0.35]
+                for hi in 0..hits.len() {
+                    let p0 = if hi == 2u64 || hi == 5u64 { accent_p } else { root_p }
+                    let n1 = proj.alloc_id()
+                    proj.patterns[pat_idx].notes.push(Note { id: n1, pitch: p0, start_beat: bb + hits[hi], duration_beats: durs[hi], velocity: if hi % 3u64 == 0u64 { 0.98 } else { 0.88 } })
+                    if (hi == 2u64 || hi == 6u64) && p0.to_i32() + 7 <= 108 {
+                        let n5 = proj.alloc_id()
+                        proj.patterns[pat_idx].notes.push(Note { id: n5, pitch: (p0.to_i32() + 7).to_u8(), start_beat: bb + hits[hi], duration_beats: durs[hi], velocity: 0.88 })
+                    }
+                }
+            }
+            .TremoloPedal => {
+                // Relentless Melodeath / JRPG Boss 16th-note pedal-point riff!
+                let melody_degs: [u64] = [0u64, 4u64, 0u64, 5u64, 0u64, 4u64, 3u64, 1u64]
+                for s in 0..16u64 {
+                    let p0 = if s % 2u64 == 0u64 { root_p } else { step_scale_degrees(root_p, scale_root, eff_scale, melody_degs[(s / 2u64) % 8u64]) }
+                    let n1 = proj.alloc_id()
+                    proj.patterns[pat_idx].notes.push(Note { id: n1, pitch: p0, start_beat: bb + s.to_f64() * 0.25, duration_beats: 0.22, velocity: if s % 4u64 == 0u64 { 0.96 } else { 0.85 } })
+                }
+            }
+            .PowerBreakdown => {
+                // Heavy half-time dropped power-chord slam!
+                let hits: [f64] = [0.0, 0.5, 0.75, 1.5, 2.25, 2.5, 3.25]
+                for hi in 0..hits.len() {
+                    let p0 = if hi == 3u64 { accent_p } else { root_p }
+                    let ch = scale_chord_pitches(p0, scale_root, eff_scale, .Drop5)
+                    for cp in ch {
+                        let nid = proj.alloc_id()
+                        proj.patterns[pat_idx].notes.push(Note { id: nid, pitch: cp, start_beat: bb + hits[hi], duration_beats: 0.22, velocity: 0.96 })
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn file_basename(path: str) -> str {
     let last_sep: i64 = -1
     for i in 0..path.len() {

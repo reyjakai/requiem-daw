@@ -994,6 +994,10 @@ int32_t req_poll_wheel(float *out_vals, size_t out_len) {
     return 1;
 }
 
+uint64_t req_monotonic_ms(void) {
+    return (uint64_t)GetTickCount64();
+}
+
 // ============================================================================
 // 8. Hidden Native Transcoder (MP3 320k, OGG Vorbis + VGM LOOPSTART, FLAC, M4A)
 // ============================================================================
