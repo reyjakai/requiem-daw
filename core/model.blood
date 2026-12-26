@@ -663,21 +663,33 @@ pub fn apply_pr_tool(mut proj: Project, pat_idx: u64, selected: [u64], kind: PrT
 
     match kind {
         .Humanize => {
-            let rng: u32 = 0x51A7F3C9u32
+            // Studio MIDI Humanize: subtle organic velocity (±8.5%), micro-timing pocket (±0.022 beats ~9ms),
+            // and note-gate breathing (±6% duration) with state-dependent seed so re-clicks stay natural!
+            let rng: u32 = 0x51A7F3C9u32 ^ (proj.patterns[pat_idx].notes.len().to_u32().wrapping_mul(2654435761u32))
             let touched: u64 = 0u64
             for ni in 0..proj.patterns[pat_idx].notes.len() {
                 let id = proj.patterns[pat_idx].notes[ni].id
                 let ok = use_all || selected_has(selected, id)
                 if !ok { continue }
+                let cur_v = proj.patterns[pat_idx].notes[ni].velocity
+                let cur_b = proj.patterns[pat_idx].notes[ni].start_beat
+                let cur_d = proj.patterns[pat_idx].notes[ni].duration_beats
+                // Fold current note state into PRNG so repeated clicks produce fresh organic micro-variations
+                rng ^= ((cur_v * 10000.0).to_u32()).wrapping_mul(1664525u32) ^ ((cur_b * 1000.0).to_u32()) ^ id.to_u32()
                 rng = rng.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
                 let rv = (((rng >> 8u32) & 0xFFFFu32).to_f32() / 65535.0) * 2.0 - 1.0
                 rng = rng.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
                 let rt = (((rng >> 8u32) & 0xFFFFu32).to_f64() / 65535.0) * 2.0 - 1.0
-                let cur_v = proj.patterns[pat_idx].notes[ni].velocity
-                proj.patterns[pat_idx].notes[ni].velocity = std.f32.clamp(cur_v + rv * 0.08, 0.10, 1.0)
-                let cur_b = proj.patterns[pat_idx].notes[ni].start_beat
-                if cur_b > 0.02 {
-                    proj.patterns[pat_idx].notes[ni].start_beat = std.f64.max(cur_b + rt * 0.018, 0.0)
+                rng = rng.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+                let rd = (((rng >> 8u32) & 0xFFFFu32).to_f64() / 65535.0) * 2.0 - 1.0
+
+                proj.patterns[pat_idx].notes[ni].velocity = std.f32.clamp(cur_v + rv * 0.085, 0.12, 0.98)
+                if cur_b > 0.025 {
+                    let nb = std.f64.clamp(cur_b + rt * 0.022, 0.0, std.f64.max(pat_len - 0.0625, 0.0))
+                    proj.patterns[pat_idx].notes[ni].start_beat = nb
+                }
+                if !proj.patterns[pat_idx].notes[ni].slide && cur_d > 0.08 {
+                    proj.patterns[pat_idx].notes[ni].duration_beats = std.f64.max(cur_d * (1.0 + rd * 0.06), 0.0625)
                 }
                 touched += 1u64
             }
@@ -1497,7 +1509,17 @@ pub fn SynthParams.preset_cathedral_bell() -> SynthParams {
     }
 }
 
-/// Castlevania / gothic pipe organ with cathedral shimmer.
+/// One-click song-wide humanizer: humanizes every pattern across the entire project!
+pub fn humanize_all_patterns(mut proj: Project) -> u64 {
+    let empty: Vec<u64> = []
+    let total: u64 = 0u64
+    for pix in 0..proj.patterns.len() {
+        total += apply_pr_tool(mut proj, pix, empty.view_of(), .Humanize)
+    }
+    total
+}
+
+/// Gothic cathedral pipe organ with shimmer.
 pub fn SynthParams.preset_boss_organ() -> SynthParams {
     SynthParams {
         preset_name: "Boss Organ",
@@ -1709,7 +1731,7 @@ pub fn SynthParams.preset_genesis_slap_bass() -> SynthParams {
     }
 }
 
-/// Screaming 16-bit FM metal lead inspired by Castlevania Bloodlines & Thunder Force IV.
+/// Screaming 16-bit FM metal lead inspired by classic 16-bit gothic & shmup soundtracks.
 pub fn SynthParams.preset_bloodlines_fm_lead() -> SynthParams {
     SynthParams {
         preset_name: "Bloodlines FM Lead",
@@ -2435,7 +2457,7 @@ pub fn SynthParams.preset_8bit_ring_boss() -> SynthParams {
     }
 }
 
-/// Classic NES 2A03 60 Hz NTSC `037` Minor Arpeggio (Castlevania / Mega Man liquid chiptune chord shimmer!).
+/// Classic NES 2A03 60 Hz NTSC `037` Minor Arpeggio (8-bit liquid chiptune chord shimmer!).
 pub fn SynthParams.preset_nes_037_arp() -> SynthParams {
     SynthParams {
         preset_name: "NES 037 Minor Arp",
@@ -4766,7 +4788,7 @@ pub fn Project.boss_battle_metal() -> Project {
         clips: [PlaylistClip { id: cc, pattern_id: chug_pat_id, start_beat: 0.0, length_beats: 32.0 }],
     })
 
-    // Track 2: Gothic Boss Organ (Castlevania E harmonic minor lead!)
+    // Track 2: Gothic Boss Organ (Baroque E harmonic minor lead!)
     let org_pat_id = p.alloc_id()
     let org_pat = Pattern.new(org_pat_id, "Cathedral Lead", 32.0)
     let melody: [(u8, f64, f64)] = [
@@ -4999,7 +5021,7 @@ pub fn Project.prog_djent_7_8() -> Project {
 }
 
 /// Authentic NES/C64 60Hz NTSC + 50Hz PAL Hardware Arpeggiator Boss Template (156 BPM)!
-pub fn Project.nes_castlevania_arp() -> Project {
+pub fn Project.nes_gothic_arp() -> Project {
     let p = Project {
         name: "NES 60Hz Arp Castle",
         bpm: 156.0,

@@ -62,10 +62,10 @@ priv fn rc_read_fir_hist(hist: [f32], head_idx: u64, off: f32) -> f32 {
 /// Authentic Sony S-DSP 8-Tap FIR Presets (scaled by 1/128 like real hardware registers).
 /// Every preset satisfies L1 sum(|tap_k|) = 124/128 = 0.96875 <= 1.0, guaranteeing strict
 /// BIBO stability across all feedback values echo_fb in [0.0, 0.88]!
-/// - Preset 0: Chrono Trigger / FF6 Warm Hall (smooth low-pass 8-tap FIR)
-/// - Preset 1: Castlevania IV / Super Metroid Dark Cavern (band-pass eerie resonant 8-tap FIR)
-/// - Preset 2: Mega Man X / F-Zero Bright Arcade (crisp high-presence 8-tap FIR)
-/// - Preset 3: Donkey Kong Country / EarthBound Dreamy Comb (shimmering dual-polarity 8-tap FIR)
+/// - Preset 0: 16-Bit RPG Warm Hall (smooth low-pass 8-tap FIR)
+/// - Preset 1: Gothic Dark Cavern (band-pass eerie resonant 8-tap FIR)
+/// - Preset 2: Bright Arcade Action (crisp high-presence 8-tap FIR)
+/// - Preset 3: Dreamy 16-Bit Comb (shimmering dual-polarity 8-tap FIR)
 pub fn snes_fir_taps(fir_preset: u8) -> (f32, f32, f32, f32, f32, f32, f32, f32) {
     let inv128: f32 = 1.0 / 128.0
     match fir_preset % 4u8 {
@@ -506,7 +506,7 @@ priv fn rc_dpcm_target(phase: f32, sub_phase: f32, pitch_env: f32, variant: u8) 
             std.f32.clamp(tri * 0.65 + saw * 0.35 + slap, -1.0, 1.0)
         }
         1u8 => {
-            // Castlevania / Mario 3 DPCM Tom & Drum: pitch-swept sine + snappy attack click
+            // 8-Bit DPCM Tom & Drum: pitch-swept sine + snappy attack click
             let body = std.f32.sin(phase * std.f32.TAU)
             let click = (1.0 - 2.0 * sub_phase) * pitch_env * pitch_env * 0.55
             std.f32.clamp(body * 0.90 + click, -1.0, 1.0)

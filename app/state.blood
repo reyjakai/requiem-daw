@@ -35,7 +35,7 @@ pub enum PendingSongAction {
     LoadCyberspace16Bit
     LoadCyberspaceRetro
     LoadStarterBeat
-    LoadCastlevaniaV2
+    LoadNocturneGothicV2
     LoadChronoSnesV2
     LoadCyberIndustrialV2
     LoadPath { path: str }
@@ -405,7 +405,7 @@ pub enum Msg {
     LoadCyberspace16Bit
     LoadCyberspaceRetro
     LoadStarterBeat
-    LoadCastlevaniaV2
+    LoadNocturneGothicV2
     LoadChronoSnesV2
     LoadCyberIndustrialV2
     OpenFile
@@ -625,6 +625,8 @@ pub enum Msg {
     CycleScaleRoot
     CycleScaleKind
     HarmonizePattern { degrees: i32 }
+    HumanizeTrack
+    HumanizeAllTracks
     CycleProgressionStyle
     GenerateProgression
     DuplicatePattern
@@ -2294,10 +2296,10 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             s.ctx_menu = .None
             s.request_song_action(.LoadStarterBeat)
         }
-        .LoadCastlevaniaV2 => {
+        .LoadNocturneGothicV2 => {
             s.open_menu = .None
             s.ctx_menu = .None
-            s.request_song_action(.LoadCastlevaniaV2)
+            s.request_song_action(.LoadNocturneGothicV2)
         }
         .LoadChronoSnesV2 => {
             s.open_menu = .None
@@ -2342,7 +2344,7 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 else if kind == 7u8 { s.request_song_action(.LoadProgDjent78) }
                 else if kind == 8u8 { s.request_song_action(.LoadNesArpCastle) }
                 else if kind == 9u8 { s.request_song_action(.LoadOrchestralBoss54) }
-                else if kind == 10u8 { s.request_song_action(.LoadCastlevaniaV2) }
+                else if kind == 10u8 { s.request_song_action(.LoadNocturneGothicV2) }
                 else if kind == 11u8 { s.request_song_action(.LoadChronoSnesV2) }
                 else if kind == 12u8 { s.request_song_action(.LoadCyberIndustrialV2) }
                 else { s.request_song_action(.LoadPath { path: move path }) }
@@ -3388,9 +3390,22 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
         }
         .ToggleMute { idx } => { if idx < s.core.project.tracks.len() { s.core.project.tracks[idx].mute = !s.core.project.tracks[idx].mute } }
         .ToggleSolo { idx } => { if idx < s.core.project.tracks.len() { s.core.project.tracks[idx].solo = !s.core.project.tracks[idx].solo } }
-        .SetTrackVolume { idx, norm } => { if idx < s.core.project.tracks.len() { s.core.project.tracks[idx].volume = std.f32.clamp(norm * 1.25, 0.0, 1.25) } }
-        .SetTrackPan { idx, norm } => { if idx < s.core.project.tracks.len() { s.core.project.tracks[idx].pan = std.f32.clamp(norm * 2.0 - 1.0, -1.0, 1.0) } }
-        .SetMasterVolume { norm } => { s.core.project.master_volume = std.f32.clamp(norm * 1.25, 0.0, 1.25) }
+        .SetTrackVolume { idx, norm } => {
+            if idx < s.core.project.tracks.len() {
+                s.core.project.tracks[idx].volume = std.f32.clamp(norm * 1.25, 0.0, 1.25)
+                s.project_dirty = true; s.autosave_dirty = true
+            }
+        }
+        .SetTrackPan { idx, norm } => {
+            if idx < s.core.project.tracks.len() {
+                s.core.project.tracks[idx].pan = std.f32.clamp(norm * 2.0 - 1.0, -1.0, 1.0)
+                s.project_dirty = true; s.autosave_dirty = true
+            }
+        }
+        .SetMasterVolume { norm } => {
+            s.core.project.master_volume = std.f32.clamp(norm * 1.25, 0.0, 1.25)
+            s.project_dirty = true; s.autosave_dirty = true
+        }
         .OpenTrackGui { idx } => {
             if idx < s.core.project.tracks.len() {
                 if s.core.pattern_mode && idx != s.selected_track {
@@ -5233,6 +5248,22 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 }
             }
         }
+        .HumanizeTrack => {
+            if s.active_pattern_index() is .Some(pix) {
+                if !s.core.project.patterns[pix].notes.is_empty() {
+                    s.push_undo()
+                    let cnt = requiem_core.apply_pr_tool(mut s.core.project, pix, s.selected_notes.view_of(), .Humanize)
+                    s.status_msg = "Humanized ${cnt} notes (natural velocity, micro-timing & gate feel)"
+                } else {
+                    s.status_msg = "Active pattern has no notes to humanize"
+                }
+            }
+        }
+        .HumanizeAllTracks => {
+            s.push_undo()
+            let cnt = requiem_core.humanize_all_patterns(mut s.core.project)
+            s.status_msg = "Humanized entire song (${cnt} notes across all patterns — Ctrl+Z to undo)"
+        }
         .CycleProgressionStyle => {
             s.prog_style = s.prog_style.next()
             s.status_msg = "Progression Generator Style: ${s.prog_style.label()}"
@@ -6308,7 +6339,7 @@ priv fn DawState.execute_song_action(mut s: DawState, move action: PendingSongAc
         .LoadNesArpCastle => {
             s.core.playing = false
             s.core.panic()
-            s.core.set_project(requiem_core.Project.nes_castlevania_arp())
+            s.core.set_project(requiem_core.Project.nes_gothic_arp())
             s.queue_track_loads()
             s.core.seek_beat(0.0)
             s.selected_track = 0u64
@@ -6387,10 +6418,10 @@ priv fn DawState.execute_song_action(mut s: DawState, move action: PendingSongAc
             s.autosave_dirty = false
             s.status_msg = "Loaded Nocturne Starter Beat (136 BPM)"
         }
-        .LoadCastlevaniaV2 => {
+        .LoadNocturneGothicV2 => {
             s.core.playing = false
             s.core.panic()
-            s.core.set_project(requiem_core.Project.castlevania_gothic_v2())
+            s.core.set_project(requiem_core.Project.nocturne_gothic_v2())
             s.queue_track_loads()
             s.core.seek_beat(0.0)
             s.selected_track = 0u64
@@ -6401,7 +6432,7 @@ priv fn DawState.execute_song_action(mut s: DawState, move action: PendingSongAc
             s.redo_stack.clear()
             s.project_dirty = false
             s.autosave_dirty = false
-            s.status_msg = "Loaded Castlevania Gothic V2 (148 BPM, E Harmonic Minor — Baroque Organ + SNES Dark Cavern + Dual-Cab!)"
+            s.status_msg = "Loaded Nocturne Gothic V2 (148 BPM, E Harmonic Minor — Baroque Organ + SNES Dark Cavern + Dual-Cab!)"
         }
         .LoadChronoSnesV2 => {
             s.core.playing = false

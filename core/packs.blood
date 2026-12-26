@@ -77,7 +77,7 @@ pub fn curated_sound_packs() -> Vec<CuratedPack> {
             license: "Open SFZ",
             size_label: "28 MB",
             category: .VgmSynth,
-            description: "Authentic cathedral pipe organ (5 stops) for Castlevania & symphonic metal.",
+            description: "Authentic cathedral pipe organ (5 stops) for baroque VGM & symphonic metal.",
             page_url: "https://github.com/sfzinstruments/OrgueEglise",
             download_url: "https://codeload.github.com/sfzinstruments/OrgueEglise/zip/cd027185ed418b6c38783420da4648fad34947ce",
             sha256: "2509a9455e0ecb562a96e24a22677f87d9dd7738f8bd3b2c95494b3041264a26",

@@ -1408,7 +1408,7 @@ test "v1.0.0 Swarm DSP: SNES S-DSP in TrackFx, NES/GB Chip in RenderCore, Swipe 
     }
 }
 
-test "v2.0.0 End-to-End DSP: Physical Modeling Guitar/Organ, Studio FX V2 & Castlevania Gothic V2 Render" {
+test "v2.0.0 End-to-End DSP: Physical Modeling Guitar/Organ, Studio FX V2 & Nocturne Gothic V2 Render" {
     provide { requiem_core.VstHost.Null, requiem_core.NamHost.Null } {
         let sr: f32 = 44100.0
 
@@ -1437,8 +1437,8 @@ test "v2.0.0 End-to-End DSP: Physical Modeling Guitar/Organ, Studio FX V2 & Cast
         let off_pm = c_pm.render_offline_stereo(0.8, false)
         assert(rms_stereo(off_pm.0.view_of(), off_pm.1.view_of()) > 0.02)
 
-        // 3. Flagship Castlevania Gothic V2 demo renders stereo audio with zero NaNs
-        let cv = requiem_core.Project.castlevania_gothic_v2()
+        // 3. Flagship Nocturne Gothic V2 demo renders stereo audio with zero NaNs
+        let cv = requiem_core.Project.nocturne_gothic_v2()
         let c_cv = RenderCore.new(sr, move cv)
         let off_cv = c_cv.render_offline_stereo(1.0, false)
         for i in 0..off_cv.0.len() {
@@ -1478,12 +1478,12 @@ priv fn check_demo_headroom(move proj: requiem_core.Project, start_beat: f64, bl
 
 test "all built-in demo songs have clean per-track headroom with zero red-LED channel clipping" {
     provide { std.sys.Host, requiem_core.VstHost.Null, requiem_core.NamHost.Null } {
-        check_demo_headroom(requiem_core.Project.castlevania_gothic_v2(), 32.0, 36u64)
+        check_demo_headroom(requiem_core.Project.nocturne_gothic_v2(), 32.0, 36u64)
         check_demo_headroom(requiem_core.Project.chrono_snes_rpg_v2(), 12.0, 32u64)
         check_demo_headroom(requiem_core.Project.cyber_industrial_boss_v2(), 16.0, 36u64)
         check_demo_headroom(requiem_core.Project.boss_battle_metal(), 0.0, 32u64)
         check_demo_headroom(requiem_core.Project.prog_djent_7_8(), 0.0, 32u64)
-        check_demo_headroom(requiem_core.Project.nes_castlevania_arp(), 0.0, 32u64)
+        check_demo_headroom(requiem_core.Project.nes_gothic_arp(), 0.0, 32u64)
         check_demo_headroom(requiem_core.Project.orchestral_boss_5_4(), 0.0, 32u64)
         check_demo_headroom(requiem_core.Project.default_starter_beat(), 0.0, 28u64)
         let jfiles = ["assets/cyberspace.requiem.json", "assets/cyberspace_16bit.requiem.json", "assets/cyberspace_retro_suite.requiem.json"]

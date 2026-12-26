@@ -474,7 +474,7 @@ test "Piano Roll Reverse/Flip/DoubleTime/HalfTime tools, AudioClip reversed JSON
     // 3 New Odd-Meter & Chiptune Starter Templates
     let dj = Project.prog_djent_7_8()
     assert(dj.time_sig_num == 7u8 && dj.time_sig_den == 8u8 && dj.tracks.len() == 3u64)
-    let nes = Project.nes_castlevania_arp()
+    let nes = Project.nes_gothic_arp()
     assert(nes.tracks.len() == 4u64 && nes.bpm > 150.0)
     let b54 = Project.orchestral_boss_5_4()
     assert(b54.time_sig_num == 5u8 && b54.time_sig_den == 4u8 && b54.tracks.len() == 3u64)
@@ -1060,7 +1060,7 @@ test "v1.0.0 Swarm: Automation Tension/Step/LFO, Swipe Comping, Live Chord Detec
 }
 
 test "v2.0.0 JSON round-trip: Physical Modeling / Organ, Studio FX V2 & Hardware MIDI Out" {
-    let p = Project.castlevania_gothic_v2()
+    let p = Project.nocturne_gothic_v2()
     p.tracks[0u64].midi_out_ch = 7u8
     p.tracks[0u64].fx.velvet_mix = 0.42
     p.tracks[0u64].fx.velvet_preset = 3u8

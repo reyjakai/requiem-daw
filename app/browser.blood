@@ -99,7 +99,7 @@ pub fn draw_browser(s: DawState, mut v: ui.View<Msg>) {
             if s.sec_examples {
                 v.text("ex_hint", "Dbl-click or R-click -> Load", hint_st)
                 let ex_items: [(u8, str, str)] = [
-                    (10u8, "Castlevania Gothic V2", "Castlevania Gothic V2 (148 BPM)"),
+                    (10u8, "Nocturne Gothic V2", "Nocturne Gothic V2 (148 BPM)"),
                     (11u8, "Chrono SNES Overworld V2", "Chrono SNES Overworld V2 (116 BPM 3/4)"),
                     (12u8, "Cyber Industrial Boss V2", "Cyber Industrial Boss V2 (138 BPM)"),
                     (3u8, "Crimson Citadel", "Crimson Citadel Boss (180 BPM)"),
@@ -391,7 +391,7 @@ pub fn draw_browser(s: DawState, mut v: ui.View<Msg>) {
                     } else if ctx.kind == 9u8 {
                         draw_pill(mut v, "ctx_ld", "Load Song", true, c_emerald(), .LoadOrchestralBoss54)
                     } else if ctx.kind == 10u8 {
-                        draw_pill(mut v, "ctx_ld", "Load Song", true, c_emerald(), .LoadCastlevaniaV2)
+                        draw_pill(mut v, "ctx_ld", "Load Song", true, c_emerald(), .LoadNocturneGothicV2)
                     } else if ctx.kind == 11u8 {
                         draw_pill(mut v, "ctx_ld", "Load Song", true, c_emerald(), .LoadChronoSnesV2)
                     } else if ctx.kind == 12u8 {

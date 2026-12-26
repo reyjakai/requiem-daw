@@ -48,6 +48,8 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
                 draw_pill(mut v, "pl_splt", "Split", false, c_crimson(), .SplitSelectedClip)
                 draw_pill(mut v, "pl_dupc", "Dup", false, c_emerald(), .DuplicateSelectedClip)
                 draw_pill(mut v, "pl_glue", "Glue", s.pl_selected_clips.len() > 1u64, c_amber(), .ConsolidateSelectedClips)
+                draw_pill(mut v, "pl_hum", "Humanize", false, c_emerald(), .HumanizeTrack)
+                draw_pill(mut v, "pl_huma", "Hum All", false, c_amber(), .HumanizeAllTracks)
             }
             v.row("pl_hdr_r", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
                 draw_pill(mut v, "pl_sec", "+Sec", !s.core.project.section_markers.is_empty(), c_emerald(), .AddSectionMarker)
@@ -396,10 +398,12 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
             // Drag FIRST (clip horizontal move & ruler scrub), then Pointer/Wheel Input SECOND!
             let pl_dragging = s.pl_drag_clip_id.is_some()
             v.on_drag { ev =>
-                let beat = std.f64.max(((ev.x + scroll) / std.f32.max(zoom, 1.0)).to_f64(), 0.0)
+                let lx = ev.x - ev.rect.x
+                let ly = ev.y - ev.rect.y
+                let beat = std.f64.max(((lx + scroll) / std.f32.max(zoom, 1.0)).to_f64(), 0.0)
                 if ev.kind == .End || ev.kind == .Cancel {
                     .Some(.PlaylistDragEnd)
-                } else if ev.y <= ruler_h && !pl_dragging {
+                } else if ly <= ruler_h && !pl_dragging {
                     .Some(.SeekBeat { beat })
                 } else if pl_dragging {
                     .Some(.PlaylistDrag { beat })
@@ -557,8 +561,10 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
                     }
                 }
                 v.on_drag { ev =>
-                    let b = std.f64.max(((ev.x + scroll) / std.f32.max(zoom, 1.0)).to_f64(), 0.0)
-                    let val = std.f32.clamp(1.0 - (ev.y - 4.0) / std.f32.max(auto_h - 8.0, 1.0), 0.0, 1.0)
+                    let lx = ev.x - ev.rect.x
+                    let ly = ev.y - ev.rect.y
+                    let b = std.f64.max(((lx + scroll) / std.f32.max(zoom, 1.0)).to_f64(), 0.0)
+                    let val = std.f32.clamp(1.0 - (ly - 4.0) / std.f32.max(auto_h - 8.0, 1.0), 0.0, 1.0)
                     .Some(.SetAutoPoint { beat: b, value: val })
                 }
             }
@@ -701,7 +707,7 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                     draw_pill(mut v, "pt_chd", "Chd:${s.chord_stamp.label()}", s.chord_stamp != .Off, c_crimson_hi(), .CycleChordStamp)
                     draw_pill(mut v, "pt_arp", "Arp", false, c_crimson(), .ApplyPrTool { kind: .Arpeggiate })
                     draw_pill(mut v, "pt_str", "Strum", false, c_amber(), .ApplyPrTool { kind: .Strum })
-                    draw_pill(mut v, "pt_hum", "Human", false, c_emerald(), .ApplyPrTool { kind: .Humanize })
+                    draw_pill(mut v, "pt_hum", "Humanize", false, c_emerald(), .ApplyPrTool { kind: .Humanize })
                     draw_pill(mut v, "pt_leg", "Legato", false, c_crimson(), .ApplyPrTool { kind: .Legato })
                     draw_pill(mut v, "pt_rev", "Rev", false, c_amber(), .ApplyPrTool { kind: .Reverse })
                     draw_pill(mut v, "pt_flp", "Flip", false, c_emerald(), .ApplyPrTool { kind: .FlipVertical })
@@ -1150,13 +1156,15 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                 // Grid drag & input handlers (on_drag FIRST so ruler scrub, marquee select, note move & resize all fire cleanly!)
                 let is_dragging = s.drag_mode != .None
                 v.on_drag { ev =>
-                    let beat = std.f64.max(((ev.x + scroll_x) / std.f32.max(zoom_x, 1.0)).to_f64(), 0.0)
+                    let lx = ev.x - ev.rect.x
+                    let ly = ev.y - ev.rect.y
+                    let beat = std.f64.max(((lx + scroll_x) / std.f32.max(zoom_x, 1.0)).to_f64(), 0.0)
                     if ev.kind == .End || ev.kind == .Cancel {
                         .Some(.PrPointerUp)
-                    } else if ev.y <= ruler_h && !is_dragging {
+                    } else if ly <= ruler_h && !is_dragging {
                         .Some(.SeekBeat { beat })
                     } else {
-                        let row = std.f32.floor((std.f32.max(ev.y - ruler_h, 0.0) + scroll_y) / row_h).to_i64()
+                        let row = std.f32.floor((std.f32.max(ly - ruler_h, 0.0) + scroll_y) / row_h).to_i64()
                         let pitch = std.num.clamp(top_pitch - row, low_pitch, top_pitch).to_u8()
                         .Some(.PrPointerDrag { beat, pitch })
                     }
@@ -1249,8 +1257,10 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                         if ev.kind == .End || ev.kind == .Cancel {
                             .Some(.PrVelocityEnd)
                         } else {
-                            let beat = std.f64.max(((ev.x + scroll_x) / std.f32.max(zoom_x, 1.0)).to_f64(), 0.0)
-                            let vel = std.f32.clamp(1.0 - (ev.y / std.f32.max(vel_h, 1.0)), 0.08, 1.0)
+                            let lx = ev.x - ev.rect.x
+                            let ly = ev.y - ev.rect.y
+                            let beat = std.f64.max(((lx + scroll_x) / std.f32.max(zoom_x, 1.0)).to_f64(), 0.0)
+                            let vel = std.f32.clamp(1.0 - (ly / std.f32.max(vel_h, 1.0)), 0.08, 1.0)
                             .Some(.PrVelocitySet { beat, vel })
                         }
                     }
@@ -1474,6 +1484,7 @@ pub fn draw_step_sequencer(s: DawState, mut v: ui.View<Msg>) {
                 v.text("st_bn", "Bar ${cur_bar + 1u64}/${total_bars}", lbl_st)
                 draw_pill(mut v, "st_bnx", ">", cur_bar + 1u64 < total_bars, c_crimson(), .StepSeqPage { delta: 1 })
                 draw_pill(mut v, "st_q", "Quant+Swg (${s.swing_pct}%)", s.swing_pct > 0u8, c_amber(), .QuantizeSelected)
+                draw_pill(mut v, "st_hum", "Humanize", false, c_emerald(), .HumanizeTrack)
             }
             v.row("st_hr", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
                 v.text("st_hint", "Click: Toggle  |  Shift+Click: Accent  |  R-Click: Clear", dim_st)

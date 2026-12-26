@@ -100,7 +100,7 @@ pub fn harmonize_pattern_notes(
 @derive(Copy, Eq)
 pub enum ProgressionStyle {
     JrpgBoss
-    CastlevaniaBaroque
+    GothicBaroque
     MelodeathGothenburg
     DjentPoly
     PowerMetalAnthem
@@ -110,7 +110,7 @@ pub enum ProgressionStyle {
 pub fn ProgressionStyle.label(s: ProgressionStyle) -> str {
     match s {
         .JrpgBoss => "JRPG Boss (i-bVI-bVII-V7#9)"
-        .CastlevaniaBaroque => "Castlevania Baroque (i-V/i-iv-V7)"
+        .GothicBaroque => "Gothic Baroque (i-V/i-iv-V7)"
         .MelodeathGothenburg => "Gothenburg Melodeath (i-bVI-bIII-bVII)"
         .DjentPoly => "Djent Polyrhythm (PM + Accent)"
         .PowerMetalAnthem => "Power Metal Gallop (i-bVI-bIII-bVII)"
@@ -121,7 +121,7 @@ pub fn ProgressionStyle.label(s: ProgressionStyle) -> str {
 pub fn ProgressionStyle.short_label(s: ProgressionStyle) -> str {
     match s {
         .JrpgBoss => "JRPG Boss"
-        .CastlevaniaBaroque => "Baroque"
+        .GothicBaroque => "Baroque"
         .MelodeathGothenburg => "Melodeath"
         .DjentPoly => "Djent Poly"
         .PowerMetalAnthem => "Power Mtl"
@@ -131,8 +131,8 @@ pub fn ProgressionStyle.short_label(s: ProgressionStyle) -> str {
 
 pub fn ProgressionStyle.next(s: ProgressionStyle) -> ProgressionStyle {
     match s {
-        .JrpgBoss => .CastlevaniaBaroque
-        .CastlevaniaBaroque => .MelodeathGothenburg
+        .JrpgBoss => .GothicBaroque
+        .GothicBaroque => .MelodeathGothenburg
         .MelodeathGothenburg => .DjentPoly
         .DjentPoly => .PowerMetalAnthem
         .PowerMetalAnthem => .SynthwaveCyber
@@ -229,7 +229,7 @@ pub fn generate_progression_into_pattern(
             }
         }
 
-        .CastlevaniaBaroque => {
+        .GothicBaroque => {
             // Gothic harpsichord / shred arpeggio: i - V/i (tonic pedal) - iv - V7 (Harmonic Minor)
             let mid_r = 48 + rpc // C3..B3
             let bass_r = mid_r - 12
@@ -889,7 +889,7 @@ test "diatonic twin-guitar harmonize pitch and pattern notes" {
 test "vgm and metal progression style generators" {
     let styles: [ProgressionStyle] = [
         .JrpgBoss,
-        .CastlevaniaBaroque,
+        .GothicBaroque,
         .MelodeathGothenburg,
         .DjentPoly,
         .PowerMetalAnthem,

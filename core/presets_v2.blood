@@ -10,7 +10,7 @@ pub enum TrackChainKind {
     DualCabShred
     DarkglassBass
     SnesChronoHall
-    SnesCastlevaniaCave
+    SnesGothicCavern
     MetalDrumBus
     Vgm8BitCrunch
     MasteringClean
@@ -22,7 +22,7 @@ pub fn TrackChainKind.all() -> Vec<TrackChainKind> {
         TrackChainKind.DualCabShred,
         TrackChainKind.DarkglassBass,
         TrackChainKind.SnesChronoHall,
-        TrackChainKind.SnesCastlevaniaCave,
+        TrackChainKind.SnesGothicCavern,
         TrackChainKind.MetalDrumBus,
         TrackChainKind.Vgm8BitCrunch,
         TrackChainKind.MasteringClean,
@@ -35,7 +35,7 @@ pub fn TrackChainKind.label(k: TrackChainKind) -> str {
         .DualCabShred => "Dual-Cab Stereo Shred"
         .DarkglassBass => "Darkglass Clank Bass"
         .SnesChronoHall => "SNES Chrono Warm Hall"
-        .SnesCastlevaniaCave => "SNES Gothic Dark Cavern"
+        .SnesGothicCavern => "SNES Gothic Dark Cavern"
         .MetalDrumBus => "Metal Drum Smash Bus"
         .Vgm8BitCrunch => "VGM 8-Bit Arcade Crunch"
         .MasteringClean => "Mastering Clean Polish"
@@ -113,7 +113,7 @@ pub fn track_chain_fx(k: TrackChainKind) -> TrackFxParams {
             snes_echo_fb: 0.55,
             snes_fir_preset: 0u8, // Warm Hall
         }
-        .SnesCastlevaniaCave => TrackFxParams {
+        .SnesGothicCavern => TrackFxParams {
             eq_hpf_hz: 60.0,
             eq_low_db: 1.2,
             eq_mid_freq: 900.0,
@@ -176,9 +176,9 @@ pub fn track_chain_fx(k: TrackChainKind) -> TrackFxParams {
 /// - `Metal Bass` with CryptBass Darkglass split-band grit
 /// - 18-piece `Metal Drum Kit` with Cathedral Intro, Double-Kick & Blast Beat sections
 /// - Section Markers: `Cathedral Intro`, `Vampire Shred`, `Boss Climax`
-pub fn Project.castlevania_gothic_v2() -> Project {
+pub fn Project.nocturne_gothic_v2() -> Project {
     let p = Project {
-        name: "Castlevania Gothic V2 (148 BPM)",
+        name: "Nocturne Gothic V2 (148 BPM)",
         bpm: 148.0,
         time_sig_num: 4u8,
         time_sig_den: 4u8,
@@ -258,7 +258,7 @@ pub fn Project.castlevania_gothic_v2() -> Project {
         bus: 3u8,
         send_reverb: 0.24,
         send_delay: 0.14,
-        fx: track_chain_fx(.SnesCastlevaniaCave),
+        fx: track_chain_fx(.SnesGothicCavern),
         clips: [PlaylistClip { id: p.alloc_id(), pattern_id: org_pid, start_beat: 0.0, length_beats: 48.0 }],
     })
 
@@ -937,9 +937,9 @@ pub fn Project.cyber_industrial_boss_v2() -> Project {
 // Self-Contained Unit Tests
 // ============================================================================
 
-test "presets_v2 castlevania chrono cyber demo projects and json roundtrip" {
-    // 1. Castlevania Gothic V2
-    let cv = Project.castlevania_gothic_v2()
+test "presets_v2 nocturne chrono cyber demo projects and json roundtrip" {
+    // 1. Nocturne Gothic V2
+    let cv = Project.nocturne_gothic_v2()
     assert(cv.bpm == 148.0)
     assert(cv.time_sig_num == 4u8 && cv.time_sig_den == 4u8)
     assert(cv.tracks.len() == 4u64)
@@ -1044,7 +1044,7 @@ test "presets_v2 all 8 track fx chain presets are valid and active" {
     let sc = track_chain_fx(.SnesChronoHall)
     assert(sc.snes_echo_enabled && sc.snes_fir_preset == 0u8)
 
-    let sv = track_chain_fx(.SnesCastlevaniaCave)
+    let sv = track_chain_fx(.SnesGothicCavern)
     assert(sv.snes_echo_enabled && sv.snes_fir_preset == 1u8)
 
     let md = track_chain_fx(.MetalDrumBus)

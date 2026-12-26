@@ -180,7 +180,7 @@ pub fn draw_open_menu(s: DawState, mut v: ui.View<Msg>) {
             }
             v.row("file_r2", ui.Box { align: .Center, gap: 5.0 }) { mut v =>
                 v.text("f_d_lbl", "DEMOS:", menu_dim)
-                draw_pill(mut v, "f_cv2", "Castlevania v2", true, c_crimson_hi(), .LoadCastlevaniaV2)
+                draw_pill(mut v, "f_cv2", "Nocturne v2", true, c_crimson_hi(), .LoadNocturneGothicV2)
                 draw_pill(mut v, "f_ch2", "Chrono 3/4", false, c_emerald(), .LoadChronoSnesV2)
                 draw_pill(mut v, "f_ci2", "Cyber Boss", false, c_amber(), .LoadCyberIndustrialV2)
                 draw_pill(mut v, "f_boss", "Boss Metal", false, c_crimson(), .LoadBossMetal)
@@ -794,7 +794,7 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                     }
                     v.row("fx_ch2", ui.Box { gap: 3.0 }) { mut v =>
                         draw_pill(mut v, "fc_ch", "SNES Hall", false, c_emerald(), .ApplyTrackChain { kind: .SnesChronoHall })
-                        draw_pill(mut v, "fc_cv", "SNES Cave", false, c_amber(), .ApplyTrackChain { kind: .SnesCastlevaniaCave })
+                        draw_pill(mut v, "fc_cv", "SNES Cave", false, c_amber(), .ApplyTrackChain { kind: .SnesGothicCavern })
                         draw_pill(mut v, "fc_dr", "Metal Drm", false, c_crimson_hi(), .ApplyTrackChain { kind: .MetalDrumBus })
                     }
                     v.row("fx_ch3", ui.Box { gap: 3.0 }) { mut v =>
@@ -1028,6 +1028,7 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                     .Synth { params } => {
                         v.text("sy_tag", "REQUIEM SYNTH  -  64-PARTIAL ADDITIVE", sec_st)
                         draw_pill(mut v, "open_rack_btn", "Open Synth Rack (Knobs & Levers)", true, c_crimson(), .ToggleSynthRack)
+                        draw_pill(mut v, "sy_hum_btn", "Humanize Track (Timing + Vel + Gate)", false, c_emerald(), .HumanizeTrack)
 
                         let spec = requiem_dsp.compute_preview_spectrum(params, s.phaser_ui_phase)
                         draw_spectrum_graph(mut v, "insp_spec", 244.0, 56.0, spec.view_of())
@@ -1156,6 +1157,7 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                     }
                     .Sampler { params } => {
                         v.text("sm_tag", "SAMPLER / METAL DRUM KIT", sec_st)
+                        draw_pill(mut v, "sm_hum_btn", "Humanize Drums (Timing + Vel + Gate)", false, c_emerald(), .HumanizeTrack)
                         draw_pill(mut v, "dm_kit_tog", if params.drum_map_mode { "Drum Kit Roll (GM 36-53): ON" } else { "Drum Kit Roll (GM 36-53): OFF" }, params.drum_map_mode, c_crimson_hi(), .ToggleSamplerDrumMap)
                         v.text("gr_sec", "1-CLICK METAL DRUM GROOVES", sec_st)
                         v.row("gr_r1", ui.Box { gap: 4.0 }) { mut v =>
@@ -1226,6 +1228,7 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                         }
                         draw_pill(mut v, "vst_browse", "Browse VST2 / VST3...", false, c_crimson(), .BrowseTrackVst)
                         draw_pill(mut v, "vst_kit", "Load .sfz / .prismkit...", false, c_emerald(), .LoadTrackKitDialog)
+                        draw_pill(mut v, "vst_hum_btn", "Humanize Track (Timing + Vel + Gate)", false, c_emerald(), .HumanizeTrack)
 
                         // Native VST2/VST3 Parameter Discovery + 4 Automatable Macro Knobs (fixed-width safe inside 246pt Inspector!)
                         let vp_cnt = s.vst_param_names.len()

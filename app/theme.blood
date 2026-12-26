@@ -259,7 +259,7 @@ pub fn draw_h_slider<Msg: std.Clone>(
         })
         v.on_drag { ev =>
             let w_safe = std.f32.max(ev.rect.w, 1.0)
-            let v_norm = std.f32.clamp(ev.x / w_safe, 0.0, 1.0)
+            let v_norm = std.f32.clamp((ev.x - ev.rect.x) / w_safe, 0.0, 1.0)
             .Some(send(v_norm))
         }
         v.on_input { move ev =>
@@ -324,7 +324,7 @@ pub fn draw_v_fader<Msg: std.Clone>(
         })
         v.on_drag { ev =>
             let u = std.f32.max(ev.rect.h - 16.0, 1.0)
-            let vn = std.f32.clamp(1.0 - (ev.y - 8.0) / u, 0.0, 1.0)
+            let vn = std.f32.clamp(1.0 - ((ev.y - ev.rect.y) - 8.0) / u, 0.0, 1.0)
             .Some(send(vn))
         }
         v.on_input { move ev =>
@@ -586,8 +586,10 @@ pub fn draw_fft_eq_graph<Msg: std.Clone>(
                 radius: 4.0,
             })
             v.on_drag { ev =>
-                let nx = std.f32.clamp((ev.x - 2.0) / std.f32.max(ev.rect.w - 4.0, 1.0), 0.0, 1.0)
-                let ny = std.f32.clamp(1.0 - (ev.y / std.f32.max(ev.rect.h, 1.0)), 0.0, 1.0)
+                let lx = ev.x - ev.rect.x
+                let ly = ev.y - ev.rect.y
+                let nx = std.f32.clamp((lx - 2.0) / std.f32.max(ev.rect.w - 4.0, 1.0), 0.0, 1.0)
+                let ny = std.f32.clamp(1.0 - (ly / std.f32.max(ev.rect.h, 1.0)), 0.0, 1.0)
                 .Some(on_drag(nx, ny))
             }
             v.on_input { move ev =>
@@ -748,4 +750,58 @@ pub fn draw_goniometer<Msg: std.Clone>(
             let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: px, y: py, w: 3.0, h: 3.0 }, fill: col, radius: 1.5 })
         }
     }
+}
+
+@derive(Copy)
+priv enum ProbeMsg {
+    SetH { v: f32 }
+    SetV { v: f32 }
+}
+
+priv struct ProbeApp {
+    hv: f32 = 0.5
+    vv: f32 = 0.5
+    hc: u64 = 0u64
+    vc: u64 = 0u64
+}
+
+priv fn draw_probe(app: ProbeApp, mut v: ui.View<ProbeMsg>) {
+    let st = v.style(ui.Style { pad: ui.Insets { left: 300.0, top: 400.0, right: 0.0, bottom: 0.0 } })
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 20.0, style: st }) { mut v =>
+        draw_h_slider(mut v, "hs", 100.0, app.hv, c_crimson()) { x => ProbeMsg.SetH { v: x } }
+        draw_v_fader(mut v, "vf", 22.0, 62.0, app.vv, c_emerald()) { y => ProbeMsg.SetV { v: y } }
+    }
+}
+
+priv fn on_probe(mut app: ProbeApp, move msg: ProbeMsg, move cmds: ui.Cmds<ProbeMsg>) -> ui.Cmds<ProbeMsg> {
+    match msg {
+        .SetH { v } => { app.hv = v; app.hc += 1u64 }
+        .SetV { v } => { app.vv = v; app.vc += 1u64 }
+    }
+    cmds
+}
+
+test "slider and fader pointer click and drag work accurately" {
+    let sc = ui.Scene.new<ProbeMsg>(800.0, 600.0)
+    let sh = ui.FakeShell {}
+    let app = ProbeApp {}
+    let _ = sc.step_with(app, mut sh, ui.TestText {}, draw_probe)
+    // Click horizontal slider at x=325 (25% of 100px at x=300), then drag to x=375 (75%)
+    sc.input_with(mut app, .Down { x: 325.0, y: 408.0 }, draw_probe, on_probe)
+    let _ = sc.step_with(app, mut sh, ui.TestText {}, draw_probe)
+    assert(app.hc >= 1u64 && std.f32.abs(app.hv - 0.25) < 0.05)
+    sc.input_with(mut app, .Move { x: 375.0, y: 408.0 }, draw_probe, on_probe)
+    let _ = sc.step_with(app, mut sh, ui.TestText {}, draw_probe)
+    assert(std.f32.abs(app.hv - 0.75) < 0.05)
+    sc.input_with(mut app, .Up { x: 375.0, y: 408.0 }, draw_probe, on_probe)
+    let _ = sc.step_with(app, mut sh, ui.TestText {}, draw_probe)
+
+    // Click vertical fader at y=467 (50% of 46px usable at y=436+8), then drag up to y=455.5 (~75%)
+    sc.input_with(mut app, .Down { x: 311.0, y: 467.0 }, draw_probe, on_probe)
+    let _ = sc.step_with(app, mut sh, ui.TestText {}, draw_probe)
+    assert(app.vc >= 1u64 && std.f32.abs(app.vv - 0.50) < 0.08)
+    sc.input_with(mut app, .Move { x: 311.0, y: 455.5 }, draw_probe, on_probe)
+    let _ = sc.step_with(app, mut sh, ui.TestText {}, draw_probe)
+    assert(std.f32.abs(app.vv - 0.75) < 0.08)
+    sc.input_with(mut app, .Up { x: 311.0, y: 455.5 }, draw_probe, on_probe)
 }
