@@ -804,10 +804,13 @@ static HMIDIIN        g_midi_in = NULL;
 static void CALLBACK req_midi_cb(HMIDIIN hmi, UINT msg, DWORD_PTR inst, DWORD_PTR p1, DWORD_PTR p2) {
     (void)hmi; (void)inst; (void)p2;
     if (msg == MIM_DATA) {
+        uint32_t raw = (uint32_t)p1;
+        // Drop System Realtime (0xF8 Clock / 0xFE Active Sensing) so clock bursts never drop NoteOffs!
+        if ((raw & 0xF0u) == 0xF0u) return;
         LONG w = InterlockedCompareExchange(&g_midi_w, 0, 0);
         LONG r = InterlockedCompareExchange(&g_midi_r, 0, 0);
         if ((uint32_t)(w - r) < REQ_MIDI_CAP - 1u) {
-            g_midi_ring[(uint32_t)w & REQ_MIDI_MASK] = (uint32_t)p1;
+            g_midi_ring[(uint32_t)w & REQ_MIDI_MASK] = raw;
             InterlockedExchange(&g_midi_w, w + 1);
         }
     }

@@ -144,6 +144,8 @@ static const Vst3TUID IID_IPlugFrame      = VST3_UID_BYTES(0x367FAF01, 0xAFA9469
 static const Vst3TUID IID_IBStream        = VST3_UID_BYTES(0xC3BF6EA2, 0x30994EF0, 0x9B6BF990, 0x1EE33E9B);
 static const Vst3TUID IID_IEventList      = VST3_UID_BYTES(0x3A2C4214, 0x346349FE, 0xB2C4F397, 0xB9695A44);
 static const Vst3TUID IID_IParamChanges   = VST3_UID_BYTES(0xA4779663, 0x0BB64A56, 0xB44384A8, 0x466FEB9D);
+static const Vst3TUID IID_IParamValQueue  = VST3_UID_BYTES(0x01263A18, 0xED074F6F, 0x98C9D356, 0x4686F9BA);
+static const Vst3TUID IID_IMidiMapping    = VST3_UID_BYTES(0xDF0FF9F7, 0x49B74669, 0xB63AB732, 0x7ADBF5E5);
 static const Vst3TUID IID_IConnPoint      = VST3_UID_BYTES(0x70A4156F, 0x6E6E4026, 0x989148BF, 0xAA60D8D1);
 
 static int uid_eq(const void *a, const void *b) {
@@ -330,6 +332,14 @@ typedef struct IConnectionPointVtbl {
 } IConnectionPointVtbl;
 
 typedef struct IConnectionPoint { IConnectionPointVtbl *lpVtbl; } IConnectionPoint;
+
+typedef struct IMidiMappingVtbl {
+    FUnknownVtbl base;
+    tresult (STDMETHODCALLTYPE *getMidiControllerAssignment)(
+        void *self, int32_t busIndex, int16_t channel, int16_t midiControllerNumber, uint32_t *id);
+} IMidiMappingVtbl;
+
+typedef struct IMidiMapping { IMidiMappingVtbl *lpVtbl; } IMidiMapping;
 
 typedef struct Vst3NoteOnEvent {
     int16_t channel;
@@ -541,6 +551,94 @@ static void *STDMETHODCALLTYPE pc_add(void *self, const uint32_t *id, int32_t *i
 static EmptyParamChangesVtbl g_empty_pc_vtbl = { { pc_qi, ha_addref, ha_release }, pc_cnt, pc_get, pc_add };
 static EmptyParamChangesObj  g_empty_pc = { &g_empty_pc_vtbl };
 
+// Real zero-alloc IParameterChanges + IParamValueQueue for VST3 MIDI CC & Pitch-Bend via IMidiMapping
+#define REQ_VST3_MAX_PQ  16
+#define REQ_VST3_MAX_PTS 16
+
+typedef struct MemParamValQueueVtbl {
+    FUnknownVtbl base;
+    uint32_t (STDMETHODCALLTYPE *getParameterId)(void *self);
+    int32_t  (STDMETHODCALLTYPE *getPointCount)(void *self);
+    tresult  (STDMETHODCALLTYPE *getPoint)(void *self, int32_t index, int32_t *sampleOffset, double *value);
+    tresult  (STDMETHODCALLTYPE *addPoint)(void *self, int32_t sampleOffset, double value, int32_t *index);
+} MemParamValQueueVtbl;
+
+typedef struct MemParamValQueue {
+    MemParamValQueueVtbl *lpVtbl;
+    uint32_t param_id;
+    int32_t  count;
+    int32_t  offsets[REQ_VST3_MAX_PTS];
+    double   values[REQ_VST3_MAX_PTS];
+} MemParamValQueue;
+
+static tresult STDMETHODCALLTYPE pq_qi(void *self, const Vst3TUID iid, void **obj) {
+    if (uid_eq(iid, IID_FUnknown) || uid_eq(iid, IID_IParamValQueue)) { *obj = self; return kResultOk; }
+    *obj = NULL; return kNoInterface;
+}
+static uint32_t STDMETHODCALLTYPE pq_id(void *self) { return ((MemParamValQueue *)self)->param_id; }
+static int32_t  STDMETHODCALLTYPE pq_cnt(void *self) { return ((MemParamValQueue *)self)->count; }
+static tresult  STDMETHODCALLTYPE pq_get(void *self, int32_t idx, int32_t *off, double *val) {
+    MemParamValQueue *q = (MemParamValQueue *)self;
+    if (idx < 0 || idx >= q->count) return kInvalidArg;
+    if (off) *off = q->offsets[idx];
+    if (val) *val = q->values[idx];
+    return kResultOk;
+}
+static tresult STDMETHODCALLTYPE pq_add(void *self, int32_t off, double val, int32_t *idx) {
+    MemParamValQueue *q = (MemParamValQueue *)self;
+    if (q->count >= REQ_VST3_MAX_PTS) return kResultFalse;
+    int32_t i = q->count++;
+    q->offsets[i] = off;
+    q->values[i] = val;
+    if (idx) *idx = i;
+    return kResultOk;
+}
+static MemParamValQueueVtbl g_pq_vtbl = { { pq_qi, ha_addref, ha_release }, pq_id, pq_cnt, pq_get, pq_add };
+
+typedef struct MemParamChanges {
+    EmptyParamChangesVtbl *lpVtbl;
+    int32_t count;
+    MemParamValQueue queues[REQ_VST3_MAX_PQ];
+} MemParamChanges;
+
+static int32_t STDMETHODCALLTYPE mpc_cnt(void *self) { return ((MemParamChanges *)self)->count; }
+static void *STDMETHODCALLTYPE mpc_get(void *self, int32_t idx) {
+    MemParamChanges *pc = (MemParamChanges *)self;
+    if (idx < 0 || idx >= pc->count) return NULL;
+    return &pc->queues[idx];
+}
+static void *STDMETHODCALLTYPE mpc_add(void *self, const uint32_t *id, int32_t *idx) {
+    MemParamChanges *pc = (MemParamChanges *)self;
+    if (!id) return NULL;
+    for (int32_t i = 0; i < pc->count; i++) {
+        if (pc->queues[i].param_id == *id) {
+            if (idx) *idx = i;
+            return &pc->queues[i];
+        }
+    }
+    if (pc->count >= REQ_VST3_MAX_PQ) return NULL;
+    int32_t i = pc->count++;
+    pc->queues[i].lpVtbl = &g_pq_vtbl;
+    pc->queues[i].param_id = *id;
+    pc->queues[i].count = 0;
+    if (idx) *idx = i;
+    return &pc->queues[i];
+}
+static EmptyParamChangesVtbl g_mem_pc_vtbl = { { pc_qi, ha_addref, ha_release }, mpc_cnt, mpc_get, mpc_add };
+
+static void mpc_push_value(MemParamChanges *pc, uint32_t param_id, double value) {
+    int32_t qidx = 0;
+    MemParamValQueue *q = (MemParamValQueue *)mpc_add(pc, &param_id, &qidx);
+    if (q) {
+        if (q->count > 0) {
+            q->values[q->count - 1] = value;
+        } else {
+            int32_t pidx = 0;
+            pq_add(q, 0, value, &pidx);
+        }
+    }
+}
+
 // IPlugFrame for VST3 GUI resizing
 typedef struct PlugFrameVtbl {
     FUnknownVtbl base;
@@ -618,6 +716,9 @@ typedef struct ReqVstInst {
     IPlugView       *vst3_view;
     PlugFrameObj     vst3_frame;
     MemEventList     vst3_evlist;
+    MemParamChanges  vst3_in_pc;
+    uint8_t          vst3_cc_mapped[130];
+    uint32_t         vst3_cc_param_id[130];
     int32_t          vst3_out_buses;
     int32_t          vst3_out_ch[8];
     AudioBusBuffers  vst3_out_bus_bufs[8];
@@ -1068,6 +1169,32 @@ static int init_vst3_on_sta(ReqVstInst *inst, const wchar_t *dll_path) {
     inst->vst3_ctrl_separate = sep_ctrl;
     inst->vst3_evlist.lpVtbl = &g_event_list_vtbl;
     inst->vst3_evlist.count = 0;
+    inst->vst3_in_pc.lpVtbl = &g_mem_pc_vtbl;
+    inst->vst3_in_pc.count = 0;
+    memset(inst->vst3_cc_mapped, 0, sizeof(inst->vst3_cc_mapped));
+    memset(inst->vst3_cc_param_id, 0, sizeof(inst->vst3_cc_param_id));
+    {
+        IMidiMapping *mm = NULL;
+        if (ctrl && ctrl->lpVtbl->base.queryInterface(ctrl, IID_IMidiMapping, (void **)&mm) == kResultOk && mm) {
+            for (int16_t cc = 0; cc < 130; cc++) {
+                uint32_t pid = 0;
+                if (mm->lpVtbl->getMidiControllerAssignment(mm, 0, 0, cc, &pid) == kResultOk) {
+                    inst->vst3_cc_mapped[cc] = 1;
+                    inst->vst3_cc_param_id[cc] = pid;
+                }
+            }
+            mm->lpVtbl->base.release(mm);
+        } else if (comp->lpVtbl->base.queryInterface(comp, IID_IMidiMapping, (void **)&mm) == kResultOk && mm) {
+            for (int16_t cc = 0; cc < 130; cc++) {
+                uint32_t pid = 0;
+                if (mm->lpVtbl->getMidiControllerAssignment(mm, 0, 0, cc, &pid) == kResultOk) {
+                    inst->vst3_cc_mapped[cc] = 1;
+                    inst->vst3_cc_param_id[cc] = pid;
+                }
+            }
+            mm->lpVtbl->base.release(mm);
+        }
+    }
     return 1;
 }
 
@@ -1374,6 +1501,7 @@ static int32_t req_vst_process_impl(
             inst->vst2->process_replacing(inst->vst2, inst->in_ch, inst->out_ch, (int32_t)frames);
         } else if (inst->is_vst3 && inst->vst3_proc) {
             inst->vst3_evlist.count = 0;
+            inst->vst3_in_pc.count = 0;
             for (int32_t i = 0; i < chunk_mcnt; i++) {
                 uint8_t st = local_midi[i].status & 0xF0u;
                 uint8_t d1 = local_midi[i].data1 & 0x7Fu;
@@ -1418,6 +1546,15 @@ static int32_t req_vst_process_impl(
                         ev.noteOff.noteId = (int32_t)p;
                         inst->vst3_evlist.events[inst->vst3_evlist.count++] = ev;
                     }
+                } else if (st == 0xB0u && d1 < 120u) {
+                    if (inst->vst3_cc_mapped[d1]) {
+                        mpc_push_value(&inst->vst3_in_pc, inst->vst3_cc_param_id[d1], (double)d2 / 127.0);
+                    }
+                } else if (st == 0xE0u) {
+                    if (inst->vst3_cc_mapped[129]) {
+                        uint32_t val14 = ((uint32_t)d2 << 7u) | (uint32_t)d1;
+                        mpc_push_value(&inst->vst3_in_pc, inst->vst3_cc_param_id[129], (double)val14 / 16383.0);
+                    }
                 }
             }
             for (int32_t b = 0; b < inst->vst3_out_buses; b++) inst->vst3_out_bus_bufs[b].silenceFlags = 0;
@@ -1441,7 +1578,7 @@ static int32_t req_vst_process_impl(
             pd.numOutputs = inst->vst3_out_buses;
             pd.inputs = inst->vst3_in_buses > 0 ? inst->vst3_in_bus_bufs : NULL;
             pd.outputs = inst->vst3_out_bus_bufs;
-            pd.inputParameterChanges = &g_empty_pc;
+            pd.inputParameterChanges = (inst->vst3_in_pc.count > 0) ? (void *)&inst->vst3_in_pc : (void *)&g_empty_pc;
             pd.outputParameterChanges = &g_empty_pc;
             pd.inputEvents = &inst->vst3_evlist;
             pd.outputEvents = NULL;

@@ -135,15 +135,17 @@ pub fn draw_open_menu(s: DawState, mut v: ui.View<Msg>) {
     if s.open_menu == .None {
         return
     }
+    let strip_h: f32 = if s.open_menu == .File { 64.0 } else { 34.0 }
     let strip_st = v.style(ui.Style {
         bg: .Some(c_panel()),
         border: .Some(c_crimson_dim()),
         border_w: 1.0,
-        pad: ui.Insets { left: 16.0, top: 5.0, right: 16.0, bottom: 5.0 },
+        pad: ui.Insets { left: 16.0, top: 4.0, right: 16.0, bottom: 4.0 },
     })
-    v.row("menu_strip", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, gap: 6.0, style: strip_st }) { mut v =>
-        match s.open_menu {
-            .File => {
+    let menu_dim = v.style(ui.Style { color: .Some(c_text_dim()), font: f_micro_mono() })
+    if s.open_menu == .File {
+        v.col("menu_strip", ui.Box { w: .Fill, h: .Fixed { pt: strip_h }, gap: 4.0, style: strip_st }) { mut v =>
+            v.row("file_r1", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
                 draw_pill(mut v, "f_new", "New", false, c_crimson(), .NewProject)
                 draw_pill(mut v, "f_open", "Open / FLP / MIDI...", false, c_crimson(), .OpenFile)
                 draw_pill(mut v, "f_save", "Save Project...", false, c_crimson(), .SaveProject)
@@ -154,12 +156,24 @@ pub fn draw_open_menu(s: DawState, mut v: ui.View<Msg>) {
                 draw_pill(mut v, "f_wav", "Export Audio...", true, c_crimson(), .OpenExportModal)
                 draw_pill(mut v, "f_stems", "Export Stems...", false, c_amber(), .ExportStems)
                 draw_pill(mut v, "f_packs", "Verified Free Packs...", false, c_emerald(), .OpenPacksModal)
-                draw_pill(mut v, "f_boss", "Boss Metal Demo", false, c_crimson(), .LoadBossMetal)
-                draw_pill(mut v, "f_cyber", "Cyberspace", false, c_crimson(), .LoadCyberspace)
-                draw_pill(mut v, "f_cyb16", "Cyberspace 16-Bit", false, c_emerald(), .LoadCyberspace16Bit)
-                draw_pill(mut v, "f_cyb8", "Cyberspace 8/16-Bit", false, c_amber(), .LoadCyberspaceRetro)
                 draw_pill(mut v, "f_close", "x", false, c_crimson(), .SetMenu { menu: .None })
             }
+            v.row("file_r2", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                v.text("f_d_lbl", "DEMOS:", menu_dim)
+                draw_pill(mut v, "f_boss", "Boss Metal", false, c_crimson(), .LoadBossMetal)
+                draw_pill(mut v, "f_dj78", "7/8 Djent", false, c_crimson_hi(), .LoadProgDjent78)
+                draw_pill(mut v, "f_nes", "NES 60Hz Arp", false, c_amber(), .LoadNesArpCastle)
+                draw_pill(mut v, "f_b54", "5/4 Boss", false, c_emerald(), .LoadOrchestralBoss54)
+                draw_pill(mut v, "f_cyber", "Cyberspace", false, c_crimson(), .LoadCyberspace)
+                draw_pill(mut v, "f_cyb16", "Cyb 16-Bit", false, c_emerald(), .LoadCyberspace16Bit)
+                draw_pill(mut v, "f_cyb8", "Cyb 8/16-Bit", false, c_amber(), .LoadCyberspaceRetro)
+            }
+        }
+        return
+    }
+    v.row("menu_strip", ui.Box { w: .Fill, h: .Fixed { pt: strip_h }, align: .Center, gap: 6.0, style: strip_st }) { mut v =>
+        match s.open_menu {
+            .File => {}
             .Add => {
                 draw_pill(mut v, "a_kit", "+ Metal Drum Kit", true, c_crimson_hi(), .AddDrumKitTrack)
                 draw_pill(mut v, "a_aud", "+ Audio Track", false, c_emerald(), .AddAudioTrack)
@@ -739,6 +753,7 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                         draw_pill(mut v, "ut_ph", "Phase", fx.phase_invert, c_crimson_hi(), .ToggleFx { which: .PhaseInvert })
                         draw_pill(mut v, "ut_mb", "Mono<120", fx.mono_bass, c_emerald(), .ToggleFx { which: .MonoBass })
                     }
+                    draw_pill(mut v, "ut_bnc", "Bounce Track -> Audio Track (24-bit)", false, c_emerald(), .BounceSelectedTrackToAudio)
                     draw_fx_row(mut v, "fx_pg", "Pre-Gain", "${fmt_f1(fx.pre_gain_db)}dB", (fx.pre_gain_db + 18.0) / 36.0, c_text_pri(), .PreGainDb)
                     draw_fx_row(mut v, "fx_sw", "Width", "${(fx.stereo_width * 100.0).to_u64()}%", fx.stereo_width / 1.8, c_crimson_hi(), .StereoWidth)
                     draw_fx_row(mut v, "fx_sr", "Aux Hall", fmt_f2(tr.send_reverb), tr.send_reverb, c_emerald(), .SendReverb)
@@ -1057,7 +1072,44 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                             let nm = if ac.sample_idx < tr.audio_clip_paths.len() {
                                 requiem_core.file_basename(tr.audio_clip_paths[ac.sample_idx])
                             } else { "Take ${ci + 1u64}.wav" }
-                            v.text("ac_${ci}", "Bar ${(ac.start_beat / 4.0).to_u64() + 1u64}: ${nm} (${fmt_f1(ac.length_beats.to_f32())}b)", dim_st)
+                            let ac_card = v.style(ui.Style {
+                                bg: .Some(c_panel()),
+                                border: .Some(c_border()),
+                                border_w: 1.0,
+                                radius: 4.0,
+                                pad: ui.Insets { left: 6.0, top: 4.0, right: 6.0, bottom: 4.0 },
+                            })
+                            v.col("ac_box_${ci}", ui.Box { gap: 3.0, style: ac_card }) { mut v =>
+                                v.row("ac_h_${ci}", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                                    v.text("t", "${nm} (${fmt_f1(ac.length_beats.to_f32())}b)", dim_st)
+                                    v.row("ab", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
+                                        draw_pill(mut v, "ac_rv_${ci}", "Rev", ac.reversed, c_crimson_hi(), .ToggleAudioClipReverse { clip_idx: ci })
+                                        let is_norm = std.f32.abs(ac.norm_gain - 1.0) > 0.005
+                                        draw_pill(mut v, "ac_nm_${ci}", "Norm", is_norm, c_emerald(), .NormalizeAudioClip { clip_idx: ci })
+                                    }
+                                }
+                                v.row("ac_g_${ci}", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                                    v.text("l", "Gain", dim_st)
+                                    draw_h_slider(mut v, "s", 110.0, ac.gain * 0.5, c_emerald()) { vn => .SetAudioClipParam { clip_idx: ci, param: 0u8, norm: vn } }
+                                    v.text("v", fmt_f2(ac.gain), dim_st)
+                                }
+                                v.row("ac_fi_${ci}", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                                    v.text("l", "Fade In", dim_st)
+                                    draw_h_slider(mut v, "s", 110.0, (ac.fade_in_sec - 0.005) / 1.995, c_amber()) { vn => .SetAudioClipParam { clip_idx: ci, param: 1u8, norm: vn } }
+                                    v.text("v", "${fmt_f2(ac.fade_in_sec)}s", dim_st)
+                                }
+                                v.row("ac_fo_${ci}", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                                    v.text("l", "Fade Out", dim_st)
+                                    draw_h_slider(mut v, "s", 110.0, (ac.fade_out_sec - 0.005) / 1.995, c_amber()) { vn => .SetAudioClipParam { clip_idx: ci, param: 2u8, norm: vn } }
+                                    v.text("v", "${fmt_f2(ac.fade_out_sec)}s", dim_st)
+                                }
+                                let max_off = std.f64.max(s.core.audio_clip_duration_sec(tr.id, ac.sample_idx) - 0.1, 1.0)
+                                v.row("ac_of_${ci}", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                                    v.text("l", "Offset", dim_st)
+                                    draw_h_slider(mut v, "s", 110.0, std.f32.clamp((ac.offset_sec / max_off).to_f32(), 0.0, 1.0), c_crimson_hi()) { vn => .SetAudioClipParam { clip_idx: ci, param: 3u8, norm: vn } }
+                                    v.text("v", "${fmt_f2(ac.offset_sec.to_f32())}s", dim_st)
+                                }
+                            }
                         }
                         v.text("aud_tip", "Arm REC + press Play to record live guitar or vocals directly through CryptAmp into a WAV clip!", dim_st)
                     }

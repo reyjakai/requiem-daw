@@ -862,3 +862,75 @@ test "hardware 60Hz NTSC 037 chiptune arpeggiator cycles pitches phase-continuou
     let rms_3 = rms_stereo(l3.view_of(), r3.view_of())
     assert(rms_3 > 0.05 && rms_3 < rms_1 * 1.45)
 }
+
+test "O(1) monotonic-deque limiter, live MIDI Pitch-Bend/CC64 Sustain, and AudioClip reverse + normalize" {
+    provide { requiem_core.VstHost.Null, requiem_core.NamHost.Null } {
+        // 1. Live MIDI Sustain Pedal (CC64) holds notes across note_off and releases when lifted; Pitch-Bend shifts frequency!
+        let p_dry = requiem_core.SynthParams.preset_cyber_lead()
+        p_dry.reverb_mix = 0.0; p_dry.chorus_mix = 0.0; p_dry.release = 0.02
+        let sy = RequiemSynth.new(44100.0)
+        sy.set_sustain(true)
+        sy.note_on(60u8, 0.90, p_dry)
+        let b1l = Vec.filled(4096u64, 0.0f32); let b1r = Vec.filled(4096u64, 0.0f32)
+        sy.render_block(p_dry, mut b1l.items.slice_mut(0u64, 4096u64), mut b1r.items.slice_mut(0u64, 4096u64), 1.0, 1.0)
+        sy.note_off(60u8) // Sustain pedal is DOWN -> note MUST keep ringing!
+        let b2l = Vec.filled(8192u64, 0.0f32); let b2r = Vec.filled(8192u64, 0.0f32)
+        sy.render_block(p_dry, mut b2l.items.slice_mut(0u64, 8192u64), mut b2r.items.slice_mut(0u64, 8192u64), 1.0, 1.0)
+        assert(rms_stereo(b2l.view_of()[4096..8192], b2r.view_of()[4096..8192]) > 0.03)
+        sy.set_sustain(false) // Lift pedal -> note releases cleanly to silence!
+        let b3l = Vec.filled(8192u64, 0.0f32); let b3r = Vec.filled(8192u64, 0.0f32)
+        sy.render_block(p_dry, mut b3l.items.slice_mut(0u64, 8192u64), mut b3r.items.slice_mut(0u64, 8192u64), 1.0, 1.0)
+        assert(rms_stereo(b3l.view_of()[4096..8192], b3r.view_of()[4096..8192]) < 0.005)
+
+        // 2. O(1) Monotonic-Deque True-Peak Lookahead Limiter caps hot 7/8 Prog Djent mix strictly <= ceiling with 0 NaNs!
+        let dj = requiem_core.Project.prog_djent_7_8()
+        dj.master_volume = 1.45
+        dj.master_fx.ceiling_db = -0.3
+        let core = RenderCore.new(44100.0, move dj)
+        let off = core.render_offline_stereo(3.0, false)
+        let pk: f32 = 0.0
+        for i in 0..off.0.len() {
+            assert(off.0[i] == off.0[i] && off.1[i] == off.1[i])
+            let a = std.f32.max(std.f32.abs(off.0[i]), std.f32.abs(off.1[i]))
+            if a > pk { pk = a }
+        }
+        assert(pk > 0.30 && pk <= 0.97)
+
+        // 3. AudioClip Reverse playback + offset_sec > 0 + overlapping fades + non-destructive norm_gain!
+        let pa = requiem_core.Project.new_empty()
+        pa.bpm = 120.0; pa.loop_end_beat = 4.0
+        pa.tracks[0u64].instrument = .AudioTrack { input_monitor: false }
+        pa.tracks[0u64].clips.clear()
+        pa.tracks[0u64].audio_clips.push(requiem_core.AudioClip {
+            id: 99u64, sample_idx: 0u64, start_beat: 0.0, length_beats: 2.0,
+            offset_sec: 0.25, fade_in_sec: 1.5, fade_out_sec: 1.5, norm_gain: 4.45, reversed: true,
+        })
+        let tid = pa.tracks[0u64].id
+        let ca = RenderCore.new(44100.0, move pa)
+        let ramp_l = Vec.filled(44100u64, 0.0f32)
+        let ramp_r = Vec.filled(44100u64, 0.0f32)
+        for i in 0..44100u64 {
+            let v = (i.to_f32() / 44100.0) * 0.20 // quiet ramp up 0.0 -> 0.20
+            ramp_l[i] = v; ramp_r[i] = v
+        }
+        let sidx = ca.add_track_audio_sample(tid, LoadedSample { path: "ramp.wav", sample_rate: 44100.0, left: move ramp_l, right: move ramp_r })
+        let pk_lin = ca.audio_clip_peak_linear(tid, sidx)
+        assert(pk_lin > 0.19 && pk_lin < 0.21)
+        let off_a = ca.render_offline_stereo(1.0, false)
+        // Reversed with offset_sec=0.25 starts from 0.75s down to 0.0s — proportional 0.5s/0.5s fade preserves full midpoint energy (~0.16+ vs collapsed 0.025!)
+        let r_early = rms_stereo(off_a.0.view_of()[8000..16000], off_a.1.view_of()[8000..16000])
+        let r_late = rms_stereo(off_a.0.view_of()[28000..36000], off_a.1.view_of()[28000..36000])
+        assert(r_early > r_late * 1.5 && r_early > 0.14)
+
+        // 4. note_off_immediate bypasses held sustain pedal so Pause/Stop NEVER sticks sequencer notes!
+        let sy2 = RequiemSynth.new(44100.0)
+        sy2.set_sustain(true)
+        sy2.note_on(60u8, 0.90, p_dry)
+        let il = Vec.filled(4096u64, 0.0f32); let ir = Vec.filled(4096u64, 0.0f32)
+        sy2.render_block(p_dry, mut il.items.slice_mut(0u64, 4096u64), mut ir.items.slice_mut(0u64, 4096u64), 1.0, 1.0)
+        sy2.note_off_immediate(60u8)
+        let il2 = Vec.filled(8192u64, 0.0f32); let ir2 = Vec.filled(8192u64, 0.0f32)
+        sy2.render_block(p_dry, mut il2.items.slice_mut(0u64, 8192u64), mut ir2.items.slice_mut(0u64, 8192u64), 1.0, 1.0)
+        assert(rms_stereo(il2.view_of()[4096..8192], ir2.view_of()[4096..8192]) < 0.005)
+    }
+}

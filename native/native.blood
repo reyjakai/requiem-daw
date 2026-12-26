@@ -156,6 +156,11 @@ pub fn vst_all_notes_off(handle: i32) needs { NativeSys } {
     NativeSys.vst_midi(handle, 0xB0u32, 123u32, 0u32)
 }
 
+pub fn vst_midi(handle: i32, status: u32, data1: u32, data2: u32) needs { NativeSys } {
+    if handle <= 0 { return }
+    NativeSys.vst_midi(handle, status, data1 & 0x7Fu32, data2 & 0x7Fu32)
+}
+
 pub fn vst_show_gui(handle: i32, title: str) -> bool needs { NativeSys } {
     if handle <= 0 { return false }
     let tb = std.bytes.of_str(title)
@@ -191,6 +196,7 @@ pub layer LiveVstHost: requiem_core.VstHost needs { NativeSys } {
     fn vst_note_on(handle: i32, pitch: u8, velocity: f32) { vst_note_on(handle, pitch, velocity) }
     fn vst_note_off(handle: i32, pitch: u8) { vst_note_off(handle, pitch) }
     fn vst_all_notes_off(handle: i32) { vst_all_notes_off(handle) }
+    fn vst_midi(handle: i32, status: u32, data1: u32, data2: u32) { vst_midi(handle, status, data1, data2) }
     fn vst_destroy(handle: i32) { vst_destroy(handle) }
     fn vst_destroy_all() { vst_destroy_all() }
     fn vst_process(handle: i32, bpm: f64, beat: f64, playing: bool, mut out_l: [f32], mut out_r: [f32]) -> bool {
