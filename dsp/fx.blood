@@ -269,11 +269,20 @@ pub struct TrackFxProcessor {
     ts_hi_l: OnePole = OnePole {}
     ts_lo_r: OnePole = OnePole {}
     ts_hi_r: OnePole = OnePole {}
-    // Real Zero-Latency FIR Stereo Cabinet IR Convolver (up to 512 taps!)
+    // Real Zero-Latency FIR Stereo Cabinet IR Convolver (up to 512 taps!) + Dual-Cab Phase-Aligned Blender!
     ir_mesa: Vec<f32>
     ir_marshall: Vec<f32>
     ir_custom: Vec<f32>
+    ir_blended: Vec<f32>
+    ir_blended_len: u64 = 0u64
     has_custom_ir: bool = false
+    custom_ir_rev: u64 = 0u64
+    blend_key_a: u8 = 255u8
+    blend_key_b: u8 = 255u8
+    blend_key_mix: f32 = -1.0
+    blend_key_ms: f32 = -1.0
+    blend_key_inv: bool = false
+    blend_key_rev: u64 = 0u64
     conv_hist_l: Vec<f32>
     conv_hist_r: Vec<f32>
     conv_idx: u64 = 0u64
@@ -349,6 +358,7 @@ pub fn TrackFxProcessor.new(sr_in: f32) -> TrackFxProcessor {
         ir_mesa: build_builtin_cab_ir(sample_rate, 0u8),
         ir_marshall: build_builtin_cab_ir(sample_rate, 1u8),
         ir_custom: [],
+        ir_blended: Vec.filled(512u64, 0.0f32),
         conv_hist_l: Vec.filled(512u64, 0.0f32),
         conv_hist_r: Vec.filled(512u64, 0.0f32),
         room_buf_l: Vec.filled(std.num.max((743.0 * sc).to_u64(), 128u64), 0.0f32),
@@ -369,11 +379,48 @@ pub fn TrackFxProcessor.new(sr_in: f32) -> TrackFxProcessor {
 pub fn TrackFxProcessor.set_custom_cab_ir(mut p: TrackFxProcessor, sample: LoadedSample) {
     p.ir_custom = prepare_custom_cab_ir(sample, p.sample_rate)
     p.has_custom_ir = !p.ir_custom.is_empty()
+    p.custom_ir_rev += 1u64
 }
 
 pub fn TrackFxProcessor.clear_custom_cab_ir(mut p: TrackFxProcessor) {
     p.ir_custom.clear()
     p.has_custom_ir = false
+    p.custom_ir_rev += 1u64
+}
+
+/// Build a phase-aligned, equal-power composite Dual-Cab IR (`Cab A + fractional-delayed +/- Cab B`) IN-PLACE!
+/// Zero real-time heap allocation and zero extra per-sample CPU cost vs single cab!
+priv fn rebuild_dual_cab_ir_inplace(
+    ir_a: [f32],
+    ir_b: [f32],
+    blend_in: f32,
+    phase_ms: f32,
+    invert_b: bool,
+    sr: f32,
+    mut out: [f32],
+) -> u64 {
+    let mix = std.f32.clamp(blend_in, 0.0, 1.0)
+    let ang = mix * (std.f32.PI * 0.5)
+    let ga = std.f32.cos(ang)
+    let gb = std.f32.sin(ang) * (if invert_b { -1.0 } else { 1.0 })
+    let d_samps = std.f32.clamp(phase_ms, 0.0, 2.0) * 0.001 * std.f32.max(sr, 8000.0)
+    let d_int = std.f32.floor(d_samps).to_u64()
+    let d_frac = d_samps - std.f32.floor(d_samps)
+    let need_b = ir_b.len() + d_int + 2u64
+    let out_len = std.num.clamp(std.num.max(ir_a.len(), need_b), 1u64, out.len())
+    for k in 0..out_len {
+        let va: f32 = if k < ir_a.len() { ir_a[k] } else { 0.0 }
+        let vb: f32 = if k >= d_int {
+            let i0 = k - d_int
+            let s0: f32 = if i0 < ir_b.len() { ir_b[i0] } else { 0.0 }
+            let s1: f32 = if i0 > 0u64 && (i0 - 1u64) < ir_b.len() { ir_b[i0 - 1u64] } else { 0.0 }
+            s0 * (1.0 - d_frac) + s1 * d_frac
+        } else {
+            0.0
+        }
+        out[k] = va * ga + vb * gb
+    }
+    out_len
 }
 
 pub fn TrackFxProcessor.reset(mut p: TrackFxProcessor) {
@@ -579,6 +626,35 @@ pub fn TrackFxProcessor.process_block(
     let active_cab_mode: u8 = if fx.cab_model == 2u8 && p.has_custom_ir { 2u8 }
         else if fx.cab_model == 1u8 { 1u8 }
         else { 0u8 }
+    let use_dual_cab = (fx.amp_enabled || fx.nam_enabled) && fx.amp_cab && fx.cab_b_model > 0u8
+    if use_dual_cab {
+        let b_mix = std.f32.clamp(fx.cab_blend, 0.0, 1.0)
+        let b_ms = std.f32.clamp(fx.cab_phase_ms, 0.0, 2.0)
+        let dirty = p.ir_blended_len == 0u64
+            || p.blend_key_a != active_cab_mode
+            || p.blend_key_b != fx.cab_b_model
+            || std.f32.abs(p.blend_key_mix - b_mix) > 0.0005
+            || std.f32.abs(p.blend_key_ms - b_ms) > 0.0005
+            || p.blend_key_inv != fx.cab_b_invert
+            || p.blend_key_rev != p.custom_ir_rev
+        if dirty {
+            let ir_a = if active_cab_mode == 2u8 {
+                p.ir_custom.view_of()
+            } else if active_cab_mode == 1u8 {
+                p.ir_marshall.view_of()
+            } else {
+                p.ir_mesa.view_of()
+            }
+            let ir_b = if fx.cab_b_model == 2u8 { p.ir_marshall.view_of() } else { p.ir_mesa.view_of() }
+            p.ir_blended_len = rebuild_dual_cab_ir_inplace(ir_a, ir_b, b_mix, b_ms, fx.cab_b_invert, sr, mut p.ir_blended.items.slice_mut(0u64, 512u64))
+            p.blend_key_a = active_cab_mode
+            p.blend_key_b = fx.cab_b_model
+            p.blend_key_mix = b_mix
+            p.blend_key_ms = b_ms
+            p.blend_key_inv = fx.cab_b_invert
+            p.blend_key_rev = p.custom_ir_rev
+        }
+    }
 
     for i in 0..frames {
         let l = buf_l[i] * pre_gain
@@ -632,12 +708,15 @@ pub fn TrackFxProcessor.process_block(
             let hi_r = rst_r - mid_r
             r = lo_r * (1.0 + ab * 0.55) + mid_r * (1.0 + am * 0.55) + hi_r * (1.0 + at * 0.65)
 
-            // Real Zero-Latency FIR 4x12 Speaker Cabinet IR Convolver!
+            // Real Zero-Latency FIR 4x12 Speaker Cabinet IR Convolver (+ Dual-Cab Stereo Blender & Phase Aligner)!
             if fx.amp_cab {
                 let h_idx = p.conv_idx & 511u64
                 p.conv_hist_l[h_idx] = l
                 p.conv_hist_r[h_idx] = r
-                if active_cab_mode == 2u8 {
+                if use_dual_cab && p.ir_blended_len > 0u64 {
+                    l = convolve_fir(p.conv_hist_l.view_of(), p.ir_blended.view_of()[0u64..p.ir_blended_len], h_idx)
+                    r = convolve_fir(p.conv_hist_r.view_of(), p.ir_blended.view_of()[0u64..p.ir_blended_len], h_idx)
+                } else if active_cab_mode == 2u8 {
                     l = convolve_fir(p.conv_hist_l.view_of(), p.ir_custom.view_of(), h_idx)
                     r = convolve_fir(p.conv_hist_r.view_of(), p.ir_custom.view_of(), h_idx)
                 } else if active_cab_mode == 1u8 {
@@ -1257,5 +1336,109 @@ pub fn AuxReturnProcessor.process_and_sum(
 
         out_l[i] += ol * 0.82 + dl * 0.78
         out_r[i] += or_v * 0.82 + dr * 0.78
+    }
+}
+
+/// 3-Band Master Dynamic Bus Sculptor (<180 Hz Sub Tightener, 2.5-5 kHz Metal Fizz Tamer, >8 kHz VGM Air Limiter).
+/// Stereo-linked, zero-allocation, phase-coherent subtractive dynamic EQ (`x - cut * band(x)`).
+/// Uses exact bilinear-transform 1-pole highpass (`0.0 dB` at Nyquist, `-3.01 dB` at 8 kHz across all sample rates!).
+pub struct MasterDynSculptor {
+    lo_l: OnePole = OnePole {}
+    lo_r: OnePole = OnePole {}
+    mid_bp_l: Biquad = Biquad {}
+    mid_bp_r: Biquad = Biquad {}
+    hi_x1_l: f32 = 0.0
+    hi_y1_l: f32 = 0.0
+    hi_x1_r: f32 = 0.0
+    hi_y1_r: f32 = 0.0
+    env_lo: f32 = 0.0
+    env_mid: f32 = 0.0
+    env_hi: f32 = 0.0
+    cached_sr: f32 = 0.0
+}
+
+pub fn MasterDynSculptor.reset(mut s: MasterDynSculptor) {
+    s.lo_l.z = 0.0; s.lo_r.z = 0.0
+    s.mid_bp_l.z1 = 0.0; s.mid_bp_l.z2 = 0.0
+    s.mid_bp_r.z1 = 0.0; s.mid_bp_r.z2 = 0.0
+    s.hi_x1_l = 0.0; s.hi_y1_l = 0.0; s.hi_x1_r = 0.0; s.hi_y1_r = 0.0
+    s.env_lo = 0.0; s.env_mid = 0.0; s.env_hi = 0.0
+}
+
+/// Process a full stereo block with hoisted sample-rate coefficients (zero per-sample exp()!).
+pub fn MasterDynSculptor.process_block(
+    mut s: MasterDynSculptor,
+    sr_in: f32,
+    low_tame: f32,
+    mid_tame: f32,
+    high_tame: f32,
+    mut out_l: [f32],
+    mut out_r: [f32],
+) {
+    let lt = std.f32.clamp(low_tame, 0.0, 1.0)
+    let mt = std.f32.clamp(mid_tame, 0.0, 1.0)
+    let ht = std.f32.clamp(high_tame, 0.0, 1.0)
+    if lt < 0.01 { s.lo_l.z = 0.0; s.lo_r.z = 0.0; s.env_lo = 0.0 }
+    if mt < 0.01 { s.mid_bp_l.z1 = 0.0; s.mid_bp_l.z2 = 0.0; s.mid_bp_r.z1 = 0.0; s.mid_bp_r.z2 = 0.0; s.env_mid = 0.0 }
+    if ht < 0.01 { s.hi_x1_l = 0.0; s.hi_y1_l = 0.0; s.hi_x1_r = 0.0; s.hi_y1_r = 0.0; s.env_hi = 0.0 }
+    if lt < 0.01 && mt < 0.01 && ht < 0.01 { return }
+    let sr = std.f32.max(sr_in, 8000.0)
+    if std.f32.abs(s.cached_sr - sr) > 1.0 {
+        let bp = Biquad.bandpass(sr, 3600.0, 1.35)
+        s.mid_bp_l.b0 = bp.b0; s.mid_bp_l.b1 = bp.b1; s.mid_bp_l.b2 = bp.b2; s.mid_bp_l.a1 = bp.a1; s.mid_bp_l.a2 = bp.a2
+        s.mid_bp_r.b0 = bp.b0; s.mid_bp_r.b1 = bp.b1; s.mid_bp_r.b2 = bp.b2; s.mid_bp_r.a1 = bp.a1; s.mid_bp_r.a2 = bp.a2
+        s.cached_sr = sr
+    }
+    let atk = std.f32.clamp(1.0 - std.f32.exp(-1.0 / (0.005 * sr)), 0.0005, 0.25)
+    let rel = std.f32.clamp(1.0 - std.f32.exp(-1.0 / (0.055 * sr)), 0.0001, 0.05)
+    let lo_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 180.0 / sr), 0.004, 0.35)
+    // Exact bilinear-transform 1-pole HPF at 8000 Hz: 0.0 dB at Nyquist, -3.01 dB at 8000 Hz across 44.1k-192k!
+    let hi_a = std.f32.tan(std.f32.PI * std.f32.clamp(8000.0, 2000.0, sr * 0.42) / sr)
+    let hi_g = 1.0 / (1.0 + hi_a)
+    let hi_k = (hi_a - 1.0) / (hi_a + 1.0)
+    let thr_lo = 0.24 - lt * 0.14
+    let thr_mid = 0.18 - mt * 0.11
+    let thr_hi = 0.16 - ht * 0.10
+    let n = std.num.min(out_l.len(), out_r.len())
+    for i in 0..n {
+        let l = out_l[i]
+        let r = out_r[i]
+        if lt >= 0.01 {
+            let bl = flush_denorm_fx(s.lo_l.lp(l, lo_c))
+            let br = flush_denorm_fx(s.lo_r.lp(r, lo_c))
+            let pk = std.f32.max(std.f32.abs(bl), std.f32.abs(br))
+            s.env_lo = flush_denorm_fx(s.env_lo + (pk - s.env_lo) * (if pk > s.env_lo { atk } else { rel }))
+            if s.env_lo > thr_lo {
+                let cut = std.f32.clamp((s.env_lo - thr_lo) * 2.8 * lt, 0.0, 0.54)
+                l -= bl * cut
+                r -= br * cut
+            }
+        }
+        if mt >= 0.01 {
+            let ml = s.mid_bp_l.tick(l)
+            let mr = s.mid_bp_r.tick(r)
+            let pk = std.f32.max(std.f32.abs(ml), std.f32.abs(mr))
+            s.env_mid = flush_denorm_fx(s.env_mid + (pk - s.env_mid) * (if pk > s.env_mid { atk } else { rel }))
+            if s.env_mid > thr_mid {
+                let cut = std.f32.clamp((s.env_mid - thr_mid) * 3.0 * mt, 0.0, 0.54)
+                l -= ml * cut
+                r -= mr * cut
+            }
+        }
+        if ht >= 0.01 {
+            let hl = flush_denorm_fx(hi_g * (l - s.hi_x1_l) - hi_k * s.hi_y1_l)
+            let hr = flush_denorm_fx(hi_g * (r - s.hi_x1_r) - hi_k * s.hi_y1_r)
+            s.hi_x1_l = l; s.hi_y1_l = hl
+            s.hi_x1_r = r; s.hi_y1_r = hr
+            let pk = std.f32.max(std.f32.abs(hl), std.f32.abs(hr))
+            s.env_hi = flush_denorm_fx(s.env_hi + (pk - s.env_hi) * (if pk > s.env_hi { atk } else { rel }))
+            if s.env_hi > thr_hi {
+                let cut = std.f32.clamp((s.env_hi - thr_hi) * 3.0 * ht, 0.0, 0.54)
+                l -= hl * cut
+                r -= hr * cut
+            }
+        }
+        out_l[i] = l
+        out_r[i] = r
     }
 }

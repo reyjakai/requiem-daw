@@ -595,7 +595,9 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                     draw_pill(mut v, "pt_flp", "Flip", false, c_emerald(), .ApplyPrTool { kind: .FlipVertical })
                     draw_pill(mut v, "pt_2x", "2x", false, c_crimson(), .ApplyPrTool { kind: .DoubleTime })
                     draw_pill(mut v, "pt_hx", "1/2", false, c_crimson(), .ApplyPrTool { kind: .HalfTime })
-                    draw_pill(mut v, "pt_art", "Art", false, c_amber(), .CycleSelectedArticulation)
+                    let art_btn_lbl = match s.draw_articulation { 1u8 => "Draw:PM", 2u8 => "Draw:X", 3u8 => "Draw:H", _ => "Draw:Norm" }
+                    draw_pill(mut v, "pt_dart", art_btn_lbl, s.draw_articulation > 0u8, c_amber(), .CycleDrawArticulation)
+                    draw_pill(mut v, "pt_art", "SelArt", !s.selected_notes.is_empty(), c_crimson_hi(), .CycleSelectedArticulation)
                     draw_pill(mut v, "pt_e5", "E(5,16)", false, c_crimson_hi(), .StampEuclidean { preset: .Djent5_16 })
                     draw_pill(mut v, "pt_e7", "E(7,16)", false, c_emerald(), .StampEuclidean { preset: .Prog7_16 })
                     draw_pill(mut v, "pt_e3", "E(3,8)", false, c_amber(), .StampEuclidean { preset: .Tresillo3_8 })

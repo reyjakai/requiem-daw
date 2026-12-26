@@ -2418,6 +2418,10 @@ pub struct TrackFxParams {
     pub amp_gate: f32 = 0.12
     pub amp_cab: bool = true
     pub cab_model: u8 = 0u8          // 0=Mesa OS 4x12 V30, 1=Marshall 1960B Greenback, 2=Custom .wav IR
+    pub cab_b_model: u8 = 0u8        // Dual-Cab IR Blender: 0=Off, 1=Mesa V30, 2=Marshall Greenback
+    pub cab_blend: f32 = 0.50        // 0.0=100% Cab A .. 1.0=100% Cab B (equal-power crossfade)
+    pub cab_phase_ms: f32 = 0.0      // 0.0..2.0 ms sub-sample micro-delay phase aligner on Cab B!
+    pub cab_b_invert: bool = false   // Phase polarity flip (Ø) on Cab B!
     pub nam_enabled: bool = false    // Use loaded Neural Amp Modeler (.nam) profile instead of circuit preamp!
     // 1b. CryptBass (Darkglass B7K-style Split-Band Metal Bass Grit: Clean Mono Sub <250Hz + Clanky Grit >250Hz!)
     pub bass_grit_enabled: bool = false
@@ -2477,6 +2481,10 @@ pub struct MasterFxParams {
     pub stereo_width: f32 = 1.0
     pub mono_bass_hz: f32 = 120.0
     pub ceiling_db: f32 = -0.3
+    // 3-Band Master Dynamic Bus Sculptor (<180Hz Sub Tightener, 2.5-5kHz Fizz Tamer, >8kHz VGM Air Limiter)
+    pub dyn_low_tame: f32 = 0.0
+    pub dyn_mid_tame: f32 = 0.0
+    pub dyn_high_tame: f32 = 0.0
     // Mix Sub-Buses (1=Drum Bus, 2=Guitar Bus, 3=VGM/Synth Bus)
     pub drum_bus_glue: f32 = 0.35
     pub drum_bus_vol: f32 = 1.0
@@ -2693,6 +2701,8 @@ pub struct Track {
     pub bus: u8 = 0u8                // 0=Master, 1=Drum Bus, 2=Guitar Bus, 3=VGM/Synth Bus
     pub send_reverb: f32 = 0.0       // 0..1 Shared Hall Reverb Aux Send
     pub send_delay: f32 = 0.0        // 0..1 Shared Ping-Pong Delay Aux Send
+    pub keyswitch_enabled: bool = false // Auto-emit MIDI keyswitches (C0..D#0) from Note.articulation for guitar VSTs!
+    pub alt_pick_humanize: f32 = 0.0    // 0..1 Metal Alternate-Picking Downstroke/Upstroke Micro-Humanizer!
     pub fx: TrackFxParams = TrackFxParams {}
     pub cab_ir_path: Option<str> = Option.None
     pub nam_model_path: Option<str> = Option.None
@@ -4536,6 +4546,9 @@ pub fn encode_project_json(p: Project) -> str {
     w.field_u64("aux_delay_div", p.master_fx.aux_delay_div.to_u64())
     w.field_f32("aux_delay_fb", p.master_fx.aux_delay_fb)
     w.field_f32("ref_gain_db", p.master_fx.ref_gain_db)
+    if p.master_fx.dyn_low_tame > 0.005 { w.field_f32("dyn_low_tame", p.master_fx.dyn_low_tame) }
+    if p.master_fx.dyn_mid_tame > 0.005 { w.field_f32("dyn_mid_tame", p.master_fx.dyn_mid_tame) }
+    if p.master_fx.dyn_high_tame > 0.005 { w.field_f32("dyn_high_tame", p.master_fx.dyn_high_tame) }
     w.end_object()
     w.field_u64("next_id", p.next_id)
 
@@ -4632,6 +4645,8 @@ pub fn encode_project_json(p: Project) -> str {
         if tr.bus > 0u8 { w.field_u64("bus", tr.bus.to_u64()) }
         if tr.send_reverb > 0.001 { w.field_f32("send_reverb", tr.send_reverb) }
         if tr.send_delay > 0.001 { w.field_f32("send_delay", tr.send_delay) }
+        if tr.keyswitch_enabled { w.field_bool("keyswitch_enabled", true) }
+        if tr.alt_pick_humanize > 0.005 { w.field_f32("alt_pick_humanize", tr.alt_pick_humanize) }
 
         w.key("fx")
         w.begin_object()
@@ -4648,6 +4663,10 @@ pub fn encode_project_json(p: Project) -> str {
         w.field_f32("amp_gate", tr.fx.amp_gate)
         w.field_bool("amp_cab", tr.fx.amp_cab)
         w.field_u64("cab_model", tr.fx.cab_model.to_u64())
+        if tr.fx.cab_b_model > 0u8 { w.field_u64("cab_b_model", tr.fx.cab_b_model.to_u64()) }
+        if std.f32.abs(tr.fx.cab_blend - 0.50) > 0.005 { w.field_f32("cab_blend", tr.fx.cab_blend) }
+        if tr.fx.cab_phase_ms > 0.005 { w.field_f32("cab_phase_ms", tr.fx.cab_phase_ms) }
+        if tr.fx.cab_b_invert { w.field_bool("cab_b_invert", true) }
         if tr.fx.nam_enabled { w.field_bool("nam_enabled", true) }
         if tr.fx.bass_grit_enabled {
             w.field_bool("bass_grit_enabled", true)
@@ -4972,6 +4991,9 @@ pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
                 stereo_width: j_f32(mfv, "stereo_width", 1.0),
                 mono_bass_hz: std.f32.clamp(j_f32(mfv, "mono_bass_hz", 120.0), 0.0, 250.0),
                 ceiling_db: j_f32(mfv, "ceiling_db", -0.3),
+                dyn_low_tame: std.f32.clamp(j_f32(mfv, "dyn_low_tame", 0.0), 0.0, 1.0),
+                dyn_mid_tame: std.f32.clamp(j_f32(mfv, "dyn_mid_tame", 0.0), 0.0, 1.0),
+                dyn_high_tame: std.f32.clamp(j_f32(mfv, "dyn_high_tame", 0.0), 0.0, 1.0),
                 drum_bus_glue: j_f32(mfv, "drum_bus_glue", 0.35),
                 drum_bus_vol: j_f32(mfv, "drum_bus_vol", 1.0),
                 drum_bus_mute: j_bool(mfv, "drum_bus_mute", false),
@@ -5107,6 +5129,10 @@ pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
                         amp_gate: j_f32(fv, "amp_gate", 0.12),
                         amp_cab: j_bool(fv, "amp_cab", true),
                         cab_model: std.num.clamp(j_u64(fv, "cab_model", 0u64), 0u64, 2u64).to_u8(),
+                        cab_b_model: std.num.clamp(j_u64(fv, "cab_b_model", 0u64), 0u64, 2u64).to_u8(),
+                        cab_blend: std.f32.clamp(j_f32(fv, "cab_blend", 0.50), 0.0, 1.0),
+                        cab_phase_ms: std.f32.clamp(j_f32(fv, "cab_phase_ms", 0.0), 0.0, 2.0),
+                        cab_b_invert: j_bool(fv, "cab_b_invert", false),
                         nam_enabled: j_bool(fv, "nam_enabled", false),
                         bass_grit_enabled: j_bool(fv, "bass_grit_enabled", false),
                         bass_grit_drive: j_f32(fv, "bass_grit_drive", 0.65),
@@ -5242,6 +5268,8 @@ pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
                     bus: std.num.clamp(j_u64(tv, "bus", 0u64), 0u64, 3u64).to_u8(),
                     send_reverb: std.f32.clamp(j_f32(tv, "send_reverb", 0.0), 0.0, 1.0),
                     send_delay: std.f32.clamp(j_f32(tv, "send_delay", 0.0), 0.0, 1.0),
+                    keyswitch_enabled: j_bool(tv, "keyswitch_enabled", false),
+                    alt_pick_humanize: std.f32.clamp(j_f32(tv, "alt_pick_humanize", 0.0), 0.0, 1.0),
                     fx,
                     cab_ir_path: j_opt_str(tv, "cab_ir_path"),
                     nam_model_path: j_opt_str(tv, "nam_model_path"),

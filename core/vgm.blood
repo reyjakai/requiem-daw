@@ -1,16 +1,98 @@
 namespace requiem_core
 
-// Hardware-accurate Sega Genesis / Mega Drive `.vgm` (v1.70) Binary Exporter!
-// Converts a RequiemDAW Project into a genuine YM2612 (6x 4-Op FM channels) + SN76489 (PSG/Noise drums)
+// Hardware-accurate Sega Genesis / Mega Drive `.vgm` (v1.70) Binary Exporter & DefleMask `.dmp` Importer!
+// Converts a RequiemDAW Project into a genuine YM2612 (FM + Ch6 8-bit PCM DAC Kick/Snare) + SN76489 (PSG Hats)
 // VGM v1.70 stream playable in DefleMask, Furnace, foobar2000/vgmplay, BlastEm, and real Sega Genesis hardware!
 
 @derive(Copy)
 priv struct VgmEvent {
     sample_time: u64
-    kind: u8       // 0 = YM2612 NoteOff, 1 = PSG Drum Off, 2 = YM2612 NoteOn, 3 = PSG Drum On (Offs ALWAYS sort before Ons!)
-    ch: u8         // 0..5 for YM2612, 0..3 for PSG
+    kind: u8       // 0 = YM2612 NoteOff, 1 = PSG Drum Off, 2 = YM2612 NoteOn, 3 = PSG Hat On, 4 = YM2612 Ch6 DAC Drum On
+    ch: u8         // 0..5 for YM2612, 3 for PSG, 6 for DAC
     pitch: u8
     vel: u8
+}
+
+/// Synthesize a punchy 11,025 Hz 8-bit unsigned PCM (0x80-centered) Sega Genesis YM2612 DAC Kick + Snare bank!
+/// Returns `(pcm_bytes, kick_len, snare_offset, snare_len)`.
+priv fn build_genesis_dac_bank() -> (Vec<u8>, u64, u64, u64) {
+    let sr: f32 = 11025.0
+    let kick_len: u64 = 882u64   // ~80 ms punchy Streets of Rage 2 sub-kick
+    let snare_len: u64 = 1102u64 // ~100 ms Thunder Force IV cracking snare
+    let bank: Vec<u8> = Vec.with_capacity(kick_len + snare_len)
+
+    // 1. 8-bit Genesis DAC Kick: rapid 210 Hz -> 48 Hz exponential pitch drop + crisp beater click (cosine-tapered to exact 0x80!)
+    let ph: f32 = 0.0
+    for i in 0..kick_len {
+        let t = i.to_f32() / sr
+        let f = 48.0 + 175.0 * std.f32.exp(-t * 48.0)
+        ph += f * std.f32.TAU / sr
+        let env = std.f32.exp(-t * 24.0)
+        let taper: f32 = if i + 64u64 >= kick_len {
+            let k = (kick_len - 1u64 - i).to_f32() / 64.0
+            0.5 - 0.5 * std.f32.cos(k * std.f32.PI)
+        } else { 1.0 }
+        let click = if i < 28u64 { (1.0 - i.to_f32() / 28.0) * 0.65 } else { 0.0 }
+        let s = std.f32.tanh((std.f32.sin(ph) * 1.45 + click) * env) * taper
+        let u = std.num.clamp(std.f32.round(128.0 + s * 120.0).to_i32(), 4, 252).to_u8()
+        bank.push(u)
+    }
+
+    // 2. 8-bit Genesis DAC Snare: 195 Hz shell punch + deterministic LFSR crack (cosine-tapered to exact 0x80!)
+    let snare_off = bank.len()
+    let sph: f32 = 0.0
+    let rng: u32 = 0x9E3779B9u32
+    for i in 0..snare_len {
+        let t = i.to_f32() / sr
+        let f = 145.0 + 95.0 * std.f32.exp(-t * 36.0)
+        sph += f * std.f32.TAU / sr
+        rng = rng.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+        let nz = (((rng >> 8u32) & 0xFFFFu32).to_f32() / 32767.5) - 1.0
+        let taper: f32 = if i + 64u64 >= snare_len {
+            let k = (snare_len - 1u64 - i).to_f32() / 64.0
+            0.5 - 0.5 * std.f32.cos(k * std.f32.PI)
+        } else { 1.0 }
+        let body = std.f32.sin(sph) * std.f32.exp(-t * 34.0) * 0.95
+        let wire = nz * std.f32.exp(-t * 20.0) * 0.85
+        let s = std.f32.tanh((body + wire) * 1.35) * taper
+        let u = std.num.clamp(std.f32.round(128.0 + s * 120.0).to_i32(), 4, 252).to_u8()
+        bank.push(u)
+    }
+    (move bank, kick_len, snare_off, snare_len)
+}
+
+/// Advance VGM time by `samples`, interleaving 11,025 Hz YM2612 Ch6 DAC stream commands (`0x80..0x8F`) when active!
+priv fn vgm_advance_with_dac(
+    mut d: std.bytes.Bytes,
+    samples: u64,
+    mut dac_pos: u64,
+    dac_end: u64,
+    mut dac_sub: u64,
+) {
+    let rem = samples
+    while rem > 0u64 {
+        if dac_pos < dac_end {
+            // 11,025 Hz = 1 DAC sample every 4 VGM samples (44100 / 4)
+            if dac_sub == 0u64 {
+                let step = std.num.min(rem, 4u64)
+                d.push_byte(0x80u8 + step.to_u8()) // Write PCM byte to YM2612 0x2A + wait `step` samples!
+                dac_pos += 1u64
+                if dac_pos == dac_end {
+                    vgm_write_ym(mut d, 0u8, 0x2Au8, 0x80u8) // Center Ch6 DAC cleanly to 0x80 silence!
+                }
+                rem -= step
+                dac_sub = if step < 4u64 { 4u64 - step } else { 0u64 }
+            } else {
+                let wait = std.num.min(rem, dac_sub)
+                vgm_write_wait(mut d, wait)
+                rem -= wait
+                dac_sub -= wait
+            }
+        } else {
+            vgm_write_wait(mut d, rem)
+            rem = 0u64
+        }
+    }
 }
 
 priv fn vgm_write_ym(mut d: std.bytes.Bytes, ch: u8, reg: u8, val: u8) {
@@ -120,12 +202,57 @@ pub fn export_vgm_bytes(project: Project) -> Vec<u8> {
         0u64
     }
 
-    let data = std.bytes.Bytes.with_capacity(8192u64)
+    let data = std.bytes.Bytes.with_capacity(12288u64)
 
-    // Initialize YM2612 global registers (LFO off, Timer off, DAC off, all 6 channels Key-Off)
+    // Pre-scan whether any unmuted drum track emits Kick/Snare so hat-only tracks don't sacrifice YM2612 Ch6!
+    let any_solo = false
+    for tr in project.tracks { if tr.solo { any_solo = true; break } }
+    let has_dac_drums = false
+    for tr in project.tracks {
+        if tr.mute || (any_solo && !tr.solo) || tr.clips.is_empty() { continue }
+        match tr.instrument {
+            .Sampler { params } => {
+                if params.drum_map_mode {
+                    has_dac_drums = true; break
+                } else if params.sample_path.is_none() {
+                    let is_ks = match params.builtin_drum {
+                        .DanceKick | .Sub808Kick | .AcousticKick | .MetalKick
+                        | .PunchSnare | .ElectroSnare | .Clap909 | .MetalSnare => true
+                        _ => false
+                    }
+                    if is_ks { has_dac_drums = true; break }
+                }
+            }
+            .Vst { params } => { if params.is_drum_kit { has_dac_drums = true; break } }
+            _ => {}
+        }
+    }
+
+    let dac_kick_len: u64 = 0u64
+    let dac_snare_off: u64 = 0u64
+    let dac_snare_len: u64 = 0u64
+    if has_dac_drums {
+        let bank = build_genesis_dac_bank()
+        dac_kick_len = bank.1
+        dac_snare_off = bank.2
+        dac_snare_len = bank.3
+        // VGM v1.70 Data Block: 0x67 0x66 <type=0x00 YM2612 PCM> <u32_le size> <pcm_bytes>
+        data.push_byte(0x67u8)
+        data.push_byte(0x66u8)
+        data.push_byte(0x00u8)
+        data.push_u32_le(bank.0.len().to_u32())
+        for b in bank.0 { data.push_byte(b) }
+    }
+
+    // Initialize YM2612 global registers (LFO off, Timer off, DAC enable on Ch6 when drums present, Key-Off all!)
     vgm_write_ym(mut data, 0u8, 0x22u8, 0x00u8)
     vgm_write_ym(mut data, 0u8, 0x27u8, 0x00u8)
-    vgm_write_ym(mut data, 0u8, 0x2Bu8, 0x00u8)
+    vgm_write_ym(mut data, 0u8, 0x2Bu8, if has_dac_drums { 0x80u8 } else { 0x00u8 })
+    if has_dac_drums {
+        // Enable Ch6 L+R stereo output for 8-bit PCM DAC drums + center sample 0x80!
+        vgm_write_ym(mut data, 5u8, 0xB6u8, 0xC0u8)
+        vgm_write_ym(mut data, 0u8, 0x2Au8, 0x80u8)
+    }
     let ym_ch_codes: [u8] = [0u8, 1u8, 2u8, 4u8, 5u8, 6u8]
     for ci in 0..6u64 { vgm_write_ym(mut data, 0u8, 0x28u8, ym_ch_codes[ci]) }
     // Silence all 4 SN76489 PSG channels initially
@@ -134,12 +261,11 @@ pub fn export_vgm_bytes(project: Project) -> Vec<u8> {
     vgm_write_psg(mut data, 0xDFu8)
     vgm_write_psg(mut data, 0xFFu8)
 
-    // Assign up to 6 active melodic tracks -> YM2612 channels 0..5, drum tracks -> SN76489 PSG percussion!
+    // Assign melodic tracks -> YM2612 channels (0..4 when Ch6 is PCM DAC, else 0..5); Kick/Snare -> Ch6 DAC; Hats -> SN76489!
+    let max_ym_ch: u8 = if has_dac_drums { 5u8 } else { 6u8 }
     let events: Vec<VgmEvent> = []
     let ch_algo = Vec.filled(6u64, 2u8)
     let next_ym_ch: u8 = 0u8
-    let any_solo = false
-    for tr in project.tracks { if tr.solo { any_solo = true; break } }
 
     for ti in 0..project.tracks.len() {
         let tr = project.tracks[ti]
@@ -167,7 +293,7 @@ pub fn export_vgm_bytes(project: Project) -> Vec<u8> {
             }
             _ => {}
         }
-        let ym_ch: Option<u8> = if !is_drum && next_ym_ch < 6u8 {
+        let ym_ch: Option<u8> = if !is_drum && next_ym_ch < max_ym_ch {
             let assigned = next_ym_ch
             next_ym_ch += 1u8
             let sp = match tr.instrument {
@@ -199,9 +325,15 @@ pub fn export_vgm_bytes(project: Project) -> Vec<u8> {
                         let v8 = std.num.clamp(std.f32.round(n.velocity * 127.0).to_u64(), 1u64, 127u64).to_u8()
                         if is_drum {
                             let dp = if fixed_drum_pitch is .Some(fp) { fp } else { n.pitch }
-                            let psg_end = std.num.min(s0 + 3200u64, total_samples)
-                            events.push(VgmEvent { sample_time: s0, kind: 3u8, ch: 3u8, pitch: dp, vel: v8 })
-                            events.push(VgmEvent { sample_time: psg_end, kind: 1u8, ch: 3u8, pitch: dp, vel: 0u8 })
+                            if has_dac_drums && (dp <= 37u8 || dp == 38u8 || dp == 40u8) {
+                                // Kick / Snare -> 8-Bit YM2612 Ch6 PCM DAC Stream!
+                                events.push(VgmEvent { sample_time: s0, kind: 4u8, ch: 6u8, pitch: dp, vel: v8 })
+                            } else {
+                                // Hats / Crash / Ride -> SN76489 Metallic White Noise!
+                                let psg_end = std.num.min(s0 + 2400u64, total_samples)
+                                events.push(VgmEvent { sample_time: s0, kind: 3u8, ch: 3u8, pitch: dp, vel: v8 })
+                                events.push(VgmEvent { sample_time: psg_end, kind: 1u8, ch: 3u8, pitch: dp, vel: 0u8 })
+                            }
                         } else if ym_ch is .Some(ych) {
                             events.push(VgmEvent { sample_time: s0, kind: 2u8, ch: ych, pitch: n.pitch, vel: v8 })
                             events.push(VgmEvent { sample_time: std.num.min(s1, total_samples), kind: 0u8, ch: ych, pitch: n.pitch, vel: 0u8 })
@@ -213,7 +345,7 @@ pub fn export_vgm_bytes(project: Project) -> Vec<u8> {
         }
     }
 
-    // Chronological sort (YM Off [0] & PSG Off [1] ALWAYS sort BEFORE YM On [2] & PSG On [3]!)
+    // Chronological sort (YM Off [0] & PSG Off [1] ALWAYS sort BEFORE YM On [2], PSG On [3], DAC On [4]!)
     events.sort_by { (a: VgmEvent, b: VgmEvent) -> Ordering =>
         if a.sample_time < b.sample_time { .Less }
         else if a.sample_time > b.sample_time { .Greater }
@@ -222,23 +354,31 @@ pub fn export_vgm_bytes(project: Project) -> Vec<u8> {
         else { .Equal }
     }
 
-    // Stream sorted events with exact wait opcodes + record loop byte offset (only when do_loop!)
+    // Stream sorted events with exact wait + 11,025 Hz DAC interleaving + record loop byte offset!
     let cur_sample: u64 = 0u64
     let loop_byte_pos: Option<u64> = if do_loop && loop_start_s == 0u64 { .Some(data.len()) } else { .None }
     let active_pitch = Vec.filled(6u64, 255u8)
     let psg_active_gates: u64 = 0u64
+    let dac_pos: u64 = 0u64
+    let dac_end: u64 = 0u64
+    let dac_sub: u64 = 0u64
 
     for ev in events {
         if ev.sample_time > total_samples { break }
         if do_loop && loop_byte_pos.is_none() && ev.sample_time >= loop_start_s {
             if loop_start_s > cur_sample {
-                vgm_write_wait(mut data, loop_start_s - cur_sample)
+                vgm_advance_with_dac(mut data, loop_start_s - cur_sample, mut dac_pos, dac_end, mut dac_sub)
                 cur_sample = loop_start_s
             }
             loop_byte_pos = .Some(data.len())
+            if has_dac_drums && dac_pos < dac_end {
+                // Re-anchor PCM data bank pointer at loop start so loop iteration 2+ never reads stale end-of-song offsets!
+                data.push_byte(0xE0u8)
+                data.push_u32_le(dac_pos.to_u32())
+            }
         }
         if ev.sample_time > cur_sample {
-            vgm_write_wait(mut data, ev.sample_time - cur_sample)
+            vgm_advance_with_dac(mut data, ev.sample_time - cur_sample, mut dac_pos, dac_end, mut dac_sub)
             cur_sample = ev.sample_time
         }
         if ev.kind == 2u8 && ev.ch < 6u8 {
@@ -270,8 +410,18 @@ pub fn export_vgm_bytes(project: Project) -> Vec<u8> {
                 vgm_write_ym(mut data, 0u8, 0x28u8, ym_ch_codes[ev.ch.to_u64()])
                 active_pitch[ev.ch.to_u64()] = 255u8
             }
+        } else if ev.kind == 4u8 && has_dac_drums {
+            // Trigger 8-bit PCM DAC Kick or Snare via VGM opcode 0xE0 <u32_le bank_offset>!
+            let is_kick = ev.pitch <= 37u8
+            let off = if is_kick { 0u64 } else { dac_snare_off }
+            let len = if is_kick { dac_kick_len } else { dac_snare_len }
+            data.push_byte(0xE0u8)
+            data.push_u32_le(off.to_u32())
+            dac_pos = off
+            dac_end = off + len
+            dac_sub = 0u64
         } else if ev.kind == 3u8 {
-            // SN76489 PSG percussion: Kick = low periodic noise (0xE2), Snare = mid white noise (0xE5), Hat = fast white noise (0xE4)
+            // SN76489 PSG percussion (crisp metallic Hi-Hats / Crash / Ride)!
             let nctrl: u8 = if ev.pitch <= 37u8 { 0xE2u8 } else if ev.pitch == 38u8 || ev.pitch == 40u8 { 0xE5u8 } else { 0xE4u8 }
             let pattn = std.num.clamp(12u64 - (ev.vel.to_u64() * 10u64) / 127u64, 1u64, 14u64).to_u8()
             vgm_write_psg(mut data, nctrl)
@@ -288,13 +438,17 @@ pub fn export_vgm_bytes(project: Project) -> Vec<u8> {
     // Ensure loop point is always stamped even if no events occur at/after loop_start_s!
     if do_loop && loop_byte_pos.is_none() && loop_start_s <= total_samples {
         if loop_start_s > cur_sample {
-            vgm_write_wait(mut data, loop_start_s - cur_sample)
+            vgm_advance_with_dac(mut data, loop_start_s - cur_sample, mut dac_pos, dac_end, mut dac_sub)
             cur_sample = loop_start_s
         }
         loop_byte_pos = .Some(data.len())
+        if has_dac_drums && dac_pos < dac_end {
+            data.push_byte(0xE0u8)
+            data.push_u32_le(dac_pos.to_u32())
+        }
     }
     if total_samples > cur_sample {
-        vgm_write_wait(mut data, total_samples - cur_sample)
+        vgm_advance_with_dac(mut data, total_samples - cur_sample, mut dac_pos, dac_end, mut dac_sub)
     }
     data.push_byte(0x66u8) // End of VGM sound data!
 
@@ -329,4 +483,97 @@ pub fn export_vgm_bytes(project: Project) -> Vec<u8> {
     for _ in 0x38u64..256u64 { out.push_byte(0u8) }
     for b in payload { out.push_byte(b) }
     std.bytes.Bytes.into_vec(move out)
+}
+
+/// Pure-Blood DefleMask `.dmp` (v9 / v10 / v11) Sega Genesis YM2612 4-Op FM Patch Importer!
+/// Parses Algorithm, Feedback, and all 4 FM Operators (`MULT, TL, AR, DR, SL, RR, DT`) directly into RequiemSynth!
+pub fn parse_dmp_fm_patch(bytes: [u8], patch_name: str) -> Option<SynthParams> {
+    if bytes.len() < 50u64 { return .None }
+    let ver = bytes[0u64]
+    let pos: u64 = 1u64
+    if ver == 0x0Bu8 {
+        if bytes.len() < 51u64 { return .None }
+        let sys = bytes[1u64]
+        let mode = bytes[2u64]
+        // Validate 4-op FM system (Genesis=0x02, Arcade/YM2151=0x08, NeoGeo=0x09) and FM mode == 1!
+        let valid_sys = sys == 0x02u8 || sys == 0x08u8 || sys == 0x09u8
+        if !valid_sys || mode != 1u8 { return .None }
+        pos = 3u64
+    } else if ver == 0x0Au8 {
+        let mode = bytes[1u64]
+        if mode != 1u8 { return .None }
+        pos = 2u64
+    } else if ver == 0x09u8 {
+        // DefleMask v9 has TOTAL_OPERATORS byte at offset 2 (1 = 4-op FM, 0 = 2-op)!
+        if bytes.len() < 51u64 { return .None }
+        let mode = bytes[1u64]
+        let total_ops = bytes[2u64]
+        if mode != 1u8 || total_ops != 1u8 { return .None }
+        pos = 3u64
+    } else {
+        return .None
+    }
+    if pos + 48u64 > bytes.len() { return .None }
+    let _fms = bytes[pos]
+    let fb = bytes[pos + 1u64] & 0x07u8
+    let alg = bytes[pos + 2u64] & 0x07u8
+    let _ams = bytes[pos + 3u64]
+    let op_base = pos + 4u64
+
+    // DefleMask operator order: Op1 (0), Op3 (1), Op2 (2), Op4 (3); each operator is 11 bytes:
+    // [0]=MULT, [1]=TL, [2]=AR, [3]=DR, [4]=SL, [5]=RR, [6]=AM, [7]=RS, [8]=DT, [9]=D2R, [10]=SSG
+    let op1_mult = bytes[op_base + 0u64] & 0x0Fu8
+    let op1_tl   = bytes[op_base + 1u64] & 0x7Fu8
+    let op3_tl   = bytes[op_base + 11u64 + 1u64] & 0x7Fu8
+    let op2_tl   = bytes[op_base + 22u64 + 1u64] & 0x7Fu8
+    let op4_base = op_base + 33u64
+    let op4_ar   = bytes[op4_base + 2u64] & 0x1Fu8
+    let op4_dr   = bytes[op4_base + 3u64] & 0x1Fu8
+    let op4_sl   = bytes[op4_base + 4u64] & 0x0Fu8
+    let op4_rr   = bytes[op4_base + 5u64] & 0x0Fu8
+    let op1_dt   = bytes[op_base + 8u64] & 0x07u8
+
+    // Map YM2612 8 algorithms -> RequiemSynth 4-Op FM core (0=DX Dual, 1=4-Op Serial, 2=Genesis Dual-Pair, 3=3-Mod->Car)
+    let fm_algo: u8 = match alg {
+        0u8 | 1u8 => 1u8
+        4u8 => 2u8
+        5u8 | 6u8 | 7u8 => 3u8
+        _ => 0u8
+    }
+    let fm_ratio = if op1_mult == 0u8 { 0.5 } else { std.f32.clamp(op1_mult.to_f32(), 0.5, 8.0) }
+    // Compute modulation depth strictly over modulator operators for YM2612 algorithm `alg` (never average carriers!)
+    let fm_amount: f32 = if alg == 7u8 {
+        0.18 // Algo 7 = 4 parallel additive carriers, zero FM modulation
+    } else {
+        let avg_mod_tl: f32 = if alg <= 3u8 {
+            op1_tl.to_f32() * 0.45 + op2_tl.to_f32() * 0.28 + op3_tl.to_f32() * 0.27
+        } else if alg == 4u8 {
+            op1_tl.to_f32() * 0.55 + op3_tl.to_f32() * 0.45 // Algo 4: Op1 & Op3 are modulators; Op2 & Op4 are carriers
+        } else {
+            op1_tl.to_f32() // Algo 5 & 6: Op1 is the modulator
+        }
+        std.f32.clamp(1.0 - (avg_mod_tl / 64.0), 0.18, 0.96)
+    }
+    let fm_feedback = std.f32.clamp(fb.to_f32() / 7.0, 0.0, 1.0)
+    let attack = std.f32.clamp((31.0 - op4_ar.to_f32()) * 0.012, 0.002, 0.45)
+    let decay = std.f32.clamp(0.05 + (31.0 - op4_dr.to_f32()) * 0.032, 0.05, 1.2)
+    let sustain = std.f32.clamp(1.0 - (op4_sl.to_f32() / 15.0), 0.05, 1.0)
+    let release = std.f32.clamp(0.03 + (15.0 - op4_rr.to_f32()) * 0.045, 0.03, 0.85)
+    let detune = if op1_dt > 0u8 { 6.0 + (op1_dt & 0x03u8).to_f32() * 4.5 } else { 4.0 }
+
+    let sp = SynthParams.preset_sovereign_16bit_lead()
+    sp.preset_name = if patch_name.is_empty() { "DMP Genesis FM" } else { patch_name.clone() }
+    sp.fm_algo = fm_algo
+    sp.fm_amount = fm_amount
+    sp.fm_ratio = fm_ratio
+    sp.fm_feedback = fm_feedback
+    sp.attack = attack
+    sp.decay = decay
+    sp.sustain = sustain
+    sp.release = release
+    sp.unison_voices = 2u8
+    sp.unison_detune = detune
+    sp.filter_cutoff = std.f32.clamp(3800.0 + fm_amount * 7200.0, 2800.0, 12500.0)
+    sp.drive = std.f32.clamp(0.15 + fm_feedback * 0.35, 0.12, 0.55)
+    .Some(move sp)
 }

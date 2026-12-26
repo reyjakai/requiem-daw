@@ -101,6 +101,9 @@ pub enum MasterParamId {
     HighDb
     StereoWidth
     CeilingDb
+    DynLowTame
+    DynMidTame
+    DynHighTame
     DrumBusGlue
     DrumBusVol
     DrumBusLowDb
@@ -259,6 +262,9 @@ pub enum FxParamId {
     AmpMid
     AmpTreble
     AmpGate
+    CabBlend
+    CabPhaseMs
+    AltPickHumanize
     BassGritDrive
     BassGritBlend
     BassGritTone
@@ -294,6 +300,9 @@ pub enum FxToggleId {
     AmpBoost
     AmpCab
     CabModelCycle
+    CabBModelCycle
+    CabBInvert
+    KeyswitchToggle
     NamToggle
     BassGrit
     Crush
@@ -438,7 +447,9 @@ pub enum Msg {
     TabClickNote { beat: f64, pitch: u8 }
     TabEraseNote { beat: f64, string_idx: u64 }
     CycleSelectedArticulation
+    CycleDrawArticulation
     CyclePropsArticulation
+    ImportDmpPatchDialog
     StampEuclidean { preset: requiem_core.EuclideanPreset }
     ToggleShortcutsModal
     ResetTruePeakHold
@@ -678,6 +689,7 @@ pub struct DawState {
 
     // Piano Roll state
     pub piano_tool: PianoTool = PianoTool.Draw
+    pub draw_articulation: u8 = 0u8
     pub snap_div: u64 = 16u64
     pub vel_dragging: bool = false
     pub vel_ramp_active: bool = false
@@ -2544,9 +2556,22 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                         next_art = na
                     }
                 }
+                s.draw_articulation = next_art
                 s.status_msg = "Articulation -> ${requiem_core.note_articulation_label(next_art)}"
             } else {
-                s.status_msg = "Select one or more notes first to cycle Articulation (Normal / Palm Mute / Dead / Harmonic)"
+                s.draw_articulation = (s.draw_articulation + 1u8) % 4u8
+                s.status_msg = "Draw Articulation -> ${requiem_core.note_articulation_label(s.draw_articulation)} (new notes & Tab clicks)"
+            }
+        }
+        .CycleDrawArticulation => {
+            s.draw_articulation = (s.draw_articulation + 1u8) % 4u8
+            s.status_msg = "Draw Articulation -> ${requiem_core.note_articulation_label(s.draw_articulation)}"
+        }
+        .ImportDmpPatchDialog => {
+            if s.selected_track < s.core.project.tracks.len() {
+                if requiem_native.open_file_dialog(17) is .Some(path) {
+                    s.load_dmp_patch_onto_selected(path)
+                }
             }
         }
         .CyclePropsArticulation => {
@@ -2604,6 +2629,7 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                     start_beat: sb,
                     duration_beats: std.f64.max(step, 0.25),
                     velocity: 0.90,
+                    articulation: s.draw_articulation,
                 })
                 let tid = s.core.project.tracks[s.selected_track].id
                 if s.audition_pitch is .Some(old_p) {
@@ -3211,6 +3237,25 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                         let lbl = if next_m == 0u8 { "Mesa OS 4x12 V30" } else if next_m == 1u8 { "Marshall 1960B Greenback" } else { "Custom .wav Cab IR" }
                         s.status_msg = "Cabinet IR: ${lbl}"
                     }
+                    .CabBModelCycle => {
+                        let nb = (s.core.project.tracks[s.selected_track].fx.cab_b_model + 1u8) % 3u8
+                        s.core.project.tracks[s.selected_track].fx.cab_b_model = nb
+                        let lbl = match nb { 1u8 => "Mesa V30", 2u8 => "Marshall Greenback", _ => "OFF (Single Cab)" }
+                        s.status_msg = "Dual-Cab IR B: ${lbl}"
+                    }
+                    .CabBInvert => {
+                        s.core.project.tracks[s.selected_track].fx.cab_b_invert = !s.core.project.tracks[s.selected_track].fx.cab_b_invert
+                        s.status_msg = if s.core.project.tracks[s.selected_track].fx.cab_b_invert { "Cab B Polarity: INVERTED (Ø)" } else { "Cab B Polarity: Normal" }
+                    }
+                    .KeyswitchToggle => {
+                        s.core.project.tracks[s.selected_track].keyswitch_enabled = !s.core.project.tracks[s.selected_track].keyswitch_enabled
+                        s.core.release_all_seq_notes()
+                        s.status_msg = if s.core.project.tracks[s.selected_track].keyswitch_enabled {
+                            "Guitar VST Keyswitches ON (C0=Norm, C#0=PM, D0=Dead, D#0=Harm)"
+                        } else {
+                            "Guitar VST Keyswitches OFF"
+                        }
+                    }
                     .NamToggle => {
                         let tid = s.core.project.tracks[s.selected_track].id
                         if s.core.track_nam_handle(tid) > 0 {
@@ -3250,6 +3295,8 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                         }
                     }
                 }
+                s.project_dirty = true
+                s.autosave_dirty = true
             }
         }
         .LoadCabIrDialog => {
@@ -3262,6 +3309,8 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                         s.core.project.tracks[s.selected_track].cab_ir_path = .Some(path.clone())
                         s.core.project.tracks[s.selected_track].fx.amp_cab = true
                         s.core.project.tracks[s.selected_track].fx.cab_model = 2u8
+                        s.project_dirty = true
+                        s.autosave_dirty = true
                         s.status_msg = "Loaded Cabinet IR: ${requiem_core.file_basename(path)}"
                     } else {
                         s.status_msg = "Failed to decode WAV Cabinet IR"
@@ -3279,6 +3328,8 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                         s.core.project.tracks[s.selected_track].nam_model_path = .Some(path.clone())
                         s.core.project.tracks[s.selected_track].fx.nam_enabled = true
                         s.core.project.tracks[s.selected_track].fx.amp_enabled = true
+                        s.project_dirty = true
+                        s.autosave_dirty = true
                         s.status_msg = "Loaded Neural Amp (.nam): ${requiem_core.file_basename(path)}"
                     } else {
                         s.status_msg = "Failed to load .nam model (WaveNet/LSTM supported)"
@@ -3341,6 +3392,9 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                     .AmpMid => s.core.project.tracks[s.selected_track].fx.amp_mid = v * 2.0 - 1.0
                     .AmpTreble => s.core.project.tracks[s.selected_track].fx.amp_treble = v * 2.0 - 1.0
                     .AmpGate => s.core.project.tracks[s.selected_track].fx.amp_gate = v
+                    .CabBlend => s.core.project.tracks[s.selected_track].fx.cab_blend = v
+                    .CabPhaseMs => s.core.project.tracks[s.selected_track].fx.cab_phase_ms = v * 2.0
+                    .AltPickHumanize => s.core.project.tracks[s.selected_track].alt_pick_humanize = v
                     .BassGritDrive => s.core.project.tracks[s.selected_track].fx.bass_grit_drive = v
                     .BassGritBlend => s.core.project.tracks[s.selected_track].fx.bass_grit_blend = v
                     .BassGritTone => s.core.project.tracks[s.selected_track].fx.bass_grit_tone = v
@@ -3367,6 +3421,8 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                     .SendReverb => s.core.project.tracks[s.selected_track].send_reverb = v
                     .SendDelay => s.core.project.tracks[s.selected_track].send_delay = v
                 }
+                s.project_dirty = true
+                s.autosave_dirty = true
             }
         }
         .SetEqMidPoint { freq_norm, gain_norm } => {
@@ -3375,10 +3431,13 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 let db = std.f32.clamp((std.f32.clamp(gain_norm, 0.0, 1.0) - 0.5) * 24.0, -12.0, 12.0)
                 s.core.project.tracks[s.selected_track].fx.eq_mid_freq = hz
                 s.core.project.tracks[s.selected_track].fx.eq_mid_db = db
+                s.project_dirty = true
+                s.autosave_dirty = true
             }
         }
         .ApplyFxPreset { kind } => {
             if s.selected_track < s.core.project.tracks.len() {
+                s.push_undo()
                 match kind {
                     .MetalRhythm => s.core.project.tracks[s.selected_track].fx = requiem_core.TrackFxParams { amp_enabled: true, amp_gain: 0.80, amp_bass: 0.22, amp_mid: -0.30, amp_treble: 0.36, amp_gate: 0.14, amp_cab: true, eq_hpf_hz: 90.0, eq_high_db: 1.5, eq_lpf_hz: 11500.0, double_track: 0.65 }
                     .LeadShred => s.core.project.tracks[s.selected_track].fx = requiem_core.TrackFxParams { amp_enabled: true, amp_gain: 0.72, amp_bass: 0.05, amp_mid: 0.25, amp_treble: 0.35, amp_gate: 0.08, amp_cab: true, cab_model: 1u8, eq_hpf_hz: 110.0, eq_mid_freq: 1600.0, eq_mid_db: 2.5, delay_mix: 0.28, delay_div: 1u8, delay_feedback: 0.42, reverb_mix: 0.22, reverb_size: 0.78 }
@@ -3430,6 +3489,9 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 .HighDb => s.core.project.master_fx.high_db = v * 12.0 - 6.0
                 .StereoWidth => s.core.project.master_fx.stereo_width = v * 1.6
                 .CeilingDb => s.core.project.master_fx.ceiling_db = -3.0 + v * 2.9
+                .DynLowTame => s.core.project.master_fx.dyn_low_tame = v
+                .DynMidTame => s.core.project.master_fx.dyn_mid_tame = v
+                .DynHighTame => s.core.project.master_fx.dyn_high_tame = v
                 .DrumBusGlue => s.core.project.master_fx.drum_bus_glue = v
                 .DrumBusVol => s.core.project.master_fx.drum_bus_vol = v * 1.5
                 .DrumBusLowDb => s.core.project.master_fx.drum_bus_low_db = v * 12.0 - 6.0
@@ -3462,6 +3524,9 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                     s.core.project.master_fx.high_db = 1.5
                     s.core.project.master_fx.stereo_width = 1.18
                     s.core.project.master_fx.ceiling_db = -0.2
+                    s.core.project.master_fx.dyn_low_tame = 0.35
+                    s.core.project.master_fx.dyn_mid_tame = 0.30
+                    s.core.project.master_fx.dyn_high_tame = 0.20
                 }
                 .VgmArcade => {
                     s.core.project.master_fx.glue_comp = 0.38
@@ -3469,6 +3534,9 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                     s.core.project.master_fx.high_db = 2.2
                     s.core.project.master_fx.stereo_width = 1.25
                     s.core.project.master_fx.ceiling_db = -0.3
+                    s.core.project.master_fx.dyn_low_tame = 0.20
+                    s.core.project.master_fx.dyn_mid_tame = 0.15
+                    s.core.project.master_fx.dyn_high_tame = 0.35
                 }
                 .CleanFlat => {
                     s.core.project.master_fx.glue_comp = 0.0
@@ -3476,6 +3544,9 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                     s.core.project.master_fx.high_db = 0.0
                     s.core.project.master_fx.stereo_width = 1.0
                     s.core.project.master_fx.ceiling_db = -0.3
+                    s.core.project.master_fx.dyn_low_tame = 0.0
+                    s.core.project.master_fx.dyn_mid_tame = 0.0
+                    s.core.project.master_fx.dyn_high_tame = 0.0
                 }
             }
             s.status_msg = "Applied Master Bus mastering preset (Sub-Bus settings preserved)"
@@ -4867,6 +4938,7 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                                 duration_beats: dur,
                                 velocity: 0.88,
                                 slide: s.draw_slide_mode,
+                                articulation: s.draw_articulation,
                             })
                             s.selected_notes.push(nid)
                         }
@@ -5753,9 +5825,31 @@ priv fn DawState.load_harmor_fst_onto_selected(mut s: DawState, path: str) needs
     }
 }
 
+priv fn DawState.load_dmp_patch_onto_selected(mut s: DawState, path: str) needs { std.sys.Fs } {
+    if s.selected_track >= s.core.project.tracks.len() { return }
+    let bytes_res = try std.sys.Fs.read(path)
+    if bytes_res is .Ok(raw) {
+        let pname = requiem_core.file_basename(path)
+        if requiem_core.parse_dmp_fm_patch(raw.view_of(), pname) is .Some(sp) {
+            s.push_undo()
+            s.core.project.tracks[s.selected_track].instrument = .Synth { params: move sp }
+            if s.selected_track < s.track_states.len() { s.track_states[s.selected_track] = .Ready }
+            s.status_msg = "Imported DefleMask Genesis FM Patch: ${pname}!"
+        } else {
+            s.status_msg = "Not a valid DefleMask v9-v11 4-Op FM (.dmp) patch"
+        }
+    } else {
+        s.status_msg = "Failed to read .dmp file"
+    }
+}
+
 priv fn DawState.load_any_path(mut s: DawState, path: str) needs { std.sys.Fs, requiem_core.VstHost, requiem_core.NamHost } {
     if path.ends_with(".fst") || path.ends_with(".FST") {
         s.load_harmor_fst_onto_selected(path)
+        return
+    }
+    if path.ends_with(".dmp") || path.ends_with(".DMP") {
+        s.load_dmp_patch_onto_selected(path)
         return
     }
     if path.ends_with(".flp") || path.ends_with(".FLP") {

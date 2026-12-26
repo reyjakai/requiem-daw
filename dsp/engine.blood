@@ -28,6 +28,9 @@ priv struct TrackSlot {
     last_auto_mw: i32 = 0
     nam_gate_det: f32 = 0.0
     nam_gate_env: f32 = 0.0
+    last_note_beat: f64 = -10.0
+    alt_pick_upstroke: bool = false
+    last_keyswitch_art: u8 = 255u8
 }
 
 priv fn TrackSlot.new(track_id: u64, sample_rate: f32) -> TrackSlot {
@@ -115,6 +118,7 @@ pub struct RenderCore {
     // O(1) Monotonic-Deque 4ms Zero-Clipping 12-Tap Kaiser-Sinc True-Peak Lookahead Master Limiter!
     m_side_lp1: f32 = 0.0
     m_side_lp2: f32 = 0.0
+    master_dyn: MasterDynSculptor = MasterDynSculptor {}
     lim_buf_l: Vec<f32>
     lim_buf_r: Vec<f32>
     lim_dq_val: Vec<f32>
@@ -301,6 +305,7 @@ pub fn RenderCore.clear_slots_for_project(mut c: RenderCore) needs { requiem_cor
     c.aux_tail_blocks = 0u64
     c.m_comp_env = 0.0; c.m_lo_l = 0.0; c.m_lo_r = 0.0; c.m_hi_l = 0.0; c.m_hi_r = 0.0
     c.m_side_lp1 = 0.0; c.m_side_lp2 = 0.0
+    c.master_dyn.reset()
     for x in mut c.lim_buf_l { x = 0.0 }
     for x in mut c.lim_buf_r { x = 0.0 }
     c.lim_dq_head = 0u64; c.lim_dq_tail = 0u64; c.lim_sample_ctr = 0u64
@@ -1110,7 +1115,13 @@ pub fn RenderCore.release_all_seq_notes(mut c: RenderCore) needs { requiem_core.
                     requiem_core.VstHost.vst_midi(vh, 0xB0u32, 1u32, 0u32)
                     c.slots[si].last_auto_mw = 0
                 }
+                if c.slots[si].last_keyswitch_art < 4u8 {
+                    requiem_core.VstHost.vst_note_off(vh, 24u8 + c.slots[si].last_keyswitch_art)
+                }
             }
+            c.slots[si].last_keyswitch_art = 255u8
+            c.slots[si].last_note_beat = -10.0
+            c.slots[si].alt_pick_upstroke = false
         }
     }
 }
@@ -1132,6 +1143,9 @@ pub fn RenderCore.panic(mut c: RenderCore) needs { requiem_core.VstHost, requiem
         }
         sl.last_auto_pb = 8192
         sl.last_auto_mw = 0
+        sl.last_note_beat = -10.0
+        sl.alt_pick_upstroke = false
+        sl.last_keyswitch_art = 255u8
         sl.synth.panic()
         sl.sampler.panic()
         sl.kit.panic()
@@ -1142,6 +1156,7 @@ pub fn RenderCore.panic(mut c: RenderCore) needs { requiem_core.VstHost, requiem
     c.aux_tail_blocks = 0u64
     c.m_comp_env = 0.0; c.m_lo_l = 0.0; c.m_lo_r = 0.0; c.m_hi_l = 0.0; c.m_hi_r = 0.0
     c.m_side_lp1 = 0.0; c.m_side_lp2 = 0.0
+    c.master_dyn.reset()
     c.master_lim_gr_db = 0.0
     c.met_env = 0.0; c.met_phase = 0.0; c.last_click_step = -1
     c.count_in_beats_left = 0.0
@@ -1167,6 +1182,47 @@ pub fn RenderCore.seek_beat(mut c: RenderCore, beat: f64) needs { requiem_core.V
     c.playhead_beat = std.f64.max(beat, 0.0)
     c.last_click_step = -1
     c.count_in_beats_left = 0.0
+}
+
+/// Alternate-Picking Metal Chug Micro-Humanizer: tempo-aware seconds window (35ms..220ms) alternates
+/// Downstroke (full) / Upstroke (subtle velocity & pick angle) on rapid metal chugs/tremolo picking,
+/// while keeping strummed chords (<= 35ms) matched on the same stroke and resetting to Downstroke after pauses!
+priv fn apply_alt_pick(mut sl: TrackSlot, abs_beat: f64, bpm: f64, hum_in: f32, vel: f32, fine_p: f32) -> (f32, f32) {
+    let hum = std.f32.clamp(hum_in, 0.0, 1.0)
+    if hum < 0.01 { return (vel, fine_p) }
+    let dt_sec = (abs_beat - sl.last_note_beat) * (60.0 / std.f64.max(bpm, 30.0))
+    if dt_sec > 0.035 && dt_sec <= 0.22 {
+        sl.alt_pick_upstroke = !sl.alt_pick_upstroke
+        sl.last_note_beat = abs_beat
+    } else if dt_sec > 0.22 || dt_sec < -0.02 {
+        sl.alt_pick_upstroke = false
+        sl.last_note_beat = abs_beat
+    }
+    if sl.alt_pick_upstroke {
+        (std.f32.clamp(vel * (1.0 - 0.11 * hum), 0.10, 1.0), fine_p + 0.045 * hum)
+    } else {
+        (vel, fine_p)
+    }
+}
+
+/// Hold-aware MIDI Keyswitch Mapper (`C0=24 Normal, C#0=25 PalmMute, D0=26 Dead, D#0=27 PinchHarmonic`):
+/// Releases previous keyswitch and holds the new keyswitch so BOTH latching AND momentary (Shreddage/Kontakt) VSTs respond!
+priv fn maybe_send_vst_keyswitch(mut sl: TrackSlot, vh: i32, ks_enabled: bool, art: u8) needs { requiem_core.VstHost } {
+    if vh <= 0 { return }
+    if !ks_enabled {
+        if sl.last_keyswitch_art < 4u8 {
+            requiem_core.VstHost.vst_note_off(vh, 24u8 + sl.last_keyswitch_art)
+            sl.last_keyswitch_art = 255u8
+        }
+        return
+    }
+    let a = art % 4u8
+    if sl.last_keyswitch_art == a { return }
+    if sl.last_keyswitch_art < 4u8 {
+        requiem_core.VstHost.vst_note_off(vh, 24u8 + sl.last_keyswitch_art)
+    }
+    requiem_core.VstHost.vst_note_on(vh, 24u8 + a, 0.90)
+    sl.last_keyswitch_art = a
 }
 
 pub fn RenderCore.start_count_in_bar(mut c: RenderCore) {
@@ -1426,17 +1482,22 @@ priv fn RenderCore.render_subblock(
                         if abs_s >= b0 && abs_s < b1 && abs_s < pat_len - 0.000001 {
                             let dur = std.f64.min(note.duration_beats, pat_len - abs_s)
                             let abs_e = abs_s + std.f64.max(dur, 0.03)
+                            let ap = apply_alt_pick(mut c.slots[si], abs_s, c.project.bpm_at(abs_s), c.project.tracks[ti].alt_pick_humanize, note.velocity, note.fine_pitch)
+                            let eff_v = ap.0
+                            let eff_fp = ap.1
+                            let ks_on = c.project.tracks[ti].keyswitch_enabled
                             match c.project.tracks[ti].instrument {
-                                .Synth { params } => c.slots[si].synth.note_on_art(note.pitch, note.velocity, note.fine_pitch, note.pan, note.articulation, params)
-                                .Sampler { params } => c.slots[si].sampler.note_on(note.pitch, note.velocity, params)
+                                .Synth { params } => c.slots[si].synth.note_on_art(note.pitch, eff_v, eff_fp, note.pan, note.articulation, params)
+                                .Sampler { params } => c.slots[si].sampler.note_on(note.pitch, eff_v, params)
                                 .Vst { .. } => {
                                     let vh = c.slots[si].vst_handle
                                     if c.slots[si].kit.has_kit() {
-                                        c.slots[si].kit.note_on(note.pitch, note.velocity)
+                                        c.slots[si].kit.note_on(note.pitch, eff_v)
                                     } else if vh > 0 && requiem_core.VstHost.vst_status(vh) == 2 {
-                                        requiem_core.VstHost.vst_note_on(vh, note.pitch, note.velocity)
+                                        maybe_send_vst_keyswitch(mut c.slots[si], vh, ks_on, note.articulation)
+                                        requiem_core.VstHost.vst_note_on(vh, note.pitch, eff_v)
                                     } else {
-                                        c.slots[si].synth.note_on_art(note.pitch, note.velocity, note.fine_pitch, note.pan, note.articulation, requiem_core.SynthParams.preset_cyber_lead())
+                                        c.slots[si].synth.note_on_art(note.pitch, eff_v, eff_fp, note.pan, note.articulation, requiem_core.SynthParams.preset_cyber_lead())
                                     }
                                 }
                                 .AudioTrack { .. } => {}
@@ -1484,17 +1545,22 @@ priv fn RenderCore.render_subblock(
                             if abs_s >= b0 && abs_s < b1 {
                                 let dur = std.f64.min(note.duration_beats, cl.length_beats - rel)
                                 let abs_e = abs_s + std.f64.max(dur, 0.03)
+                                let ap = apply_alt_pick(mut c.slots[si], abs_s, c.project.bpm_at(abs_s), c.project.tracks[ti].alt_pick_humanize, note.velocity, note.fine_pitch)
+                                let eff_v = ap.0
+                                let eff_fp = ap.1
+                                let ks_on = c.project.tracks[ti].keyswitch_enabled
                                 match c.project.tracks[ti].instrument {
-                                    .Synth { params } => c.slots[si].synth.note_on_art(note.pitch, note.velocity, note.fine_pitch, note.pan, note.articulation, params)
-                                    .Sampler { params } => c.slots[si].sampler.note_on(note.pitch, note.velocity, params)
+                                    .Synth { params } => c.slots[si].synth.note_on_art(note.pitch, eff_v, eff_fp, note.pan, note.articulation, params)
+                                    .Sampler { params } => c.slots[si].sampler.note_on(note.pitch, eff_v, params)
                                     .Vst { .. } => {
                                         let vh = c.slots[si].vst_handle
                                         if c.slots[si].kit.has_kit() {
-                                            c.slots[si].kit.note_on(note.pitch, note.velocity)
+                                            c.slots[si].kit.note_on(note.pitch, eff_v)
                                         } else if vh > 0 && requiem_core.VstHost.vst_status(vh) == 2 {
-                                            requiem_core.VstHost.vst_note_on(vh, note.pitch, note.velocity)
+                                            maybe_send_vst_keyswitch(mut c.slots[si], vh, ks_on, note.articulation)
+                                            requiem_core.VstHost.vst_note_on(vh, note.pitch, eff_v)
                                         } else {
-                                            c.slots[si].synth.note_on_art(note.pitch, note.velocity, note.fine_pitch, note.pan, note.articulation, requiem_core.SynthParams.preset_cyber_lead())
+                                            c.slots[si].synth.note_on_art(note.pitch, eff_v, eff_fp, note.pan, note.articulation, requiem_core.SynthParams.preset_cyber_lead())
                                         }
                                     }
                                     .AudioTrack { .. } => {}
@@ -2119,10 +2185,21 @@ priv fn RenderCore.render_subblock(
     let kw2 = c.kw2
     let use_ref = !c.offline_exporting && mfx.ref_active && c.ref_sample.is_some()
     let ref_gain = std.f32.exp2(std.f32.clamp(mfx.ref_gain_db, -18.0, 6.0) * 0.1660964)
+    // Apply Master Volume fader BEFORE the Master Bus chain so 3-Band Dynamic Sculptor, EQ, Glue & Limiter share one calibrated gain stage!
+    if !use_ref {
+        for fi in 0..frames {
+            out_l[fi] *= mv
+            out_r[fi] *= mv
+        }
+        if mv >= 0.0001 {
+            // 0. 3-Band Master Dynamic Bus Sculptor (<180Hz Tight Low, 2.5-5kHz Metal Fizz, >8kHz VGM Air)
+            c.master_dyn.process_block(c.sample_rate, mfx.dyn_low_tame, mfx.dyn_mid_tame, mfx.dyn_high_tame, mut out_l[0u64..frames], mut out_r[0u64..frames])
+        }
+    }
 
     for fi in 0..frames {
-        let l = out_l[fi] * mv
-        let r = out_r[fi] * mv
+        let l = out_l[fi]
+        let r = out_r[fi]
 
         if use_ref {
             if c.ref_sample is .Some(rsmp) {

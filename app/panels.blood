@@ -673,6 +673,23 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                         v.text("v", fmt_f1(mfx.ceiling_db), dim_st)
                     }
 
+                    v.text("mfx_d3", "3-BAND DYNAMIC SCULPTOR (LO/FIZZ/AIR)", sec_st)
+                    v.row("mf_dl", ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
+                        v.text("l", "Lo <180Hz", dim_st)
+                        draw_h_slider(mut v, "s", 118.0, mfx.dyn_low_tame, c_amber()) { vn => .SetMasterParam { param: .DynLowTame, norm: vn } }
+                        v.text("v", "${(mfx.dyn_low_tame * 100.0).to_u64()}%", dim_st)
+                    }
+                    v.row("mf_dm", ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
+                        v.text("l", "Fizz 3.6k", dim_st)
+                        draw_h_slider(mut v, "s", 118.0, mfx.dyn_mid_tame, c_crimson_hi()) { vn => .SetMasterParam { param: .DynMidTame, norm: vn } }
+                        v.text("v", "${(mfx.dyn_mid_tame * 100.0).to_u64()}%", dim_st)
+                    }
+                    v.row("mf_dh", ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
+                        v.text("l", "Air >8kHz", dim_st)
+                        draw_h_slider(mut v, "s", 118.0, mfx.dyn_high_tame, c_emerald()) { vn => .SetMasterParam { param: .DynHighTame, norm: vn } }
+                        v.text("v", "${(mfx.dyn_high_tame * 100.0).to_u64()}%", dim_st)
+                    }
+
                     v.text("mfx_eq", "MASTERING TILT EQ & IMAGER", sec_st)
                     v.row("mf_lo", ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
                         v.text("l", "Low Shelf", dim_st)
@@ -838,7 +855,27 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                         draw_pill(mut v, "amp_cab", if fx.amp_cab { "Cab: ON" } else { "Cab: OFF" }, fx.amp_cab, c_crimson(), .ToggleFx { which: .AmpCab })
                         draw_pill(mut v, "cab_mod", cab_lbl, fx.amp_cab, c_crimson_hi(), .ToggleFx { which: .CabModelCycle })
                     }
+                    if fx.amp_cab {
+                        let cab_b_lbl = match fx.cab_b_model { 1u8 => "Cab B: Mesa V30", 2u8 => "Cab B: Marshall", _ => "Cab B: OFF" }
+                        v.row("cab_br", ui.Box { gap: 4.0 }) { mut v =>
+                            draw_pill(mut v, "cab_bm", cab_b_lbl, fx.cab_b_model > 0u8, c_amber(), .ToggleFx { which: .CabBModelCycle })
+                            if fx.cab_b_model > 0u8 {
+                                draw_pill(mut v, "cab_inv", if fx.cab_b_invert { "Ø INV" } else { "Ø Norm" }, fx.cab_b_invert, c_crimson_hi(), .ToggleFx { which: .CabBInvert })
+                            }
+                        }
+                        if fx.cab_b_model > 0u8 {
+                            draw_fx_row(mut v, "fx_cbl", "A/B Blend", "${(fx.cab_blend * 100.0).to_u64()}%", fx.cab_blend, c_amber(), .CabBlend)
+                            draw_fx_row(mut v, "fx_cph", "Phase ms", fmt_f2(fx.cab_phase_ms), fx.cab_phase_ms / 2.0, c_emerald(), .CabPhaseMs)
+                        }
+                    }
                     draw_pill(mut v, "cab_ir_btn", "Load Cab IR (.wav)...", tr.cab_ir_path.is_some(), c_emerald(), .LoadCabIrDialog)
+
+                    // 1a. Guitar Articulation Keyswitch & Alternate-Picking Humanizer
+                    v.row("gtr_perf_h", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.text("t", "METAL PICKING & KEYSWITCH", sec_st)
+                        draw_pill(mut v, "ks_on", if tr.keyswitch_enabled { "VST KS: ON" } else { "VST KS: OFF" }, tr.keyswitch_enabled, c_emerald(), .ToggleFx { which: .KeyswitchToggle })
+                    }
+                    draw_fx_row(mut v, "fx_aph", "Alt-Pick", "${(tr.alt_pick_humanize * 100.0).to_u64()}%", tr.alt_pick_humanize, c_amber(), .AltPickHumanize)
 
                     // 1b. CryptBass (Darkglass B7K-style Split-Band Metal Bass Grit!)
                     v.row("bg_h", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
@@ -935,7 +972,10 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                         draw_param_row(mut v, "p_ch", "Chorus", fmt_f2(params.chorus_mix), params.chorus_mix, c_amber(), .ChorusMix)
                         draw_param_row(mut v, "p_rv", "Reverb", fmt_f2(params.reverb_mix), params.reverb_mix, c_emerald(), .ReverbMix)
 
-                        v.text("s_fm", "4-OP GENESIS / YM2612 FM", sec_st)
+                        v.row("s_fm_r", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("s_fm", "4-OP GENESIS / YM2612 FM", sec_st)
+                            draw_pill(mut v, "p_dmp", "Import .DMP", false, c_amber(), .ImportDmpPatchDialog)
+                        }
                         let fm_al_lbl = match params.fm_algo % 4u8 {
                             1u8 => "Algo: YM2612 Serial"
                             2u8 => "Algo: Genesis Pair"
@@ -1472,6 +1512,7 @@ pub fn draw_synth_rack_overlay(s: DawState, mut v: ui.View<Msg>) {
                     draw_pill(mut v, "rk_chaos", "CHAOS GEN", true, c_amber(), .ToggleSynth { which: .RandomizeArgent })
                     draw_pill(mut v, "rk_init", "Init", false, c_crimson(), .ToggleSynth { which: .InitClean })
                     draw_pill(mut v, "rk_wav", "WAV Resynth", false, c_crimson(), .LoadWavResynth)
+                    draw_pill(mut v, "rk_dmp", "Import .DMP", false, c_amber(), .ImportDmpPatchDialog)
                     draw_pill(mut v, "rk_save", "Save", false, c_emerald(), .SaveCurrentPreset)
                     draw_pill(mut v, "rk_close", "Close", true, c_crimson(), .ToggleSynthRack)
                 }

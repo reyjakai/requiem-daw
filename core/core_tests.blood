@@ -771,3 +771,69 @@ test "Cycle 9: Sega Genesis .vgm v1.70 Exporter, Euclidean Polyrhythms, Note Art
     assert(std.f32.abs(dec.tracks[0u64].fx.dynamic_mud_tamer - 0.72) < 0.01)
     assert(std.f32.abs(dec.master_fx.guitar_bus_mud_tamer - 0.58) < 0.01)
 }
+
+test "Cycle 10: YM2612 Ch6 PCM DAC VGM Stream, DefleMask .dmp Importer & Dual-Cab/Master-Dyn/Keyswitch JSON" {
+    // 1. VGM v1.70 with Boss Battle Metal drums emits Data Block (0x67 0x66 0x00), DAC Enable (0x2B=0x80), 0xE0 seeks & 0x8x DAC writes!
+    let pb = Project.boss_battle_metal()
+    let vgm = export_vgm_bytes(pb)
+    assert(vgm.len() > 2400u64)
+    assert(vgm[256u64] == 0x67u8 && vgm[257u64] == 0x66u8 && vgm[258u64] == 0x00u8)
+    let found_e0 = false
+    let found_dac_write = false
+    for i in 2300u64..vgm.len() {
+        if vgm[i] == 0xE0u8 { found_e0 = true }
+        if vgm[i] >= 0x80u8 && vgm[i] <= 0x8Fu8 { found_dac_write = true }
+    }
+    assert(found_e0 && found_dac_write)
+    assert(vgm[vgm.len() - 1u64] == 0x66u8)
+
+    // 2. DefleMask v11 (.dmp) Genesis 4-Op FM Patch Importer!
+    let dmp = Vec.filled(51u64, 0u8)
+    dmp[0u64] = 0x0Bu8 // v11
+    dmp[1u64] = 0x02u8 // Sega Genesis
+    dmp[2u64] = 0x01u8 // FM mode
+    dmp[4u64] = 6u8    // Feedback = 6
+    dmp[5u64] = 4u8    // Algo 4 (Dual 2-Op Slap/Bass -> fm_algo 2!)
+    dmp[7u64] = 2u8    // Op1 MULT = 2
+    dmp[8u64] = 12u8   // Op1 TL = 12 (strong FM modulation)
+    dmp[40u64 + 2u64] = 31u8 // Op4 AR = 31 (instant attack)
+    dmp[40u64 + 4u64] = 2u8  // Op4 SL = 2 (high sustain)
+    dmp[40u64 + 5u64] = 8u8  // Op4 RR = 8
+    let parsed = parse_dmp_fm_patch(dmp.view_of(), "LabyrinthBass.dmp")
+    assert(parsed.is_some())
+    if parsed is .Some(sp) {
+        assert(sp.fm_algo == 2u8)
+        assert(std.f32.abs(sp.fm_ratio - 2.0) < 0.01)
+        assert(sp.fm_feedback > 0.80 && sp.fm_amount > 0.65)
+        assert(sp.preset_name == "LabyrinthBass.dmp")
+    }
+    // Reject non-FM (PSG) .dmp patches & verify v9 (0x09) 4-op header layout!
+    dmp[2u64] = 0u8
+    assert(parse_dmp_fm_patch(dmp.view_of(), "Psg.dmp").is_none())
+    let dmp9 = Vec.filled(51u64, 0u8)
+    dmp9[0u64] = 0x09u8 // v9
+    dmp9[1u64] = 0x01u8 // FM mode
+    dmp9[2u64] = 0x01u8 // TOTAL_OPERATORS = 4-op
+    dmp9[4u64] = 5u8    // FB = 5
+    dmp9[5u64] = 5u8    // Algo 5 (1-mod -> 3-carriers)
+    dmp9[7u64] = 3u8    // Op1 MULT = 3
+    dmp9[8u64] = 10u8   // Op1 TL = 10
+    assert(parse_dmp_fm_patch(dmp9.view_of(), "V9Brass.dmp") is .Some(sp9) && sp9.fm_algo == 3u8 && std.f32.abs(sp9.fm_ratio - 3.0) < 0.01)
+
+    // 3. JSON round-trip for Dual-Cab IR Blender, 3-Band Master Dynamic Sculptor, Keyswitch & Alt-Pick Humanizer!
+    let pj = Project.new_empty()
+    pj.tracks[0u64].keyswitch_enabled = true
+    pj.tracks[0u64].alt_pick_humanize = 0.64
+    pj.tracks[0u64].fx.cab_b_model = 2u8
+    pj.tracks[0u64].fx.cab_blend = 0.35
+    pj.tracks[0u64].fx.cab_phase_ms = 0.85
+    pj.tracks[0u64].fx.cab_b_invert = true
+    pj.master_fx.dyn_low_tame = 0.42
+    pj.master_fx.dyn_mid_tame = 0.55
+    pj.master_fx.dyn_high_tame = 0.30
+    let dec = decode_project_json(encode_project_json(pj)) catch { _ => Project.new_empty() }
+    assert(dec.tracks[0u64].keyswitch_enabled && std.f32.abs(dec.tracks[0u64].alt_pick_humanize - 0.64) < 0.01)
+    assert(dec.tracks[0u64].fx.cab_b_model == 2u8 && dec.tracks[0u64].fx.cab_b_invert)
+    assert(std.f32.abs(dec.tracks[0u64].fx.cab_blend - 0.35) < 0.01 && std.f32.abs(dec.tracks[0u64].fx.cab_phase_ms - 0.85) < 0.01)
+    assert(std.f32.abs(dec.master_fx.dyn_low_tame - 0.42) < 0.01 && std.f32.abs(dec.master_fx.dyn_mid_tame - 0.55) < 0.01 && std.f32.abs(dec.master_fx.dyn_high_tame - 0.30) < 0.01)
+}

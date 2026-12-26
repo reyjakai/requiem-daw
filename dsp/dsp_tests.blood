@@ -1183,3 +1183,76 @@ test "Cycle 9: ITU-R BS.1770-4 K-Weighted LUFS, Dynamic 190Hz Guitar Mud-Tamer &
         assert(clf.master_lufs_short > -35.0 && clf.master_true_peak_db > -20.0 && clf.master_true_peak_db <= 0.1)
     }
 }
+
+test "Cycle 10: Dual-Cab Phase-Aligned IR Blender, 3-Band Master Dynamic Sculptor & Alt-Pick Metal Humanizer" {
+    provide { requiem_core.VstHost.Null, requiem_core.NamHost.Null } {
+        let sr: f32 = 44100.0
+        let n: u64 = 4096u64
+
+        // 1. Dual-Cab IR Blender: Mesa (A) + inverted Mesa (B) at 50/50 blend & 0.0 ms phase cancels cleanly!
+        let fx_pos = TrackFxProcessor.new(sr)
+        let fx_inv = TrackFxProcessor.new(sr)
+        let fx_ph  = TrackFxProcessor.new(sr)
+        let p_pos = requiem_core.TrackFxParams { amp_enabled: true, amp_cab: true, cab_model: 0u8, cab_b_model: 1u8, cab_blend: 0.5, cab_phase_ms: 0.0, cab_b_invert: false, amp_gate: 0.0 }
+        let p_inv = requiem_core.TrackFxParams { amp_enabled: true, amp_cab: true, cab_model: 0u8, cab_b_model: 1u8, cab_blend: 0.5, cab_phase_ms: 0.0, cab_b_invert: true, amp_gate: 0.0 }
+        let p_ph  = requiem_core.TrackFxParams { amp_enabled: true, amp_cab: true, cab_model: 0u8, cab_b_model: 2u8, cab_blend: 0.5, cab_phase_ms: 0.65, cab_b_invert: false, amp_gate: 0.0 }
+        let l1 = Vec.filled(n, 0.0f32); let r1 = Vec.filled(n, 0.0f32)
+        let l2 = Vec.filled(n, 0.0f32); let r2 = Vec.filled(n, 0.0f32)
+        let l3 = Vec.filled(n, 0.0f32); let r3 = Vec.filled(n, 0.0f32)
+        for i in 0..n {
+            let s = std.f32.sin(std.f32.TAU * 330.0 * i.to_f32() / sr) * 0.45
+            l1[i] = s; r1[i] = s; l2[i] = s; r2[i] = s; l3[i] = s; r3[i] = s
+        }
+        fx_pos.process_block(p_pos, 140.0, mut l1.items.slice_mut(0u64, n), mut r1.items.slice_mut(0u64, n))
+        fx_inv.process_block(p_inv, 140.0, mut l2.items.slice_mut(0u64, n), mut r2.items.slice_mut(0u64, n))
+        fx_ph.process_block(p_ph, 140.0, mut l3.items.slice_mut(0u64, n), mut r3.items.slice_mut(0u64, n))
+        let rms_pos = rms_stereo(l1.view_of()[1024..4096], r1.view_of()[1024..4096])
+        let rms_inv = rms_stereo(l2.view_of()[1024..4096], r2.view_of()[1024..4096])
+        let rms_ph  = rms_stereo(l3.view_of()[1024..4096], r3.view_of()[1024..4096])
+        assert(rms_pos > 0.05 && rms_inv < 0.001 && rms_ph > 0.04)
+
+        // 2. 3-Band Master Dynamic Bus Sculptor: ducks loud 3600 Hz fizz & 12 kHz air while keeping 600 Hz body untouched!
+        let sc_fizz = MasterDynSculptor {}
+        let sc_air  = MasterDynSculptor {}
+        let sc_body = MasterDynSculptor {}
+        let fl = Vec.filled(n, 0.0f32); let fr = Vec.filled(n, 0.0f32)
+        let hl = Vec.filled(n, 0.0f32); let hr = Vec.filled(n, 0.0f32)
+        let bl = Vec.filled(n, 0.0f32); let br = Vec.filled(n, 0.0f32)
+        for i in 0..n {
+            let vf = std.f32.sin(std.f32.TAU * 3600.0 * i.to_f32() / sr) * 0.65
+            let vh = std.f32.sin(std.f32.TAU * 12000.0 * i.to_f32() / sr) * 0.65
+            let vb = std.f32.sin(std.f32.TAU * 600.0 * i.to_f32() / sr) * 0.65
+            fl[i] = vf; fr[i] = vf; hl[i] = vh; hr[i] = vh; bl[i] = vb; br[i] = vb
+        }
+        let f_pre = rms_stereo(fl.view_of()[1024..4096], fr.view_of()[1024..4096])
+        let h_pre = rms_stereo(hl.view_of()[1024..4096], hr.view_of()[1024..4096])
+        let b_pre = rms_stereo(bl.view_of()[1024..4096], br.view_of()[1024..4096])
+        sc_fizz.process_block(sr, 0.0, 0.90, 0.0, mut fl.items.slice_mut(0u64, n), mut fr.items.slice_mut(0u64, n))
+        sc_air.process_block(sr, 0.0, 0.0, 0.90, mut hl.items.slice_mut(0u64, n), mut hr.items.slice_mut(0u64, n))
+        sc_body.process_block(sr, 0.0, 0.90, 0.0, mut bl.items.slice_mut(0u64, n), mut br.items.slice_mut(0u64, n))
+        assert(rms_stereo(fl.view_of()[1024..4096], fr.view_of()[1024..4096]) < f_pre * 0.72)
+        assert(rms_stereo(hl.view_of()[1024..4096], hr.view_of()[1024..4096]) < h_pre * 0.72)
+        assert(rms_stereo(bl.view_of()[1024..4096], br.view_of()[1024..4096]) > b_pre * 0.94)
+
+        // 3. Alternate-Picking Humanizer on rapid 16th-note chugs audibly reduces upstroke RMS vs unhumanized chugs!
+        let pa = requiem_core.Project.new_empty()
+        pa.bpm = 150.0; pa.loop_end_beat = 4.0
+        pa.tracks[0u64].alt_pick_humanize = 1.0
+        pa.tracks[0u64].instrument = .Synth { params: requiem_core.SynthParams.preset_metal_chug() }
+        let pb_nh = pa.clone()
+        pb_nh.tracks[0u64].alt_pick_humanize = 0.0
+        for k in 0..4u64 {
+            pa.patterns[0u64].notes.push(requiem_core.Note { id: pa.alloc_id(), pitch: 40u8, start_beat: k.to_f64() * 0.25, duration_beats: 0.20, velocity: 0.95 })
+            pb_nh.patterns[0u64].notes.push(requiem_core.Note { id: pb_nh.alloc_id(), pitch: 40u8, start_beat: k.to_f64() * 0.25, duration_beats: 0.20, velocity: 0.95 })
+        }
+        let ca = RenderCore.new(sr, move pa); ca.playing = true
+        let cb_nh = RenderCore.new(sr, move pb_nh); cb_nh.playing = true
+        let al = Vec.filled(16384u64, 0.0f32); let ar = Vec.filled(16384u64, 0.0f32)
+        let nl = Vec.filled(16384u64, 0.0f32); let nr = Vec.filled(16384u64, 0.0f32)
+        ca.render_block(mut al.items.slice_mut(0u64, 16384u64), mut ar.items.slice_mut(0u64, 16384u64))
+        cb_nh.render_block(mut nl.items.slice_mut(0u64, 16384u64), mut nr.items.slice_mut(0u64, 16384u64))
+        let r_hum = rms_stereo(al.view_of(), ar.view_of())
+        let r_raw = rms_stereo(nl.view_of(), nr.view_of())
+        assert(r_hum > 0.04 && r_hum < r_raw * 0.985)
+    }
+}
