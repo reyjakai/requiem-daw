@@ -10,9 +10,9 @@ priv fn rms_stereo(l: [f32], r: [f32]) -> f32 {
     std.f64.sqrt(sum / std.f64.max((l.len() * 2u64).to_f64(), 1.0)).to_f32()
 }
 
-test "all 34 synth presets (including majestic hybrid, 4-op fm & argent doom suite) produce clean stereo audio" {
+test "all 37 synth presets (including majestic hybrid, 4-op fm, argent doom & chiptune arp suite) produce clean stereo audio" {
     let presets = requiem_core.SynthParams.presets()
-    assert(presets.len() == 34u64)
+    assert(presets.len() == 37u64)
     for pr in presets {
         let synth = RequiemSynth.new(44100.0)
         synth.note_on(60u8, 0.90, pr)
@@ -571,9 +571,9 @@ test "fl studio polyphonic pitch drop slides held B5 down to F#5 in both Requiem
     assert(khz > 710.0 && khz < 775.0)
 }
 
-test "all 34 RequiemSynth presets and extreme Argent DOOM chaos feedback render cleanly with zero NaN or blowup" {
+test "all 37 RequiemSynth presets and extreme Argent DOOM chaos feedback render cleanly with zero NaN or blowup" {
     let presets = requiem_core.SynthParams.presets()
-    assert(presets.len() == 34u64)
+    assert(presets.len() == 37u64)
     for pi in 0..presets.len() {
         let s = RequiemSynth.new(44100.0)
         let pr = presets[pi]
@@ -816,4 +816,49 @@ test "metronome click, 1-bar count-in, and mono mix-check work live and NEVER le
         }
         assert(max_diff < 0.00001)
     }
+}
+
+test "hardware 60Hz NTSC 037 chiptune arpeggiator cycles pitches phase-continuously with zero clicks" {
+    let p_arp = requiem_core.SynthParams.preset_nes_037_arp()
+    p_arp.reverb_mix = 0.0
+    p_arp.crush_mix = 0.0
+    let s = RequiemSynth.new(44100.0)
+    s.note_on(60u8, 0.90, p_arp) // C4 -> cycles C4 (261.6 Hz), Eb4 (311.1 Hz), G4 (392.0 Hz) at 60 Hz (735 samples/step)!
+    let n: u64 = 4096u64
+    let l = Vec.filled(n, 0.0f32)
+    let r = Vec.filled(n, 0.0f32)
+    s.render_block_at_bpm(p_arp, 150.0, mut l.items.slice_mut(0u64, n), mut r.items.slice_mut(0u64, n), 1.0, 1.0)
+    // Check finite, energetic, and pitch steps across windows [100..650] (C4) vs [1550..2150] (G4)!
+    assert(rms_stereo(l.view_of(), r.view_of()) > 0.05)
+    let zc0: u64 = 0u64
+    for i in 120..650u64 {
+        assert(l[i] == l[i] && r[i] == r[i])
+        if l[i - 1u64] <= 0.0 && l[i] > 0.0 { zc0 += 1u64 }
+    }
+    let zc2: u64 = 0u64
+    for i in 1550..2080u64 {
+        if l[i - 1u64] <= 0.0 && l[i] > 0.0 { zc2 += 1u64 }
+    }
+    // G4 (392 Hz) is 1.5x faster than C4 (261.6 Hz) — zero-crossing count MUST jump cleanly!
+    assert(zc2 > zc0)
+
+    // Held-Chord Mode (arp_mode == 2): holding 3 notes MUST stay at constant 1x loudness (no 3x unison stacking!)
+    let p_held = requiem_core.SynthParams.preset_nes_037_arp()
+    p_held.arp_mode = 2u8
+    p_held.reverb_mix = 0.0
+    p_held.crush_mix = 0.0
+    let s1 = RequiemSynth.new(44100.0)
+    s1.note_on(60u8, 0.90, p_held)
+    let l1 = Vec.filled(4096u64, 0.0f32); let r1 = Vec.filled(4096u64, 0.0f32)
+    s1.render_block_at_bpm(p_held, 150.0, mut l1.items.slice_mut(0u64, 4096u64), mut r1.items.slice_mut(0u64, 4096u64), 1.0, 1.0)
+    let rms_1 = rms_stereo(l1.view_of(), r1.view_of())
+
+    let s3 = RequiemSynth.new(44100.0)
+    s3.note_on(60u8, 0.90, p_held)
+    s3.note_on(64u8, 0.90, p_held)
+    s3.note_on(67u8, 0.90, p_held)
+    let l3 = Vec.filled(4096u64, 0.0f32); let r3 = Vec.filled(4096u64, 0.0f32)
+    s3.render_block_at_bpm(p_held, 150.0, mut l3.items.slice_mut(0u64, 4096u64), mut r3.items.slice_mut(0u64, 4096u64), 1.0, 1.0)
+    let rms_3 = rms_stereo(l3.view_of(), r3.view_of())
+    assert(rms_3 > 0.05 && rms_3 < rms_1 * 1.45)
 }

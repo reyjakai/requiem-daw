@@ -141,6 +141,13 @@ pub enum SynthToggleId {
     Lfo2ShapeCycle
     DistModeCycle
     ReverbFreeze
+    ArpModeCycle
+    ArpRateCycle
+    ArpDirCycle
+    ArpOctCycle
+    ArpChordCycle
+    ArpXInc
+    ArpYInc
     RandomizeArgent
     InitClean
 }
@@ -329,6 +336,9 @@ pub enum Msg {
     ToggleBrowser
     TogglePlaylist
     ToggleAutomation
+    ToggleStepSeq
+    StepSeqPage { delta: i64 }
+    StepSeqToggle { pitch: u8, step_idx: u64, accent: bool, clear_only: bool }
     ToggleMixer
     ToggleInspector
     ToggleSynthRack
@@ -554,6 +564,8 @@ pub struct DawState {
     pub show_browser: bool = true
     pub show_playlist: bool = true
     pub show_automation: bool = false
+    pub show_step_seq: bool = false
+    pub step_seq_bar: u64 = 0u64
     pub show_mixer: bool = true
     pub show_inspector: bool = true
     pub show_synth_rack: bool = false
@@ -1059,6 +1071,7 @@ pub fn DawState.sync_selection_and_track_states(mut s: DawState) {
     s.selected_notes.clear()
     s.renaming_track_id = .None
     s.rename_buf = ""
+    s.step_seq_bar = 0u64
 }
 
 pub fn DawState.queue_track_loads(mut s: DawState) needs { requiem_core.VstHost, requiem_core.NamHost } {
@@ -1360,9 +1373,12 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 let right_x: f32 = win_w - (if s.show_inspector { 268.0 } else { 0.0 })
                 let mixer_h: f32 = if s.show_mixer { 164.0 } else { 0.0 }
                 let mixer_top: f32 = win_h - 24.0 - mixer_h
-                let pl_h: f32 = if s.show_playlist { 180.0 } else { 0.0 }
+                let pl_h: f32 = if s.show_playlist {
+                    std.f32.clamp(22.0 + s.core.project.tracks.len().to_f32() * 22.0 + 4.0, 96.0, 198.0) + 26.0
+                } else { 0.0 }
                 let auto_h: f32 = if s.show_automation { 88.0 } else { 0.0 }
-                let pr_top: f32 = 44.0 + pl_h + auto_h
+                let step_h: f32 = if s.show_step_seq { 158.0 } else { 0.0 }
+                let pr_top: f32 = 44.0 + pl_h + auto_h + step_h
 
                 if s.show_mixer && my >= mixer_top && my <= win_h - 24.0 {
                     // Scroll Mixer channels left/right
@@ -1597,8 +1613,10 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             s.project_dirty = true; s.autosave_dirty = true
         }
         .AdjustBars { delta } => {
-            let min_end = std.f64.max(s.core.project.loop_start_beat + 4.0, 4.0)
-            s.core.project.loop_end_beat = std.f64.clamp(s.core.project.loop_end_beat + delta * 4.0, min_end, 1024.0)
+            let sig = s.core.project.sig_at(0.0)
+            let bar_b = std.num.clamp(sig.0.to_u64(), 1u64, 16u64).to_f64() * (4.0 / std.num.clamp(sig.1.to_u64(), 1u64, 16u64).to_f64())
+            let min_end = std.f64.max(s.core.project.loop_start_beat + bar_b, bar_b)
+            s.core.project.loop_end_beat = std.f64.clamp(s.core.project.loop_end_beat + delta * bar_b, min_end, 1024.0)
             s.project_dirty = true; s.autosave_dirty = true
         }
 
@@ -1773,6 +1791,86 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
         .ToggleBrowser => { s.show_browser = !s.show_browser; s.open_menu = .None }
         .TogglePlaylist => { s.show_playlist = !s.show_playlist; s.open_menu = .None }
         .ToggleAutomation => { s.show_automation = !s.show_automation; s.open_menu = .None }
+        .ToggleStepSeq => {
+            s.show_step_seq = !s.show_step_seq
+            s.open_menu = .None
+            s.status_msg = if s.show_step_seq { "16-Step Channel Rack Sequencer ON (Click: Toggle | Shift: Accent | R-Click: Clear)" } else { "Step Sequencer hidden" }
+        }
+        .StepSeqPage { delta } => {
+            if s.active_pattern_index() is .Some(pix) {
+                let sig = s.core.project.sig_at(0.0)
+                let bar_b = std.num.clamp(sig.0.to_u64(), 1u64, 16u64).to_f64() * (4.0 / std.num.clamp(sig.1.to_u64(), 1u64, 16u64).to_f64())
+                let total_bars = std.num.max(std.f64.ceil(s.core.project.patterns[pix].length_beats / std.f64.max(bar_b, 1.0)).to_u64(), 1u64)
+                let next_i = std.num.clamp(s.step_seq_bar.to_i64() + delta, 0, (total_bars - 1u64).to_i64())
+                s.step_seq_bar = next_i.to_u64()
+            }
+        }
+        .StepSeqToggle { pitch, step_idx, accent, clear_only } => {
+            if s.active_pattern_index() is .Some(pix) {
+                let sig = s.core.project.sig_at(0.0)
+                let bar_b = std.num.clamp(sig.0.to_u64(), 1u64, 16u64).to_f64() * (4.0 / std.num.clamp(sig.1.to_u64(), 1u64, 16u64).to_f64())
+                let total_bars = std.num.max(std.f64.ceil(s.core.project.patterns[pix].length_beats / std.f64.max(bar_b, 1.0)).to_u64(), 1u64)
+                let cur_bar = std.num.min(s.step_seq_bar, total_bars - 1u64)
+                s.step_seq_bar = cur_bar
+                let target_b = cur_bar.to_f64() * bar_b + step_idx.to_f64() * 0.25
+                let hit_ix: Option<u64> = .None
+                for ni in 0..s.core.project.patterns[pix].notes.len() {
+                    let n = s.core.project.patterns[pix].notes[ni]
+                    if n.pitch == pitch && std.f64.abs(n.start_beat - target_b) < 0.11 {
+                        hit_ix = .Some(ni)
+                        break
+                    }
+                }
+                if hit_ix is .Some(hi) {
+                    s.push_undo()
+                    if clear_only {
+                        let keep: Vec<requiem_core.Note> = []
+                        for ni in 0..s.core.project.patterns[pix].notes.len() {
+                            if ni != hi { keep.push(s.core.project.patterns[pix].notes[ni]) }
+                        }
+                        s.core.project.patterns[pix].notes = move keep
+                    } else if accent && s.core.project.patterns[pix].notes[hi].velocity < 0.96 {
+                        s.core.project.patterns[pix].notes[hi].velocity = 1.0
+                    } else {
+                        let keep: Vec<requiem_core.Note> = []
+                        for ni in 0..s.core.project.patterns[pix].notes.len() {
+                            if ni != hi { keep.push(s.core.project.patterns[pix].notes[ni]) }
+                        }
+                        s.core.project.patterns[pix].notes = move keep
+                    }
+                } else if !clear_only {
+                    s.push_undo()
+                    let nid = s.core.project.alloc_id()
+                    let vel: f32 = if accent { 1.0 } else { 0.85 }
+                    s.core.project.patterns[pix].notes.push(requiem_core.Note {
+                        id: nid,
+                        pitch,
+                        start_beat: target_b,
+                        duration_beats: 0.22,
+                        velocity: vel,
+                    })
+                    let need_len = (cur_bar + 1u64).to_f64() * bar_b
+                    let old_len = s.core.project.patterns[pix].length_beats
+                    if target_b + 0.25 > old_len + 0.001 {
+                        let pat_id = s.core.project.patterns[pix].id
+                        s.core.project.patterns[pix].length_beats = std.f64.max(need_len, target_b + 0.25)
+                        for ti in 0..s.core.project.tracks.len() {
+                            for ci in 0..s.core.project.tracks[ti].clips.len() {
+                                if s.core.project.tracks[ti].clips[ci].pattern_id == pat_id && std.f64.abs(s.core.project.tracks[ti].clips[ci].length_beats - old_len) < 0.05 {
+                                    s.core.project.tracks[ti].clips[ci].length_beats = s.core.project.patterns[pix].length_beats
+                                }
+                            }
+                        }
+                    }
+                    if s.selected_track < s.core.project.tracks.len() {
+                        let tid = s.core.project.tracks[s.selected_track].id
+                        if s.audition_pitch is .Some(prev) { s.core.preview_note_off(tid, prev) }
+                        s.core.preview_note_on(tid, pitch, vel)
+                        s.audition_pitch = .Some(pitch)
+                    }
+                }
+            }
+        }
         .ToggleMixer => { s.show_mixer = !s.show_mixer; s.open_menu = .None }
         .ToggleInspector => { s.show_inspector = !s.show_inspector; s.open_menu = .None }
         .ToggleSynthRack => { s.show_synth_rack = !s.show_synth_rack; s.open_menu = .None }
@@ -2745,6 +2843,22 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                                 .Lfo2ShapeCycle => next.lfo2_shape = (next.lfo2_shape + 1u8) % 5u8
                                 .DistModeCycle => next.dist_mode = (next.dist_mode + 1u8) % 8u8
                                 .ReverbFreeze => next.reverb_freeze = !next.reverb_freeze
+                                .ArpModeCycle => next.arp_mode = (next.arp_mode + 1u8) % 3u8
+                                .ArpRateCycle => next.arp_rate_mode = (next.arp_rate_mode + 1u8) % 5u8
+                                .ArpDirCycle => next.arp_dir = (next.arp_dir + 1u8) % 3u8
+                                .ArpOctCycle => next.arp_octaves = (next.arp_octaves % 3u8) + 1u8
+                                .ArpChordCycle => {
+                                    if next.arp_semi_x == 3u8 && next.arp_semi_y == 7u8 { next.arp_semi_x = 4u8; next.arp_semi_y = 7u8 }
+                                    else if next.arp_semi_x == 4u8 && next.arp_semi_y == 7u8 { next.arp_semi_x = 1u8; next.arp_semi_y = 7u8 }
+                                    else if next.arp_semi_x == 1u8 && next.arp_semi_y == 7u8 { next.arp_semi_x = 5u8; next.arp_semi_y = 7u8 }
+                                    else if next.arp_semi_x == 5u8 && next.arp_semi_y == 7u8 { next.arp_semi_x = 3u8; next.arp_semi_y = 6u8 }
+                                    else if next.arp_semi_x == 3u8 && next.arp_semi_y == 6u8 { next.arp_semi_x = 7u8; next.arp_semi_y = 12u8 }
+                                    else if next.arp_semi_x == 7u8 && next.arp_semi_y == 12u8 { next.arp_semi_x = 12u8; next.arp_semi_y = 0u8 }
+                                    else { next.arp_semi_x = 3u8; next.arp_semi_y = 7u8 }
+                                    if next.arp_mode == 0u8 { next.arp_mode = 1u8 }
+                                }
+                                .ArpXInc => { next.arp_semi_x = (next.arp_semi_x + 1u8) % 16u8; if next.arp_mode == 0u8 { next.arp_mode = 1u8 } }
+                                .ArpYInc => { next.arp_semi_y = (next.arp_semi_y + 1u8) % 16u8; if next.arp_mode == 0u8 { next.arp_mode = 1u8 } }
                                 _ => {}
                             }
                             s.core.project.tracks[s.selected_track].instrument = .Synth { params: move next }
@@ -3135,20 +3249,24 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
 
         .SeekBeat { beat } => { s.core.seek_beat(beat); requiem_native.audio_flush() }
         .SetLoopStartBeat { beat } => {
-            let snapped = std.f64.max(std.f64.round(beat), 0.0)
+            let sig = s.core.project.sig_at(beat)
+            let bar_b = std.num.clamp(sig.0.to_u64(), 1u64, 16u64).to_f64() * (4.0 / std.num.clamp(sig.1.to_u64(), 1u64, 16u64).to_f64())
+            let snapped = std.f64.max(std.f64.round(beat * 2.0) * 0.5, 0.0)
             let max_s = std.f64.max(s.core.project.loop_end_beat - 1.0, 0.0)
             s.core.project.loop_start_beat = std.f64.min(snapped, max_s)
             s.core.project.loop_enabled = true
             s.project_dirty = true; s.autosave_dirty = true
-            let bar_n = (s.core.project.loop_start_beat / 4.0).to_u64() + 1u64
+            let bar_n = ((s.core.project.loop_start_beat + 0.0001) / std.f64.max(bar_b, 1.0)).to_u64() + 1u64
             s.status_msg = "Set Loop Start (VGM Loop-In) -> Bar ${bar_n} (beat ${fmt_f1(s.core.project.loop_start_beat.to_f32())})"
         }
         .SetLoopEndBeat { beat } => {
-            let snapped = std.f64.max(std.f64.round(beat), s.core.project.loop_start_beat + 1.0)
-            s.core.project.loop_end_beat = std.f64.clamp(snapped, 4.0, 1024.0)
+            let sig = s.core.project.sig_at(beat)
+            let bar_b = std.num.clamp(sig.0.to_u64(), 1u64, 16u64).to_f64() * (4.0 / std.num.clamp(sig.1.to_u64(), 1u64, 16u64).to_f64())
+            let snapped = std.f64.max(std.f64.round(beat * 2.0) * 0.5, s.core.project.loop_start_beat + 1.0)
+            s.core.project.loop_end_beat = std.f64.clamp(snapped, bar_b, 1024.0)
             s.core.project.loop_enabled = true
             s.project_dirty = true; s.autosave_dirty = true
-            let bar_n = (s.core.project.loop_end_beat / 4.0).to_u64()
+            let bar_n = std.f64.round(s.core.project.loop_end_beat / std.f64.max(bar_b, 1.0)).to_u64()
             s.status_msg = "Set Loop End -> Bar ${bar_n} (beat ${fmt_f1(s.core.project.loop_end_beat.to_f32())})"
         }
         .PlaylistScroll { dx, dy } => {

@@ -80,11 +80,21 @@ pub fn fmt_f2(v: f32) -> str {
 }
 
 pub fn fmt_lcd(beat: f64) -> str {
+    fmt_lcd_sig(beat, 4u8, 4u8)
+}
+
+/// Time-signature-accurate hardware LCD position (`BB:beat:sub` for 4/4, 3/4, 5/4, 6/8, 7/8!).
+pub fn fmt_lcd_sig(beat: f64, sig_num: u8, sig_den: u8) -> str {
     let safe_b = std.f64.max(beat, 0.0)
-    let total_sixteenths = std.f64.floor(safe_b * 4.0).to_u64()
-    let bar = (total_sixteenths / 16u64) + 1u64
-    let bt = ((total_sixteenths / 4u64) % 4u64) + 1u64
-    let sub = (total_sixteenths % 4u64) + 1u64
+    let sn = std.num.clamp(sig_num.to_u64(), 1u64, 16u64)
+    let sd = std.num.clamp(sig_den.to_u64(), 1u64, 16u64)
+    let subs_per_beat: u64 = std.num.max(16u64 / sd, 1u64)
+    let subs_per_bar = std.num.max(sn * subs_per_beat, 1u64)
+    let total_sixteenths = std.f64.floor(safe_b * 4.0 + 0.0001).to_u64()
+    let bar = (total_sixteenths / subs_per_bar) + 1u64
+    let rem = total_sixteenths % subs_per_bar
+    let bt = (rem / subs_per_beat) + 1u64
+    let sub = (rem % subs_per_beat) + 1u64
     let b_pad = if bar < 10u64 { "0${bar}" } else { "${bar}" }
     "${b_pad}:${bt}:${sub}"
 }
