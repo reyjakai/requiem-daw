@@ -1721,6 +1721,11 @@ priv fn RenderCore.render_subblock(
             let tid = c.project.tracks[ti].id
             let .Some(si) = c.slot_index(tid) else { continue }
 
+            let any_ended = false
+            for an in c.slots[si].active_notes {
+                if an.end_beat <= b1 { any_ended = true; break }
+            }
+            if any_ended {
             let keep: Vec<ActiveSeqNote> = []
             let ended_notes: Vec<ActiveSeqNote> = []
             for an in c.slots[si].active_notes {
@@ -1764,6 +1769,7 @@ priv fn RenderCore.render_subblock(
                 }
             }
             c.slots[si].active_notes = move keep
+            }
 
             if c.pattern_mode {
                 // PAT mode: directly sequence the active pattern from beat 0.0 even if it has no Playlist clips!

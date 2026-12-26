@@ -117,28 +117,69 @@ static void *alsa_out_thread(void *arg) {
     }
 
     int16_t buf[REQ_BLK_FRAMES * 2u];
+    float last_l = 0.0f, last_r = 0.0f;
+    int was_active = 0;
+    int fade_in = 1;
     while (atomic_load(&g_out_run) != 0) {
         uint32_t r = atomic_load(&g_out_r_idx);
         uint32_t w = atomic_load(&g_out_w);
-        if (atomic_exchange(&g_out_flush_req, 0) != 0) {
+        int flushed = (atomic_exchange(&g_out_flush_req, 0) != 0);
+        if (flushed) {
             r = w;
             atomic_store(&g_out_r_idx, r);
+            fade_in = 1;
         }
         uint32_t avail = w - r;
         if (avail > REQ_RING_CAP) avail = 0;
         uint32_t n = avail < REQ_BLK_FRAMES ? avail : REQ_BLK_FRAMES;
-        if (n < REQ_BLK_FRAMES && n > 0) atomic_fetch_add(&g_underruns, 1u);
+        if (!flushed && n < REQ_BLK_FRAMES && (n > 0 || was_active)) {
+            atomic_fetch_add(&g_underruns, 1u);
+        }
 
+        float max_abs = 0.0f;
         for (uint32_t i = 0; i < n; i++) {
             uint32_t idx = (r + i) & REQ_RING_MASK;
-            buf[i * 2u]      = f32_to_i16(g_out_l[idx]);
-            buf[i * 2u + 1u] = f32_to_i16(g_out_r[idx]);
+            float fl = g_out_l[idx];
+            float fr = g_out_r[idx];
+            if (!(fl == fl)) fl = 0.0f;
+            if (!(fr == fr)) fr = 0.0f;
+            if (fade_in && i < 32u) {
+                float g = (float)(i + 1u) / 32.0f;
+                fl *= g;
+                fr *= g;
+            }
+            float al = fl < 0.0f ? -fl : fl;
+            float ar = fr < 0.0f ? -fr : fr;
+            float a = al > ar ? al : ar;
+            if (a > max_abs) max_abs = a;
+            buf[i * 2u]      = f32_to_i16(fl);
+            buf[i * 2u + 1u] = f32_to_i16(fr);
+            last_l = fl;
+            last_r = fr;
         }
-        for (uint32_t i = n; i < REQ_BLK_FRAMES; i++) {
-            buf[i * 2u] = 0;
-            buf[i * 2u + 1u] = 0;
+        if (n > 0) {
+            fade_in = 0;
+            atomic_store(&g_out_r_idx, r + n);
         }
-        if (n > 0) atomic_store(&g_out_r_idx, r + n);
+        if (n < REQ_BLK_FRAMES) {
+            uint32_t rem = REQ_BLK_FRAMES - n;
+            uint32_t ramp = rem < 64u ? rem : 64u;
+            for (uint32_t k = 0; k < ramp; k++) {
+                float g = 1.0f - (float)(k + 1u) / (float)ramp;
+                buf[(n + k) * 2u]      = f32_to_i16(last_l * g);
+                buf[(n + k) * 2u + 1u] = f32_to_i16(last_r * g);
+            }
+            for (uint32_t i = n + ramp; i < REQ_BLK_FRAMES; i++) {
+                buf[i * 2u] = 0;
+                buf[i * 2u + 1u] = 0;
+            }
+            last_l = 0.0f;
+            last_r = 0.0f;
+            was_active = 0;
+            fade_in = 1;
+        } else {
+            was_active = (max_abs > 0.0005f) ? 1 : 0;
+        }
 
         snd_pcm_sframes_t written = p_pcm_writei(pcm, buf, REQ_BLK_FRAMES);
         if (written < 0) {

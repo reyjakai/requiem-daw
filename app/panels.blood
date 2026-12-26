@@ -134,7 +134,7 @@ pub fn draw_header(s: DawState, mut v: ui.View<Msg>) {
             draw_pill(mut v, "mode_tog", mode_lbl, s.core.pattern_mode, c_amber(), .TogglePatternMode)
         }
 
-        // Right: Follow & Panel Toggles
+        // Right: Follow & Panel Toggles + Bug Reporter & Help
         v.row("hdr_right", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
             draw_pill(mut v, "tog_follow", "Follow", s.follow_playhead, c_crimson(), .ToggleFollow)
             draw_pill(mut v, "tog_rack", "Synth", s.show_synth_rack, c_crimson(), .ToggleSynthRack)
@@ -142,6 +142,7 @@ pub fn draw_header(s: DawState, mut v: ui.View<Msg>) {
             draw_pill(mut v, "tog_pl", "Playlist", s.show_playlist, c_crimson(), .TogglePlaylist)
             draw_pill(mut v, "tog_br", "Browser", s.show_browser, c_crimson(), .ToggleBrowser)
             draw_pill(mut v, "tog_insp", "Inspector", s.show_inspector, c_crimson(), .ToggleInspector)
+            draw_pill(mut v, "tog_bug", "Bug", s.show_bug_modal, c_crimson_hi(), .OpenBugModal)
             draw_pill(mut v, "tog_help", "?", s.show_shortcuts_modal, c_amber(), .ToggleShortcutsModal)
         }
     }
@@ -176,6 +177,7 @@ pub fn draw_open_menu(s: DawState, mut v: ui.View<Msg>) {
                 draw_pill(mut v, "f_wav", "Export Audio...", true, c_crimson(), .OpenExportModal)
                 draw_pill(mut v, "f_stems", "Export Stems...", false, c_amber(), .ExportStems)
                 draw_pill(mut v, "f_packs", "Verified Free Packs...", false, c_emerald(), .OpenPacksModal)
+                draw_pill(mut v, "f_bug", "Report Bug...", false, c_crimson_hi(), .OpenBugModal)
                 draw_pill(mut v, "f_close", "x", false, c_crimson(), .SetMenu { menu: .None })
             }
             v.row("file_r2", ui.Box { align: .Center, gap: 5.0 }) { mut v =>
@@ -1756,7 +1758,7 @@ pub fn draw_synth_rack_overlay(s: DawState, mut v: ui.View<Msg>) {
                     draw_pill(mut v, "rt_osc", "1. OSC & CHAOS", s.synth_rack_tab == .OscTimbre, c_crimson(), .SetSynthRackTab { tab: .OscTimbre })
                     draw_pill(mut v, "rt_flt", "2. FILTER & LFO", s.synth_rack_tab == .FilterMod, c_emerald(), .SetSynthRackTab { tab: .FilterMod })
                     draw_pill(mut v, "rt_afx", "3. ARGENT & FX", s.synth_rack_tab == .ArgentFx, c_amber(), .SetSynthRackTab { tab: .ArgentFx })
-                    draw_pill(mut v, "rt_pre", "4. PRESETS (${requiem_core.SynthParams.presets().len()})", s.synth_rack_tab == .Presets, c_crimson_hi(), .SetSynthRackTab { tab: .Presets })
+                    draw_pill(mut v, "rt_pre", "4. PRESETS (${s.preset_names.len()})", s.synth_rack_tab == .Presets, c_crimson_hi(), .SetSynthRackTab { tab: .Presets })
                 }
                 let arp_tag = if params.arp_mode > 0u8 { "  |  Arp: ${requiem_core.synth_arp_rate_label(params.arp_rate_mode)} ${requiem_core.synth_arp_xy_label(params.arp_semi_x, params.arp_semi_y)}" } else { "" }
                 let readout = "Filt: ${requiem_core.synth_filter_mode_label(params.filter_mode)} (${params.filter_cutoff.to_u64()}Hz)  |  Dist: ${requiem_core.synth_dist_mode_label(params.dist_mode)}${arp_tag}"
@@ -2600,6 +2602,99 @@ pub fn draw_unsaved_modal_overlay(s: DawState, mut v: ui.View<Msg>) {
                     draw_pill(mut v, "us_disc", "Discard & Switch", false, c_crimson_hi(), .ConfirmUnsavedDiscard)
                     draw_pill(mut v, "us_save", "Save & Continue", true, c_emerald(), .ConfirmUnsavedSave)
                 }
+            }
+        }
+    }
+}
+
+/// In-App GitHub Bug Reporter Modal — auto-attaches privacy-safe live DSP/audio diagnostics and opens pre-filled GitHub Issue!
+pub fn draw_bug_report_modal_overlay(s: DawState, mut v: ui.View<Msg>) {
+    if !s.show_bug_modal { return }
+    let bg_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(6u8, 7u8, 10u8, 0.74)) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(c_panel()),
+        border: .Some(c_crimson_hi()),
+        border_w: 1.5,
+        radius: 8.0,
+        pad: ui.Insets { left: 18.0, top: 16.0, right: 18.0, bottom: 16.0 },
+    })
+    let field_st = v.style(ui.Style {
+        bg: .Some(c_well()),
+        border: .Some(c_border()),
+        border_w: 1.0,
+        radius: 4.0,
+        color: .Some(c_text_pri()),
+        font: f_body(),
+        pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 6.0 },
+    })
+    let diag_st = v.style(ui.Style {
+        bg: .Some(c_well()),
+        border: .Some(c_border()),
+        border_w: 1.0,
+        radius: 5.0,
+        pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0 },
+    })
+    let ttl_st = v.style(ui.Style { color: .Some(c_text_pri()), font: f_heading() })
+    let sec_st = v.style(ui.Style { color: .Some(c_crimson_hi()), font: f_micro() })
+    let dim_st = v.style(ui.Style { color: .Some(c_text_dim()), font: f_micro() })
+    let mono_st = v.style(ui.Style { color: .Some(c_text_sec()), font: f_micro_mono() })
+    let ok_st = v.style(ui.Style { color: .Some(c_emerald()), font: f_micro() })
+
+    let cpu_u = std.num.clamp(std.f32.round(s.dsp_cpu_pct).to_u64(), 0u64, 999u64)
+    let eng_s = if s.audio_active { "44.1 kHz Native Audio" } else { "Offline" }
+
+    v.col("bug_bg", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: bg_st }) { mut v =>
+        v.col("bug_card", ui.Box { w: .Fixed { pt: 540.0 }, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+            v.on_input { move ev =>
+                match ev.kind {
+                    .Down { .. } => .Send(.Noop)
+                    _ => .Pass
+                }
+            }
+            v.row("bug_hdr", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("bug_ttl", "REPORT A BUG  —  GITHUB ISSUES", ttl_st)
+                draw_pill(mut v, "bug_x", "x", false, c_crimson(), .CloseBugModal)
+            }
+            v.text("bug_sub", "Pre-fills a GitHub issue on reyjakai/requiem-daw with live audio telemetry.", dim_st)
+
+            v.text("bug_c_h", "CATEGORY", sec_st)
+            v.row("bug_cats", ui.Box { gap: 5.0 }) { mut v =>
+                draw_pill(mut v, "bc_0", "Audio Glitch", s.bug_category == 0u8, c_crimson_hi(), .SetBugCategory { cat: 0u8 })
+                draw_pill(mut v, "bc_1", "UI / Controls", s.bug_category == 1u8, c_amber(), .SetBugCategory { cat: 1u8 })
+                draw_pill(mut v, "bc_2", "VST / Import", s.bug_category == 2u8, c_emerald(), .SetBugCategory { cat: 2u8 })
+                draw_pill(mut v, "bc_3", "Crash / Other", s.bug_category == 3u8, c_crimson(), .SetBugCategory { cat: 3u8 })
+            }
+
+            v.text("bug_t_h", "SHORT SUMMARY", sec_st)
+            v.field("bug_t_f", "e.g., Crackling when scrolling piano roll during playback", s.bug_title, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: field_st }) { move txt =>
+                .SetBugTitle { text: move txt }
+            }
+
+            v.text("bug_d_h", "WHAT HAPPENED / STEPS TO REPRODUCE", sec_st)
+            v.field("bug_d_f", "Describe what you clicked or played when the issue occurred...", s.bug_desc, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: field_st }) { move txt =>
+                .SetBugDesc { text: move txt }
+            }
+
+            v.text("bug_dg_h", "AUTO-ATTACHED DIAGNOSTICS (PRIVACY-SAFE)", sec_st)
+            v.col("bug_dg_box", ui.Box { gap: 3.0, style: diag_st }) { mut v =>
+                v.text("dg_1", "Version: RequiemDAW v2.0.0  |  Engine: ${eng_s}", mono_st)
+                v.text("dg_2", "Telemetry: DSP CPU ${cpu_u}%  |  Audio Underruns: ${s.audio_underruns}", mono_st)
+                v.text("dg_3", "Session: ${trunc_label(s.core.project.name, 32u64)} (${fmt_f1(s.core.project.bpm.to_f32())} BPM, ${s.core.project.tracks.len()} tracks)", mono_st)
+                v.text("dg_priv", "No local file paths, folders, or OS usernames are ever sent.", ok_st)
+            }
+
+            v.row("bug_foot", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                draw_pill(mut v, "bug_browse", "View Existing Issues", false, c_amber(), .OpenGitHubIssues)
+                v.row("bug_fr", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                    draw_pill(mut v, "bug_can", "Cancel", false, c_crimson(), .CloseBugModal)
+                    draw_pill(mut v, "bug_go", "Open Pre-Filled GitHub Issue ->", true, c_emerald(), .SubmitGitHubBug)
+                }
+            }
+        }
+        v.on_input { move ev =>
+            match ev.kind {
+                .Down { button: .Left, .. } => .Send(.CloseBugModal)
+                _ => .Pass
             }
         }
     }

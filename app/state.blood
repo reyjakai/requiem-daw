@@ -513,6 +513,13 @@ pub enum Msg {
     ClearRefTrack
     OpenPacksModal
     ClosePacksModal
+    OpenBugModal
+    CloseBugModal
+    SetBugCategory { cat: u8 }
+    SetBugTitle { text: str }
+    SetBugDesc { text: str }
+    SubmitGitHubBug
+    OpenGitHubIssues
     CloseTopModal
     DownloadVerifiedPack { idx: u64 }
     OpenPackUrl { url: str }
@@ -698,6 +705,13 @@ pub struct DawState {
     pub show_export_modal: bool = false
     pub show_packs_modal: bool = false
     pub show_shortcuts_modal: bool = false
+    pub show_bug_modal: bool = false
+    pub bug_category: u8 = 0u8
+    pub bug_title: str = ""
+    pub bug_desc: str = ""
+    pub audio_underruns: u32 = 0u32
+    pub browser_rescan_ticks: u64 = 0u64
+    pub preset_names: Vec<str> = []
     pub pack_dl_id: str = ""
     pub pack_dl_status: i32 = 0
     pub pack_dl_pct: i32 = 0
@@ -1110,6 +1124,10 @@ pub fn DawState.init() -> DawState needs { std.sys.Fs, requiem_native.NativeSys,
     } else {
         "${proj.name} (${fmt_f1(proj.bpm.to_f32())} BPM) — Headless/Offline Mode"
     }
+    let pnames: Vec<str> = []
+    for pr in requiem_core.SynthParams.presets() {
+        pnames.push(pr.preset_name.clone())
+    }
     let st = DawState {
         core: requiem_dsp.RenderCore.new(44100.0, move proj),
         audio_active: started,
@@ -1120,6 +1138,7 @@ pub fn DawState.init() -> DawState needs { std.sys.Fs, requiem_native.NativeSys,
         in_tmp_r: Vec.filled(2048u64, 0.0f32),
         want_maximized: want_max,
         has_autosave: has_auto,
+        preset_names: move pnames,
         suite_8bit: move s8,
         suite_16bit: move s16,
         custom_folders: move cfolders,
@@ -1191,7 +1210,7 @@ pub fn DawState.push_undo(mut s: DawState) {
 }
 
 pub fn DawState.any_modal_open(s: DawState) -> bool {
-    s.pending_song_action.is_some() || s.show_synth_rack || s.show_export_modal || s.show_packs_modal || s.show_shortcuts_modal || s.props_note_id.is_some()
+    s.pending_song_action.is_some() || s.show_synth_rack || s.show_export_modal || s.show_packs_modal || s.show_shortcuts_modal || s.show_bug_modal || s.props_note_id.is_some()
 }
 
 /// Keep `track_states`, `selected_track`, `active_track_ix`, `selected_pattern_id`, and drag/props IDs
@@ -1396,8 +1415,8 @@ pub fn DawState.active_pattern_index(s: DawState) -> Option<u64> {
 pub fn DawState.pump_audio(mut s: DawState) needs { requiem_native.NativeSys, requiem_core.VstHost, requiem_core.NamHost } {
     if !s.audio_active { return }
     let blocks: u64 = 0u64
-    let target: u32 = if s.core.playing { 8192u32 } else { 2048u32 }
-    while requiem_native.audio_queued_frames() < target && blocks < 6u64 {
+    let target: u32 = if s.core.playing { 10240u32 } else { 2048u32 }
+    while requiem_native.audio_queued_frames() < target && blocks < 12u64 {
         let t0 = requiem_native.monotonic_us()
         s.core.render_block(
             mut s.audio_buf_l.items.slice_mut(0u64, 512u64),
@@ -1411,6 +1430,7 @@ pub fn DawState.pump_audio(mut s: DawState) needs { requiem_native.NativeSys, re
         let _ = requiem_native.audio_push(s.audio_buf_l.view_of(), s.audio_buf_r.view_of())
         blocks += 1u64
     }
+    s.audio_underruns = requiem_native.audio_underruns()
 }
 
 priv fn DawState.is_selected_drum_kit(s: DawState) -> bool {
@@ -1532,11 +1552,14 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
         .AudioTick => {
             if !s.config_maximize_applied && s.want_maximized {
                 requiem_native.maximize_window()
-                if requiem_native.is_maximized() || s.load_anim_tick >= 12u64 {
+                if requiem_native.is_maximized() || s.load_anim_tick >= 20u64 {
                     s.config_maximize_applied = true
                 }
-            } else if s.config_maximize_applied && (s.load_anim_tick % 20u64 == 0u64) {
+            } else if s.config_maximize_applied && (s.load_anim_tick % 200u64 == 0u64) {
                 s.want_maximized = requiem_native.is_maximized()
+            }
+            if s.browser_rescan_ticks > 0u64 {
+                s.browser_rescan_ticks -= 1u64
             }
             // Pull live hardware audio input (guitar / vocal mic) when monitoring or recording an Audio Track!
             if s.audio_in_active {
@@ -1813,7 +1836,7 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             // Periodic crash-safe autosave every ~30s when idle and modified
             if s.autosave_dirty && !s.core.playing {
                 s.autosave_tick += 1u64
-                if s.autosave_tick >= 1200u64 {
+                if s.autosave_tick >= 2400u64 {
                     s.autosave_tick = 0u64
                     s.autosave_dirty = false
                     if requiem_native.env_appdata() is .Some(ad) {
@@ -1830,16 +1853,20 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
         }
         .TogglePlay => {
             s.core.playing = !s.core.playing
-            if s.core.playing && s.recording {
-                s.rec_buf_l.clear()
-                s.rec_buf_r.clear()
-                s.rec_start_beat = s.core.playhead_beat
-                s.rec_loop_clip_id = .None
-                s.rec_last_loop_pass = s.core.loop_pass_counter
-                if s.core.count_in_enabled {
-                    s.core.start_count_in_bar()
+            if s.core.playing {
+                if s.recording {
+                    s.rec_buf_l.clear()
+                    s.rec_buf_r.clear()
+                    s.rec_start_beat = s.core.playhead_beat
+                    s.rec_loop_clip_id = .None
+                    s.rec_last_loop_pass = s.core.loop_pass_counter
+                    if s.core.count_in_enabled {
+                        s.core.start_count_in_bar()
+                    }
                 }
-            } else if !s.core.playing {
+                // Immediately top up the hardware ring buffer on Play so the first beat never starves!
+                s.pump_audio()
+            } else {
                 s.core.count_in_beats_left = 0.0
                 s.core.release_all_seq_notes()
                 s.finalize_all_recorded_notes()
@@ -3877,7 +3904,20 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                     "A/B Reference: Listening to YOUR MIX"
                 }
             } else {
-                s.status_msg = "Load a Reference WAV track first!"
+                // No reference WAV loaded yet — open file picker directly instead of silently doing nothing!
+                if requiem_native.open_file_dialog(1) is .Some(path) {
+                    let loaded: Option<requiem_dsp.LoadedSample> = try requiem_dsp.load_wav_file(path)
+                    if move loaded is .Some(smp) {
+                        let bname = requiem_core.file_basename(path)
+                        s.core.set_reference_track(move smp, bname.clone())
+                        s.core.project.master_fx.ref_active = true
+                        s.status_msg = "Loaded & switched to REF: ${bname}"
+                    } else {
+                        s.status_msg = "Failed to decode reference WAV file"
+                    }
+                } else {
+                    s.status_msg = "Load a Reference WAV track first to compare A/B!"
+                }
             }
         }
         .ClearRefTrack => {
@@ -3886,7 +3926,7 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
         }
         .OpenPacksModal => {
             s.open_menu = .None
-            s.show_export_modal = false; s.show_synth_rack = false; s.props_note_id = .None
+            s.show_export_modal = false; s.show_synth_rack = false; s.show_bug_modal = false; s.props_note_id = .None
             s.show_packs_modal = true
         }
         .ClosePacksModal => {
@@ -3896,9 +3936,48 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 requiem_native.pack_reset_status()
             }
         }
+        .OpenBugModal => {
+            s.open_menu = .None
+            s.show_export_modal = false; s.show_synth_rack = false; s.show_packs_modal = false; s.show_shortcuts_modal = false; s.props_note_id = .None
+            s.audio_underruns = requiem_native.audio_underruns()
+            s.show_bug_modal = true
+        }
+        .CloseBugModal => s.show_bug_modal = false
+        .SetBugCategory { cat } => s.bug_category = cat
+        .SetBugTitle { text } => s.bug_title = move text
+        .SetBugDesc { text } => s.bug_desc = move text
+        .SubmitGitHubBug => {
+            s.audio_underruns = requiem_native.audio_underruns()
+            let url = build_github_bug_url(
+                s.bug_category,
+                s.bug_title,
+                s.bug_desc,
+                s.core.project.name,
+                s.core.project.bpm,
+                s.core.project.tracks.len(),
+                s.dsp_cpu_pct,
+                s.audio_underruns,
+                s.audio_active,
+            )
+            if requiem_native.open_https_url(url) {
+                s.show_bug_modal = false
+                s.status_msg = "Opened pre-filled GitHub Issue in your browser!"
+            } else {
+                s.status_msg = "Could not launch browser — visit github.com/reyjakai/requiem-daw/issues"
+            }
+        }
+        .OpenGitHubIssues => {
+            if requiem_native.open_https_url("https://github.com/reyjakai/requiem-daw/issues") {
+                s.status_msg = "Opened RequiemDAW GitHub Issues in your browser"
+            } else {
+                s.status_msg = "Could not launch browser — visit github.com/reyjakai/requiem-daw/issues"
+            }
+        }
         .CloseTopModal => {
             if s.pending_song_action.is_some() {
                 s.pending_song_action = .None
+            } else if s.show_bug_modal {
+                s.show_bug_modal = false
             } else if s.show_shortcuts_modal {
                 s.show_shortcuts_modal = false
             } else if s.show_packs_modal {
@@ -4646,6 +4725,7 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             }
         }
         .RefreshBrowser => {
+            s.pump_audio()
             s.flp_projects.clear()
             s.harmor_presets.clear()
             scan_all_fl_assets(mut s.flp_projects, mut s.harmor_presets)
@@ -4667,7 +4747,10 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 scan_custom_folder(std.path.join(ad, "RequiemDAW/packs"), 3u64, 96u64, mut s.portable_kits)
                 scan_ext_files(std.path.join(ad, "PrismDAW/kits"), ".prismkit", mut s.portable_kits)
             }
-            s.status_msg = "Refreshed Browser (${s.custom_files.len()} custom, ${s.flp_projects.len()} FLPs, ${s.harmor_presets.len()} Harmor)"
+            s.pump_audio()
+            s.browser_rescan_ticks = 90u64
+            let tot = s.suite_8bit.len() + s.suite_16bit.len() + s.custom_files.len() + s.portable_kits.len() + s.flp_projects.len() + s.harmor_presets.len() + s.user_presets.len()
+            s.status_msg = "Browser rescanned: ${tot} items (${s.portable_kits.len()} kits, ${s.custom_files.len()} custom, ${s.flp_projects.len()} FLPs)"
         }
         .HoverBrowserItem { kind, name, path } => s.hovered_browser = .Some(BrowserCtxTarget { kind, name: move name, path: move path })
         .OpenBrowserCtx { kind, name, path } => s.ctx_menu = .Some(BrowserCtxTarget { kind, name: move name, path: move path })
@@ -4678,7 +4761,11 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             s.status_msg = "Revealed in Explorer"
         }
 
-        .SeekBeat { beat } => { s.core.seek_beat(beat); requiem_native.audio_flush() }
+        .SeekBeat { beat } => {
+            s.core.seek_beat(beat)
+            requiem_native.audio_flush()
+            if s.core.playing { s.pump_audio() }
+        }
         .SetLoopStartBeat { beat } => {
             let sig = s.core.project.sig_at(beat)
             let bar_b = std.num.clamp(sig.0.to_u64(), 1u64, 16u64).to_f64() * (4.0 / std.num.clamp(sig.1.to_u64(), 1u64, 16u64).to_f64())
@@ -6788,4 +6875,97 @@ priv fn DawState.set_synth_param(mut s: DawState, param: SynthParamId, v: f32) {
         s.project_dirty = true
         s.autosave_dirty = true
     }
+}
+
+priv fn hex_nibble_upper(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 55u8 + n }
+}
+
+priv fn utf8_clamp(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes { return text.clone() }
+    let lim = max_bytes
+    while lim > 0u64 && (text.byte(lim) & 0xC0u8) == 0x80u8 { lim -= 1u64 }
+    text[0u64..lim].clone()
+}
+
+pub fn bug_category_label(cat: u8) -> str {
+    match cat {
+        0u8 => "Audio Glitch / Crackling"
+        1u8 => "UI / Controls Bug"
+        2u8 => "VST / File Import"
+        _ => "Crash / Other"
+    }
+}
+
+/// RFC 3986 percent-encoding for safe HTTPS query parameters (no spaces, quotes, or shell chars).
+pub fn url_encode_query(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() * 2u64 + 8u64)
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let unreserved = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8 || b == 95u8 || b == 46u8 || b == 126u8
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8) // '%'
+            out.push_byte(hex_nibble_upper((b >> 4u8) & 0x0Fu8))
+            out.push_byte(hex_nibble_upper(b & 0x0Fu8))
+        }
+    }
+    out.to_str() catch { _ => "" }
+}
+
+/// Build a safe, privacy-scrubbed pre-filled GitHub Issues URL (<= 1980 bytes) with live DAW diagnostics.
+pub fn build_github_bug_url(
+    category: u8,
+    user_title: str,
+    user_desc: str,
+    proj_name: str,
+    bpm: f64,
+    track_cnt: u64,
+    cpu_pct: f32,
+    underruns: u32,
+    audio_active: bool,
+) -> str {
+    let cat_lbl = bug_category_label(category)
+    let raw_title = if user_title.is_empty() {
+        "[${cat_lbl}] Bug report"
+    } else {
+        "[${cat_lbl}] ${utf8_clamp(user_title, 100u64)}"
+    }
+    let desc_clean = if user_desc.is_empty() {
+        "(Describe what happened and how to reproduce it)"
+    } else {
+        utf8_clamp(user_desc, 380u64)
+    }
+    let eng_s = if audio_active { "Active (44.1 kHz)" } else { "Offline" }
+    let cpu_u = std.num.clamp(std.f32.round(cpu_pct).to_u64(), 0u64, 999u64)
+    let safe_proj = utf8_clamp(proj_name, 64u64)
+    let raw_body = "### Description\n${desc_clean}\n\n### Steps to Reproduce\n1. \n2. \n\n### RequiemDAW Diagnostics\n- **Version:** v2.0.0 (Blood + Native Audio)\n- **Category:** ${cat_lbl}\n- **Audio Engine:** ${eng_s} | DSP CPU: ${cpu_u}% | Underruns: ${underruns}\n- **Project:** ${safe_proj} (${fmt_f1(bpm.to_f32())} BPM, ${track_cnt} tracks)\n"
+    let base = "https://github.com/reyjakai/requiem-daw/issues/new?title=${url_encode_query(raw_title)}&body=${url_encode_query(raw_body)}"
+    if base.len() <= 1980u64 { return base }
+    // Safe truncation that never cuts inside a `%XX` escape sequence!
+    let cut: u64 = 1980u64
+    if cut >= 1u64 && base.byte(cut - 1u64) == 37u8 { cut -= 1u64 }
+    else if cut >= 2u64 && base.byte(cut - 2u64) == 37u8 { cut -= 2u64 }
+    base[0u64..cut].clone()
+}
+
+test "url_encode_query and GitHub bug report URL are safe and bounded" {
+    let enc = url_encode_query("Audio glitch & pop \"test\" 100%")
+    assert(!enc.contains(" "))
+    assert(!enc.contains("\""))
+    assert(!enc.contains("&"))
+    assert(enc.contains("%20"))
+    assert(enc.contains("%22"))
+    assert(enc.contains("%25"))
+
+    let url = build_github_bug_url(0u8, "Crackling on play", "Happens when scrolling\nfast", "Cyberspace", 140.0, 6u64, 18.4, 2u32, true)
+    assert(url.starts_with("https://github.com/reyjakai/requiem-daw/issues/new?title="))
+    assert(url.contains("&body="))
+    assert(url.len() <= 1980u64)
+    assert(!url.contains(" "))
+    assert(!url.contains("\""))
 }

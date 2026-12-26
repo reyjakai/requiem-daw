@@ -775,8 +775,8 @@ void req_pack_reset_status(void) {
 }
 
 int32_t req_open_url(const uint8_t *url, size_t url_len) {
-    if (!url || url_len < 12 || url_len > 500) return 0;
-    char u[512];
+    if (!url || url_len < 12 || url_len > 2040) return 0;
+    char u[2048];
     memcpy(u, url, url_len);
     u[url_len] = '\0';
     if (strncmp(u, "https://", 8) != 0) return 0; // strictly https only!
@@ -785,8 +785,8 @@ int32_t req_open_url(const uint8_t *url, size_t url_len) {
         if (c < 33 || c == '"' || c == '\'' || c == '`' || c == '|' || c == ';') return 0;
     }
 #ifdef _WIN32
-    WCHAR wu[512];
-    if (MultiByteToWideChar(CP_UTF8, 0, u, -1, wu, 512) <= 0) return 0;
+    WCHAR wu[2048];
+    if (MultiByteToWideChar(CP_UTF8, 0, u, -1, wu, 2048) <= 0) return 0;
     HINSTANCE r = ShellExecuteW(NULL, L"open", wu, NULL, NULL, SW_SHOWNORMAL);
     return ((intptr_t)r > 32) ? 1 : 0;
 #elif defined(__APPLE__)

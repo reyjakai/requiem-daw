@@ -23,7 +23,7 @@
 #define REQ_RING_CAP   32768u  // Power of two stereo frames (~743 ms max buffer)
 #define REQ_RING_MASK  (REQ_RING_CAP - 1u)
 #define REQ_BUF_FRAMES 512u    // ~11.6 ms per hardware block
-#define REQ_NUM_HDRS   6u
+#define REQ_NUM_HDRS   8u
 
 static float          g_ring_l[REQ_RING_CAP];
 static float          g_ring_r[REQ_RING_CAP];
@@ -35,6 +35,10 @@ static HANDLE         g_audio_thread = NULL;
 static HWAVEOUT       g_wave_out = NULL;
 static uint32_t       g_sample_rate = 44100u;
 static volatile LONG  g_ring_flush_req = 0;
+static float          g_last_out_l = 0.0f;
+static float          g_last_out_r = 0.0f;
+static int            g_out_was_active = 0;
+static int            g_fade_in_next = 0;
 
 static inline int16_t float_to_i16(float x) {
     if (!(x == x)) return 0; // NaN guard
@@ -46,34 +50,75 @@ static inline int16_t float_to_i16(float x) {
 static void fill_wave_block(int16_t *dst, uint32_t frames) {
     LONG r = InterlockedCompareExchange(&g_ring_read, 0, 0);
     LONG w = InterlockedCompareExchange(&g_ring_write, 0, 0);
-    if (InterlockedExchange(&g_ring_flush_req, 0) != 0) {
+    int flushed = (InterlockedExchange(&g_ring_flush_req, 0) != 0);
+    if (flushed) {
         r = w;
         InterlockedExchange(&g_ring_read, r);
+        g_fade_in_next = 1;
     }
     uint32_t avail = (uint32_t)(w - r);
     if (avail > REQ_RING_CAP) avail = 0;
 
     uint32_t n = frames < avail ? frames : avail;
-    if (n < frames && n > 0) {
+    if (!flushed && n < frames && (n > 0 || g_out_was_active)) {
         InterlockedIncrement(&g_underruns);
     }
+
+    float max_abs = 0.0f;
+    float last_l = g_last_out_l;
+    float last_r = g_last_out_r;
+
     for (uint32_t i = 0; i < n; i++) {
         uint32_t idx = ((uint32_t)r + i) & REQ_RING_MASK;
-        dst[i * 2u]      = float_to_i16(g_ring_l[idx]);
-        dst[i * 2u + 1u] = float_to_i16(g_ring_r[idx]);
-    }
-    for (uint32_t i = n; i < frames; i++) {
-        dst[i * 2u]      = 0;
-        dst[i * 2u + 1u] = 0;
+        float fl = g_ring_l[idx];
+        float fr = g_ring_r[idx];
+        if (!(fl == fl)) fl = 0.0f;
+        if (!(fr == fr)) fr = 0.0f;
+        if (g_fade_in_next && i < 32u) {
+            float g = (float)(i + 1u) / 32.0f;
+            fl *= g;
+            fr *= g;
+        }
+        float a = fabsf(fl) > fabsf(fr) ? fabsf(fl) : fabsf(fr);
+        if (a > max_abs) max_abs = a;
+        dst[i * 2u]      = float_to_i16(fl);
+        dst[i * 2u + 1u] = float_to_i16(fr);
+        last_l = fl;
+        last_r = fr;
     }
     if (n > 0) {
+        g_fade_in_next = 0;
         InterlockedExchange(&g_ring_read, r + (LONG)n);
     }
+
+    if (n < frames) {
+        // Smooth 64-sample (~1.45ms) anti-click ramp to zero on flush or starvation!
+        uint32_t rem = frames - n;
+        uint32_t ramp = rem < 64u ? rem : 64u;
+        for (uint32_t k = 0; k < ramp; k++) {
+            float g = 1.0f - (float)(k + 1u) / (float)ramp;
+            dst[(n + k) * 2u]      = float_to_i16(last_l * g);
+            dst[(n + k) * 2u + 1u] = float_to_i16(last_r * g);
+        }
+        for (uint32_t i = n + ramp; i < frames; i++) {
+            dst[i * 2u]      = 0;
+            dst[i * 2u + 1u] = 0;
+        }
+        last_l = 0.0f;
+        last_r = 0.0f;
+        g_out_was_active = 0;
+        g_fade_in_next = 1;
+    } else {
+        g_out_was_active = (max_abs > 0.0005f) ? 1 : 0;
+    }
+    g_last_out_l = last_l;
+    g_last_out_r = last_r;
 }
 
 static DWORD WINAPI req_audio_thread_proc(LPVOID param) {
     (void)param;
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    timeBeginPeriod(1);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
 
     HANDLE evt = CreateEventW(NULL, FALSE, FALSE, NULL);
     WAVEFORMATEX wfx;
@@ -87,9 +132,15 @@ static DWORD WINAPI req_audio_thread_proc(LPVOID param) {
 
     if (waveOutOpen(&g_wave_out, WAVE_MAPPER, &wfx, (DWORD_PTR)evt, 0, CALLBACK_EVENT) != MMSYSERR_NOERROR) {
         if (evt) CloseHandle(evt);
+        timeEndPeriod(1);
         InterlockedExchange(&g_audio_run, 0);
         return 1;
     }
+
+    g_last_out_l = 0.0f;
+    g_last_out_r = 0.0f;
+    g_out_was_active = 0;
+    g_fade_in_next = 1;
 
     int16_t *pcm_bufs[REQ_NUM_HDRS];
     WAVEHDR  hdrs[REQ_NUM_HDRS];
@@ -103,14 +154,17 @@ static DWORD WINAPI req_audio_thread_proc(LPVOID param) {
         waveOutWrite(g_wave_out, &hdrs[i], sizeof(WAVEHDR));
     }
 
+    // Strict FIFO submission cursor guarantees completed buffers NEVER reorder across wrap-around!
+    uint32_t next_hdr = 0;
     while (InterlockedCompareExchange(&g_audio_run, 0, 0) != 0) {
-        WaitForSingleObject(evt, 15);
-        for (uint32_t i = 0; i < REQ_NUM_HDRS; i++) {
-            if (hdrs[i].dwFlags & WHDR_DONE) {
-                fill_wave_block(pcm_bufs[i], REQ_BUF_FRAMES);
-                hdrs[i].dwFlags &= ~WHDR_DONE;
-                waveOutWrite(g_wave_out, &hdrs[i], sizeof(WAVEHDR));
-            }
+        WaitForSingleObject(evt, 10);
+        uint32_t drained = 0;
+        while (drained < REQ_NUM_HDRS && (hdrs[next_hdr].dwFlags & WHDR_DONE)) {
+            fill_wave_block(pcm_bufs[next_hdr], REQ_BUF_FRAMES);
+            hdrs[next_hdr].dwFlags &= ~WHDR_DONE;
+            waveOutWrite(g_wave_out, &hdrs[next_hdr], sizeof(WAVEHDR));
+            next_hdr = (next_hdr + 1u) % REQ_NUM_HDRS;
+            drained++;
         }
     }
 
@@ -122,6 +176,7 @@ static DWORD WINAPI req_audio_thread_proc(LPVOID param) {
     waveOutClose(g_wave_out);
     g_wave_out = NULL;
     if (evt) CloseHandle(evt);
+    timeEndPeriod(1);
     return 0;
 }
 
@@ -978,6 +1033,9 @@ static BOOL CALLBACK enum_own_win_cb(HWND hw, LPARAM lp) {
 }
 
 static HWND find_own_main_hwnd(void) {
+    if (g_own_hwnd_found && IsWindow(g_own_hwnd_found) && IsWindowVisible(g_own_hwnd_found)) {
+        return g_own_hwnd_found;
+    }
     g_own_hwnd_found = NULL;
     EnumWindows(enum_own_win_cb, (LPARAM)GetCurrentProcessId());
     if (g_own_hwnd_found) return g_own_hwnd_found;

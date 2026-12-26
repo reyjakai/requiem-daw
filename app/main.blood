@@ -107,6 +107,7 @@ fn draw_studio(s: DawState, mut v: ui.View<Msg>) {
         draw_export_modal_overlay(s, mut v)
         draw_packs_modal_overlay(s, mut v)
         draw_shortcuts_modal_overlay(s, mut v)
+        draw_bug_report_modal_overlay(s, mut v)
         draw_unsaved_modal_overlay(s, mut v)
     }
 }
@@ -1396,6 +1397,9 @@ pub fn main() -> u8 {
         if std.sys.Env.var("REQUIEM_OPEN_PACKS") is .Some(v) {
             if v == "1" { state.show_packs_modal = true }
         }
+        if std.sys.Env.var("REQUIEM_OPEN_BUG") is .Some(v) {
+            if v == "1" { state.show_bug_modal = true }
+        }
         if std.sys.Env.var("REQUIEM_BOSS_DEMO") is .Some(v) {
             if v == "1" {
                 state.core.set_project(requiem_core.Project.boss_battle_metal())
@@ -1553,7 +1557,7 @@ pub fn main() -> u8 {
             clean = false
             r.sh.clear()
             r.sh.window(ui.app.MAIN, "REQUIEM — Obsidian Studio DAW (Blood)", 1520.0, 920.0)
-            r.sh.every("audio_tick", std.time.millis(25), Msg.AudioTick)
+            r.sh.every("audio_tick", std.time.millis(12), Msg.AudioTick)
             r.reconcile_windows()
             if !opened {
                 if !r.is_open(ui.app.MAIN) {
