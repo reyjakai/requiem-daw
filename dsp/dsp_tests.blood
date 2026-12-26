@@ -1447,3 +1447,53 @@ test "v2.0.0 End-to-End DSP: Physical Modeling Guitar/Organ, Studio FX V2 & Cast
         assert(rms_stereo(off_cv.0.view_of(), off_cv.1.view_of()) > 0.04)
     }
 }
+
+priv fn check_demo_headroom(move proj: requiem_core.Project, start_beat: f64, blocks: u64) needs { std.sys.Fs, requiem_core.VstHost, requiem_core.NamHost } {
+    let c = RenderCore.new(44100.0, move proj)
+    for tr in c.project.tracks {
+        if tr.instrument is .Vst { params } {
+            if params.kit_path is .Some(kp) {
+                let kit_opt: Option<requiem_core.RequiemKit> = try requiem_core.load_kit_file(kp)
+                if move kit_opt is .Some(kit) {
+                    c.set_track_kit(tr.id, .Some(move kit))
+                }
+            }
+        }
+    }
+    c.offline_exporting = true
+    c.playing = true
+    c.playhead_beat = start_beat
+    let bl = Vec.filled(512u64, 0.0f32)
+    let br = Vec.filled(512u64, 0.0f32)
+    for _ in 0..blocks {
+        c.render_block(mut bl.items.slice_mut(0u64, 512u64), mut br.items.slice_mut(0u64, 512u64))
+        for ti in 0..c.project.tracks.len() {
+            if ti < MAX_METER_TRACKS {
+                // VU meter red clip LED starts at sqrt(peak) >= 0.875 (peak >= 0.765 = -2.3 dBFS).
+                assert(std.f32.max(c.track_peaks_l[ti], c.track_peaks_r[ti]) < 0.76)
+            }
+        }
+    }
+}
+
+test "all built-in demo songs have clean per-track headroom with zero red-LED channel clipping" {
+    provide { std.sys.Host, requiem_core.VstHost.Null, requiem_core.NamHost.Null } {
+        check_demo_headroom(requiem_core.Project.castlevania_gothic_v2(), 32.0, 36u64)
+        check_demo_headroom(requiem_core.Project.chrono_snes_rpg_v2(), 12.0, 32u64)
+        check_demo_headroom(requiem_core.Project.cyber_industrial_boss_v2(), 16.0, 36u64)
+        check_demo_headroom(requiem_core.Project.boss_battle_metal(), 0.0, 32u64)
+        check_demo_headroom(requiem_core.Project.prog_djent_7_8(), 0.0, 32u64)
+        check_demo_headroom(requiem_core.Project.nes_castlevania_arp(), 0.0, 32u64)
+        check_demo_headroom(requiem_core.Project.orchestral_boss_5_4(), 0.0, 32u64)
+        check_demo_headroom(requiem_core.Project.default_starter_beat(), 0.0, 28u64)
+        let jfiles = ["assets/cyberspace.requiem.json", "assets/cyberspace_16bit.requiem.json", "assets/cyberspace_retro_suite.requiem.json"]
+        for jf in jfiles {
+            let txt = std.sys.Fs.read_text(jf) catch { _ => "" }
+            if !txt.is_empty() {
+                if (try requiem_core.decode_project_json(txt)) is .Ok(jp) {
+                    check_demo_headroom(move jp, 16.0, 32u64)
+                }
+            }
+        }
+    }
+}

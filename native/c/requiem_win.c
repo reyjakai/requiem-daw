@@ -960,23 +960,50 @@ int32_t req_poll_middle_drag(float *out_vals, size_t out_len) {
     return 1;
 }
 
-void req_maximize_window(void) {
-    HWND fg = GetForegroundWindow();
-    if (!fg) return;
+static HWND g_own_hwnd_found = NULL;
+static int  g_last_maximized = 1;
+
+static BOOL CALLBACK enum_own_win_cb(HWND hw, LPARAM lp) {
+    DWORD target_pid = (DWORD)lp;
     DWORD pid = 0;
-    GetWindowThreadProcessId(fg, &pid);
-    if (pid == GetCurrentProcessId()) {
-        ShowWindow(fg, SW_MAXIMIZE);
+    GetWindowThreadProcessId(hw, &pid);
+    if (pid == target_pid && IsWindowVisible(hw) && GetWindow(hw, GW_OWNER) == NULL) {
+        LONG style = GetWindowLongW(hw, GWL_STYLE);
+        if ((style & WS_CHILD) == 0) {
+            g_own_hwnd_found = hw;
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+static HWND find_own_main_hwnd(void) {
+    g_own_hwnd_found = NULL;
+    EnumWindows(enum_own_win_cb, (LPARAM)GetCurrentProcessId());
+    if (g_own_hwnd_found) return g_own_hwnd_found;
+    HWND fg = GetForegroundWindow();
+    if (fg) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(fg, &pid);
+        if (pid == GetCurrentProcessId()) return fg;
+    }
+    return NULL;
+}
+
+void req_maximize_window(void) {
+    HWND hw = find_own_main_hwnd();
+    if (hw) {
+        ShowWindow(hw, SW_MAXIMIZE);
+        g_last_maximized = IsZoomed(hw) ? 1 : 1;
     }
 }
 
 int32_t req_is_maximized(void) {
-    HWND fg = GetForegroundWindow();
-    if (!fg) return 0;
-    DWORD pid = 0;
-    GetWindowThreadProcessId(fg, &pid);
-    if (pid != GetCurrentProcessId()) return 0;
-    return IsZoomed(fg) ? 1 : 0;
+    HWND hw = find_own_main_hwnd();
+    if (hw && IsWindow(hw)) {
+        g_last_maximized = IsZoomed(hw) ? 1 : 0;
+    }
+    return g_last_maximized;
 }
 
 // ============================================================================

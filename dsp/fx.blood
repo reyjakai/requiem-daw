@@ -831,6 +831,9 @@ pub fn TrackFxProcessor.process_block(
                     r = convolve_fir(p.conv_hist_r.view_of(), p.ir_mesa.view_of(), h_idx)
                 }
                 p.conv_idx += 1u64
+                // Compensate for Parseval passband gain (~4x) of L2-normalized bandpass 4x12 Cabinet FIR IRs!
+                l *= 0.24
+                r *= 0.24
             }
             l *= 0.88
             r *= 0.88
@@ -846,8 +849,8 @@ pub fn TrackFxProcessor.process_block(
             // Asymmetric MOSFET distortion on upper harmonics + tone shaper
             let grit_l = p.bg_tone_l.lp(std.f32.tanh((hi_l + 0.04) * bg_drive) - std.f32.tanh(0.04 * bg_drive) * 0.5, bg_tone_c)
             let grit_r = p.bg_tone_r.lp(std.f32.tanh((hi_r + 0.04) * bg_drive) - std.f32.tanh(0.04 * bg_drive) * 0.5, bg_tone_c)
-            l = sub_mono + hi_l * (1.0 - bg_blend * 0.65) + grit_l * bg_blend * 0.78
-            r = sub_mono + hi_r * (1.0 - bg_blend * 0.65) + grit_r * bg_blend * 0.78
+            l = (sub_mono + hi_l * (1.0 - bg_blend * 0.65) + grit_l * bg_blend * 0.78) * 0.78
+            r = (sub_mono + hi_r * (1.0 - bg_blend * 0.65) + grit_r * bg_blend * 0.78) * 0.78
         }
 
         // 2. VGM Crusher (Bitcrusher & Sample-Rate Decimator)
@@ -862,22 +865,25 @@ pub fn TrackFxProcessor.process_block(
             r = r * (1.0 - crush_mix) + p.crush_hold_r * crush_mix
         }
 
-        // 3. Drum Smash (Transient Attack Punch + Bus Compressor + Tight Room)
+        // 3. Drum Smash (Transient Attack Punch + Unity-Calibrated Bus Compressor + Tight Room)
         if fx.drum_fx_enabled {
             let pk = std.f32.max(std.f32.abs(l), std.f32.abs(r))
             p.env_fast += (pk - p.env_fast) * (if pk > p.env_fast { 0.18 } else { 0.008 })
             p.env_slow += (pk - p.env_slow) * (if pk > p.env_slow { 0.012 } else { 0.002 })
-            let trans = std.f32.clamp((p.env_fast - p.env_slow) * 6.0, 0.0, 1.5)
-            let punch_g = 1.0 + trans * std.f32.clamp(fx.drum_punch, 0.0, 1.0) * 1.4
+            let trans = std.f32.clamp((p.env_fast - p.env_slow) * 6.0, 0.0, 1.35)
+            let punch_g = 1.0 + trans * std.f32.clamp(fx.drum_punch, 0.0, 1.0) * 1.05
             l *= punch_g
             r *= punch_g
 
             let smash = std.f32.clamp(fx.drum_smash, 0.0, 1.0)
             if smash > 0.01 {
                 let comp_g = 1.0 / (1.0 + p.env_fast * smash * 3.8)
-                let makeup = 1.0 + smash * 0.95
-                l = std.f32.tanh(l * comp_g * makeup)
-                r = std.f32.tanh(r * comp_g * makeup)
+                let makeup = 0.78 + smash * 0.44
+                l = std.f32.tanh(l * comp_g * makeup) * 0.84
+                r = std.f32.tanh(r * comp_g * makeup) * 0.84
+            } else {
+                l = std.f32.tanh(l * 0.88) * 0.88
+                r = std.f32.tanh(r * 0.88) * 0.88
             }
 
             let rm = std.f32.clamp(fx.drum_room, 0.0, 1.0)
@@ -886,11 +892,11 @@ pub fn TrackFxProcessor.process_block(
                 let rlen_r = p.room_buf_r.len()
                 let rl = p.room_buf_l[p.room_idx % rlen_l]
                 let rr = p.room_buf_r[p.room_idx % rlen_r]
-                p.room_buf_l[p.room_idx % rlen_l] = l + rr * 0.42
-                p.room_buf_r[p.room_idx % rlen_r] = r + rl * 0.42
+                p.room_buf_l[p.room_idx % rlen_l] = l + rr * 0.40
+                p.room_buf_r[p.room_idx % rlen_r] = r + rl * 0.40
                 p.room_idx += 1u64
-                l += rl * rm * 0.55
-                r += rr * rm * 0.55
+                l = l * (1.0 - rm * 0.20) + rl * rm * 0.34
+                r = r * (1.0 - rm * 0.20) + rr * rm * 0.34
             }
         }
 

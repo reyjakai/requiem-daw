@@ -1012,11 +1012,12 @@ pub fn load_saved_maximized() -> bool needs { std.sys.Fs, requiem_native.NativeS
     if requiem_native.env_appdata() is .Some(ad) {
         let cfg = std.path.join(ad, "RequiemDAW/config.json")
         let txt = std.sys.Fs.read_text(cfg) catch { _ => "" }
-        if txt.contains("\"maximized\":true") || txt.contains("\"maximized\": true") {
-            return true
+        if txt.contains("\"window_mode\":\"windowed\"") || txt.contains("\"window_mode\": \"windowed\"") {
+            return false
         }
     }
-    false
+    // Open fullscreen windowed (maximized) by default!
+    true
 }
 
 pub fn load_custom_folders() -> Vec<str> needs { std.sys.Fs, requiem_native.NativeSys } {
@@ -1061,7 +1062,11 @@ pub fn save_window_config(maximized: bool) needs { std.sys.Fs, requiem_native.Na
         let dir = std.path.join(ad, "RequiemDAW")
         let _ = std.sys.Fs.make_dir_all(dir) catch { _ => () }
         let cfg = std.path.join(dir, "config.json")
-        let body = if maximized { "{\"maximized\":true}\n" } else { "{\"maximized\":false}\n" }
+        let body = if maximized {
+            "{\"window_mode\":\"maximized\",\"maximized\":true}\n"
+        } else {
+            "{\"window_mode\":\"windowed\",\"maximized\":false}\n"
+        }
         let _ = std.sys.write_text(cfg, body) catch { _ => () }
     }
 }
@@ -1523,9 +1528,13 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
     match move msg {
         .Noop => {}
         .AudioTick => {
-            if !s.config_maximize_applied && s.want_maximized && s.load_anim_tick >= 4u64 {
-                s.config_maximize_applied = true
+            if !s.config_maximize_applied && s.want_maximized {
                 requiem_native.maximize_window()
+                if requiem_native.is_maximized() || s.load_anim_tick >= 12u64 {
+                    s.config_maximize_applied = true
+                }
+            } else if s.config_maximize_applied && (s.load_anim_tick % 20u64 == 0u64) {
+                s.want_maximized = requiem_native.is_maximized()
             }
             // Pull live hardware audio input (guitar / vocal mic) when monitoring or recording an Audio Track!
             if s.audio_in_active {

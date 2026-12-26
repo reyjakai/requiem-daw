@@ -1561,6 +1561,9 @@ pub fn main() -> u8 {
                     return 2u8
                 }
                 opened = true
+                if state.want_maximized {
+                    requiem_native.maximize_window()
+                }
             }
             let pump = r.begin_pre_shell()
             loop {

@@ -4838,8 +4838,8 @@ pub fn Project.boss_battle_metal() -> Project {
         name: "Metal Bass",
         color: track_palette(1u64),
         instrument: .Synth { params: SynthParams.preset_punch_bass() },
-        volume: 0.84,
-        fx: TrackFxParams { mono_bass: true, bass_grit_enabled: true, bass_grit_drive: 0.62, bass_grit_blend: 0.48, bass_grit_tone: 0.65, eq_low_db: 3.0, eq_high_db: 1.0 },
+        volume: 0.62,
+        fx: TrackFxParams { mono_bass: true, bass_grit_enabled: true, bass_grit_drive: 0.62, bass_grit_blend: 0.48, bass_grit_tone: 0.65, eq_low_db: 2.0, eq_high_db: 1.0 },
         clips: [PlaylistClip { id: mbc, pattern_id: mb_pat_id, start_beat: 0.0, length_beats: 32.0 }],
     })
 
@@ -4971,7 +4971,7 @@ pub fn Project.prog_djent_7_8() -> Project {
     p.tracks.push(Track {
         id: p.alloc_id(), name: "Darkglass Bass", color: track_palette(1u64),
         instrument: .Synth { params: SynthParams.preset_punch_bass() },
-        volume: 0.82,
+        volume: 0.68,
         fx: TrackFxParams { mono_bass: true, bass_grit_enabled: true, bass_grit_drive: 0.65, bass_grit_blend: 0.52, bass_grit_tone: 0.68 },
         clips: [PlaylistClip { id: p.alloc_id(), pattern_id: b_pid, start_beat: 0.0, length_beats: 28.0 }],
     })
@@ -5066,7 +5066,7 @@ pub fn Project.nes_castlevania_arp() -> Project {
     p.tracks.push(Track {
         id: p.alloc_id(), name: "Chip/Metal Kit", color: track_palette(3u64),
         instrument: .Sampler { params: SamplerParams.drum_kit() },
-        volume: 0.78,
+        volume: 0.58,
         clips: [PlaylistClip { id: p.alloc_id(), pattern_id: p4, start_beat: 0.0, length_beats: 32.0 }],
     })
     p
