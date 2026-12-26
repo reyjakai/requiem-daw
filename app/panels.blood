@@ -107,7 +107,7 @@ pub fn draw_header(s: DawState, mut v: ui.View<Msg>) {
                     let ci_n = std.num.max(std.f64.ceil(s.core.count_in_beats_left / click_step).to_u64(), 1u64)
                     v.text("lcd_time", "IN: ${ci_n}  ", ci_txt_st)
                 } else {
-                    v.text("lcd_time", fmt_lcd(s.core.playhead_beat), lcd_txt_st)
+                    v.text("lcd_time", fmt_lcd_sig(s.core.playhead_beat, sig_cur.0, sig_cur.1), lcd_txt_st)
                 }
                 draw_mini_vu_h(mut v, "hdr_vu", 42.0, 12.0, s.core.master_peak_l, s.core.master_peak_r)
                 draw_mini_scope(mut v, "hdr_scope", 44.0, 16.0, s.core.scope_samples.view_of())
@@ -176,6 +176,7 @@ pub fn draw_open_menu(s: DawState, mut v: ui.View<Msg>) {
                 draw_pill(mut v, "v_br", "Browser", s.show_browser, c_crimson(), .ToggleBrowser)
                 draw_pill(mut v, "v_pl", "Playlist", s.show_playlist, c_crimson(), .TogglePlaylist)
                 draw_pill(mut v, "v_au", "Automation", s.show_automation, c_crimson(), .ToggleAutomation)
+                draw_pill(mut v, "v_st", "Step Seq", s.show_step_seq, c_amber(), .ToggleStepSeq)
                 draw_pill(mut v, "v_mx", "Mixer", s.show_mixer, c_crimson(), .ToggleMixer)
                 draw_pill(mut v, "v_in", "Inspector", s.show_inspector, c_crimson(), .ToggleInspector)
                 draw_pill(mut v, "v_rk", "Synth Rack", s.show_synth_rack, c_crimson(), .ToggleSynthRack)
@@ -1276,9 +1277,10 @@ pub fn draw_synth_rack_overlay(s: DawState, mut v: ui.View<Msg>) {
                     draw_pill(mut v, "rt_osc", "1. OSC & CHAOS", s.synth_rack_tab == .OscTimbre, c_crimson(), .SetSynthRackTab { tab: .OscTimbre })
                     draw_pill(mut v, "rt_flt", "2. FILTER & LFO", s.synth_rack_tab == .FilterMod, c_emerald(), .SetSynthRackTab { tab: .FilterMod })
                     draw_pill(mut v, "rt_afx", "3. ARGENT & FX", s.synth_rack_tab == .ArgentFx, c_amber(), .SetSynthRackTab { tab: .ArgentFx })
-                    draw_pill(mut v, "rt_pre", "4. PRESETS (34)", s.synth_rack_tab == .Presets, c_crimson_hi(), .SetSynthRackTab { tab: .Presets })
+                    draw_pill(mut v, "rt_pre", "4. PRESETS (37)", s.synth_rack_tab == .Presets, c_crimson_hi(), .SetSynthRackTab { tab: .Presets })
                 }
-                let readout = "Filt: ${requiem_core.synth_filter_mode_label(params.filter_mode)} (${params.filter_cutoff.to_u64()}Hz)  |  Dist: ${requiem_core.synth_dist_mode_label(params.dist_mode)}  |  DOOM FB: ${(params.doom_feedback * 100.0).to_u64()}%  |  OTT: ${(params.ott_mix * 100.0).to_u64()}%"
+                let arp_tag = if params.arp_mode > 0u8 { "  |  Arp: ${requiem_core.synth_arp_rate_label(params.arp_rate_mode)} ${requiem_core.synth_arp_xy_label(params.arp_semi_x, params.arp_semi_y)}" } else { "" }
+                let readout = "Filt: ${requiem_core.synth_filter_mode_label(params.filter_mode)} (${params.filter_cutoff.to_u64()}Hz)  |  Dist: ${requiem_core.synth_dist_mode_label(params.dist_mode)}${arp_tag}"
                 v.text("rk_stat", readout, dim_st)
             }
 
@@ -1467,6 +1469,25 @@ pub fn draw_synth_rack_overlay(s: DawState, mut v: ui.View<Msg>) {
                             }
                         }
                     }
+
+                    // Row 3: Authentic Hardware Chiptune Arpeggiator (NES 60Hz NTSC / C64 50Hz PAL / GameBoy Sync 0xy!)
+                    v.row("t2_r3", ui.Box { gap: 10.0 }) { mut v =>
+                        v.col("m_arp", ui.Box { w: .Fill, gap: 6.0, style: module_st }) { mut v =>
+                            v.row("ah", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                                v.text("h", "HARDWARE CHIPTUNE ARPEGGIATOR (NES 2A03 / C64 SID / GAME BOY 0xy)", sec_st)
+                                v.text("ast", "Phase-continuous frequency divider — zero clicks!", dim_st)
+                            }
+                            v.row("ab", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                                draw_pill(mut v, "arp_m", "Mode: ${requiem_core.synth_arp_mode_label(params.arp_mode)}", params.arp_mode > 0u8, c_crimson_hi(), .ToggleSynth { which: .ArpModeCycle })
+                                draw_pill(mut v, "arp_r", "Clock: ${requiem_core.synth_arp_rate_label(params.arp_rate_mode)}", params.arp_mode > 0u8, c_amber(), .ToggleSynth { which: .ArpRateCycle })
+                                draw_pill(mut v, "arp_c", "Chord: ${requiem_core.synth_arp_xy_label(params.arp_semi_x, params.arp_semi_y)}", params.arp_mode == 1u8, c_emerald(), .ToggleSynth { which: .ArpChordCycle })
+                                draw_pill(mut v, "arp_x", "X: +${params.arp_semi_x}st", params.arp_mode == 1u8, c_crimson(), .ToggleSynth { which: .ArpXInc })
+                                draw_pill(mut v, "arp_y", "Y: +${params.arp_semi_y}st", params.arp_mode == 1u8, c_crimson(), .ToggleSynth { which: .ArpYInc })
+                                draw_pill(mut v, "arp_o", "Oct: ${params.arp_octaves}", params.arp_octaves > 1u8, c_amber(), .ToggleSynth { which: .ArpOctCycle })
+                                draw_pill(mut v, "arp_d", "Dir: ${requiem_core.synth_arp_dir_label(params.arp_dir)}", params.arp_dir > 0u8, c_emerald(), .ToggleSynth { which: .ArpDirCycle })
+                            }
+                        }
+                    }
                 }
 
                 .ArgentFx => {
@@ -1597,6 +1618,14 @@ pub fn draw_synth_rack_overlay(s: DawState, mut v: ui.View<Msg>) {
                         v.row("pr_c4", ui.Box { gap: 5.0 }) { mut v =>
                             for i in 12..16u64 {
                                 draw_pill(mut v, "rkp_${i}", presets[i].preset_name, params.preset_name == presets[i].preset_name, c_crimson(), .ApplySynthPreset { preset_idx: i })
+                            }
+                        }
+                        v.text("h3", "HARDWARE CHIPTUNE ARPEGGIATOR PRESETS (60Hz NTSC / 50Hz PAL / 1/32 SYNC)", sec_st)
+                        v.row("pr_c5", ui.Box { gap: 5.0 }) { mut v =>
+                            for i in 34..37u64 {
+                                if i < presets.len() {
+                                    draw_pill(mut v, "rkp_${i}", presets[i].preset_name, params.preset_name == presets[i].preset_name, c_amber(), .ApplySynthPreset { preset_idx: i })
+                                }
                             }
                         }
                     }

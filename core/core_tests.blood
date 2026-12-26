@@ -44,9 +44,9 @@ test "midi export and import round-trip" {
     assert(std.f64.abs(imp.bpm - 136.0) < 1.0)
 }
 
-test "all 20 drums and 34 presets are registered" {
+test "all 20 drums and 37 presets are registered" {
     assert(BuiltinDrum.all().len() == 20u64)
-    assert(SynthParams.presets().len() == 34u64)
+    assert(SynthParams.presets().len() == 37u64)
     assert(note_name(60u8) == "C4")
     assert(is_in_scale(65u8, 4u8, .Phrygian))
 }
@@ -343,9 +343,12 @@ test "8-bit and 16-bit retro suites and cyberspace retro edition load cleanly" {
     }
 }
 
-test "all 34 synth presets and Argent chaos generator round-trip JSON cleanly" {
+test "all 37 synth presets, Chiptune Arp JSON, and Argent chaos generator round-trip cleanly" {
     let presets = SynthParams.presets()
-    assert(presets.len() == 34u64)
+    assert(presets.len() == 37u64)
+    let nes = SynthParams.preset_nes_037_arp()
+    let dec_nes = decode_synth_json(encode_synth_json(nes)) catch { _ => SynthParams {} }
+    assert(dec_nes.arp_mode == 1u8 && dec_nes.arp_rate_mode == 0u8 && dec_nes.arp_semi_x == 3u8 && dec_nes.arp_semi_y == 7u8)
     let bfg = SynthParams.preset_bfg_chainsaw()
     let enc = encode_synth_json(bfg)
     let dec = decode_synth_json(enc) catch { _ => SynthParams {} }

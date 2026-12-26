@@ -227,6 +227,10 @@ priv struct AdditiveVoice {
     drift_phase: f32 = 0.0
     drift_rate: f32 = 0.27
     sub_phase: u32 = 0u32
+    // Authentic Hardware Chiptune Arpeggiator (0xy 60Hz NTSC / 50Hz PAL / Sync — phase-continuous frequency jump!)
+    arp_acc: f32 = 0.0
+    arp_step: u64 = 0u64
+    arp_offset_st: f32 = 0.0
     // Argent Per-Voice Extensions: Pitch-Drop Env, Hard-Sync, Ring Mod, Industrial/LFSR Noise!
     pitch_env: f32 = 1.0
     sync_m_ph: f32 = 0.0
@@ -311,6 +315,9 @@ priv fn AdditiveVoice.trigger(
     v.noise_lp = 0.0; v.lfsr_reg = 1u16; v.lfsr_acc = 0.0
     v.control_counter = 0u64
     v.sub_phase = 0u32
+    v.arp_acc = 0.0
+    v.arp_step = 0u64
+    v.arp_offset_st = 0.0
     v.svf_ic1_l = 0.0; v.svf_ic2_l = 0.0
     v.svf_ic1_r = 0.0; v.svf_ic2_r = 0.0
     v.fm_op1_l = 0u32
@@ -659,12 +666,15 @@ pub struct RequiemSynth {
     argent_fx: ArgentFxRack
     chorus: EnsembleChorus
     reverb: CathedralFdnReverb
-    // Dual Multi-Wave LFO Modulation Matrix states + Portamento anchor
+    // Dual Multi-Wave LFO Modulation Matrix states + Portamento anchor + Held-Chord Hardware Arp clock
     lfo1_ph: f32 = 0.0
     lfo1_sh: f32 = 0.0
     lfo2_ph: f32 = 0.0
     lfo2_sh: f32 = 0.0
     last_midi: f32 = -1.0
+    held_arp_acc: f32 = 0.0
+    held_arp_step: u64 = 0u64
+    prev_held_count: u64 = 0u64
     // Post-reverb 2-pole (12 dB/oct) 190 Hz Mono-Bass crossover states
     mb_lo_l: f32 = 0.0
     mb_lo_r: f32 = 0.0
@@ -849,6 +859,7 @@ pub fn RequiemSynth.panic(mut s: RequiemSynth) {
     s.mb_lo_l = 0.0; s.mb_lo_r = 0.0
     s.lfo1_ph = 0.0; s.lfo1_sh = 0.0; s.lfo2_ph = 0.0; s.lfo2_sh = 0.0
     s.last_midi = -1.0
+    s.held_arp_acc = 0.0; s.held_arp_step = 0u64; s.prev_held_count = 0u64
     s.fx_tail_samples = 0u64
     s.argent_fx.reset()
     s.chorus.reset()
@@ -865,9 +876,46 @@ priv fn eval_lfo_wave(ph: f32, shape: u8, sh: f32) -> f32 {
     }
 }
 
+priv fn compute_0xy_arp_offset(step: u64, sx: u8, sy: u8, octs: u8, dir: u8) -> f32 {
+    let base_len: u64 = if sy > 0u8 { 3u64 } else if sx > 0u8 { 2u64 } else { 1u64 }
+    let n_oct = std.num.clamp(octs.to_u64(), 1u64, 3u64)
+    let total = base_len * n_oct
+    if total <= 1u64 { return 0.0 }
+    let idx: u64 = match dir % 3u8 {
+        1u8 => {
+            // Down
+            let k = step % total
+            (total - 1u64) - k
+        }
+        2u8 => {
+            // Up/Down ping-pong without repeating endpoints
+            let cycle = total * 2u64 - 2u64
+            let k = step % std.num.max(cycle, 1u64)
+            if k < total { k } else { cycle - k }
+        }
+        _ => step % total
+    }
+    let oct_i = idx / base_len
+    let slot = idx % base_len
+    let semi: u64 = if slot == 0u64 { 0u64 } else if slot == 1u64 { sx.to_u64() } else { sy.to_u64() }
+    (semi + oct_i * 12u64).to_f32()
+}
+
 pub fn RequiemSynth.render_block(
     mut s: RequiemSynth,
     params: requiem_core.SynthParams,
+    mut out_l: [f32],
+    mut out_r: [f32],
+    gain_l: f32,
+    gain_r: f32,
+) {
+    s.render_block_at_bpm(params, 120.0, mut out_l, mut out_r, gain_l, gain_r)
+}
+
+pub fn RequiemSynth.render_block_at_bpm(
+    mut s: RequiemSynth,
+    params: requiem_core.SynthParams,
+    bpm: f64,
     mut out_l: [f32],
     mut out_r: [f32],
     gain_l: f32,
@@ -927,6 +975,47 @@ pub fn RequiemSynth.render_block(
     let has_ring = params.ring_mix > 0.005
     let has_noise = params.noise_mix > 0.005
     let has_lfo1_mod = std.f32.abs(params.lfo1_to_cutoff) > 0.005 || params.lfo1_to_pitch > 0.005
+    let arp_mode = params.arp_mode % 3u8
+    let safe_bpm = std.f64.clamp(bpm, 20.0, 400.0).to_f32()
+    let arp_hz: f32 = match params.arp_rate_mode % 5u8 {
+        0u8 => 60.0                      // 60 Hz NTSC (NES / SNES / Genesis)
+        1u8 => 50.0                      // 50 Hz PAL (C64 SID / Amiga)
+        2u8 => 30.0                      // 30 Hz Classic NES Half-Tick
+        3u8 => (safe_bpm / 60.0) * 4.0   // Tempo-Synced 1/16
+        _ => (safe_bpm / 60.0) * 8.0     // Tempo-Synced 1/32
+    }
+    let arp_inc = arp_hz * inv_sr
+    // Collect sorted held pitches & single lead voice for Held-Chord Arp Mode (mode == 2: constant 1x loudness, zero unison stacking!)
+    let held_pitches: Vec<u8> = []
+    let held_lead_vi: Option<u64> = .None
+    let held_min_p: u8 = 255u8
+    if arp_mode == 2u8 {
+        for vi in 0..s.voices.len() {
+            if s.voices[vi].active && s.voices[vi].env_stage != .Release {
+                let p = s.voices[vi].pitch
+                if p < held_min_p { held_min_p = p; held_lead_vi = .Some(vi) }
+                let dup = false
+                for hp in held_pitches { if hp == p { dup = true; break } }
+                if !dup { held_pitches.push(p) }
+            }
+        }
+        for a in 1..held_pitches.len() {
+            let key = held_pitches[a]
+            let j = a
+            while j > 0u64 && held_pitches[j - 1u64] > key {
+                held_pitches[j] = held_pitches[j - 1u64]
+                j -= 1u64
+            }
+            held_pitches[j] = key
+        }
+        if s.prev_held_count == 0u64 && !held_pitches.is_empty() {
+            s.held_arp_acc = 0.0
+            s.held_arp_step = 0u64
+        }
+        s.prev_held_count = held_pitches.len()
+    } else {
+        s.prev_held_count = 0u64
+    }
     let sync_lp_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 10500.0 / sr), 0.12, 0.90)
     let mb_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 190.0 / sr), 0.004, 0.25)
 
@@ -954,6 +1043,15 @@ pub fn RequiemSynth.render_block(
         let sum_l: f32 = 0.0
         let sum_r: f32 = 0.0
 
+        // Synth-level master clock for Held-Chord mode (keeps multi-note chords strictly phase-locked!)
+        if arp_mode == 2u8 && !held_pitches.is_empty() {
+            s.held_arp_acc += arp_inc
+            if s.held_arp_acc >= 1.0 {
+                s.held_arp_acc -= std.f32.floor(s.held_arp_acc)
+                s.held_arp_step += 1u64
+            }
+        }
+
         for vi in 0..s.voices.len() {
             if !s.voices[vi].active {
                 continue
@@ -974,15 +1072,64 @@ pub fn RequiemSynth.render_block(
                 }
             }
 
+            // Authentic Hardware Chiptune Arpeggiator: sample-accurate step tick + phase-continuous divider jump!
+            let mute_secondary_arp = false
+            if arp_mode == 1u8 {
+                let prev_off = s.voices[vi].arp_offset_st
+                if s.voices[vi].env_stage != .Release {
+                    s.voices[vi].arp_acc += arp_inc
+                    if s.voices[vi].arp_acc >= 1.0 {
+                        s.voices[vi].arp_acc -= std.f32.floor(s.voices[vi].arp_acc)
+                        s.voices[vi].arp_step += 1u64
+                    }
+                    let new_off = compute_0xy_arp_offset(s.voices[vi].arp_step, params.arp_semi_x, params.arp_semi_y, params.arp_octaves, params.arp_dir)
+                    if std.f32.abs(new_off - prev_off) > 0.001 {
+                        s.voices[vi].arp_offset_st = new_off
+                        s.voices[vi].control_counter = 0u64 // Snap frequency on exact hardware tick!
+                    }
+                }
+            } else if arp_mode == 2u8 {
+                // Held-Chord mode: only the single lead voice sounds when multiple keys are held (1x constant loudness, zero comb!),
+                // and releasing voices freeze their last arpeggio pitch cleanly instead of snapping back!
+                if s.voices[vi].env_stage != .Release {
+                    let is_lead = held_lead_vi is .Some(lvi) && lvi == vi
+                    if held_pitches.len() > 1u64 && !is_lead {
+                        mute_secondary_arp = true
+                    } else if !held_pitches.is_empty() {
+                        let hn = held_pitches.len()
+                        let n_oct = std.num.clamp(params.arp_octaves.to_u64(), 1u64, 3u64)
+                        let total = hn * n_oct
+                        let idx: u64 = match params.arp_dir % 3u8 {
+                            1u8 => (total - 1u64) - (s.held_arp_step % total)
+                            2u8 => {
+                                let cyc = if total > 1u64 { total * 2u64 - 2u64 } else { 1u64 }
+                                let k = s.held_arp_step % cyc
+                                if k < total { k } else { cyc - k }
+                            }
+                            _ => s.held_arp_step % total
+                        }
+                        let oct_st = (idx / hn) * 12u64
+                        let tgt_p = held_pitches[idx % hn].to_f32() + oct_st.to_f32()
+                        let new_off = tgt_p - s.voices[vi].cur_midi
+                        if std.f32.abs(new_off - s.voices[vi].arp_offset_st) > 0.001 {
+                            s.voices[vi].arp_offset_st = new_off
+                            s.voices[vi].control_counter = 0u64
+                        }
+                    }
+                }
+            } else {
+                s.voices[vi].arp_offset_st = 0.0
+            }
+
             // Refresh spectral partial table + ZDF filter target every control block (8 samples during slides/pitch-env/LFO!)
             let fast_ctrl = s.voices[vi].sliding || has_pitch_env || has_lfo1_mod
             if s.voices[vi].control_counter == 0u64 {
                 let blk_dt = (if fast_ctrl { SLIDE_CONTROL_BLOCK } else { CONTROL_BLOCK }).to_f32() * inv_sr
                 s.voices[vi].drift_phase = std.f32.rem_euclid(s.voices[vi].drift_phase + s.voices[vi].drift_rate * std.f32.TAU * blk_dt, std.f32.TAU)
-                let drift_st = std.f32.sin(s.voices[vi].drift_phase) * 0.015
+                let drift_st: f32 = if arp_mode > 0u8 { 0.0 } else { std.f32.sin(s.voices[vi].drift_phase) * 0.015 }
                 let penv_st = if has_pitch_env { params.pitch_env_st * s.voices[vi].pitch_env } else { 0.0 }
                 let lfo_p_st = lfo1_val * params.lfo1_to_pitch
-                s.voices[vi].f0 = midi_f_to_hz(std.f32.clamp(s.voices[vi].cur_midi + drift_st + penv_st + lfo_p_st, 10.0, 126.0))
+                s.voices[vi].f0 = midi_f_to_hz(std.f32.clamp(s.voices[vi].cur_midi + s.voices[vi].arp_offset_st + drift_st + penv_st + lfo_p_st, 10.0, 126.0))
 
                 // Cytomic ZDF Analog SVF cutoff with +45% keyboard tracking + velocity + LFO1 modulation!
                 let key_oct = (s.voices[vi].cur_midi - 60.0) * 0.0375
@@ -1066,6 +1213,9 @@ pub fn RequiemSynth.render_block(
                 }
             }
 
+            if mute_secondary_arp {
+                continue
+            }
             let vg = s.voices[vi].env_val * s.voices[vi].velocity * 0.24
             let u_cnt = s.voices[vi].unison
             let n_act = s.voices[vi].num_active_partials

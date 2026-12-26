@@ -78,6 +78,7 @@ fn draw_studio(s: DawState, mut v: ui.View<Msg>) {
                 draw_tracks_column(s, mut v)
                 v.col("center_arr", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                     if s.show_playlist { draw_playlist(s, mut v) }
+                    if s.show_step_seq { draw_step_sequencer(s, mut v) }
                     draw_piano_roll(s, mut v)
                 }
                 if s.show_inspector { draw_inspector(s, mut v) }
@@ -114,6 +115,87 @@ pub fn main() -> u8 {
                 let proj = load_cyberspace_project()
                 let _ = requiem_dsp.render_project_to_wav(proj, 44100u32, 12.0, out_path) catch { _ => return 1u8 }
                 let _ = std.sys.Stdio.write_out(std.bytes.of_str("Rendered WAV: ${out_path}\n").view_of()) catch { _ => () }
+                return 0u8
+            }
+            if args[i] == "--render-chiptune-arp" && i + 1u64 < args.len() {
+                let out_path = args[i + 1u64]
+                let p = requiem_core.Project {
+                    name: "NES/C64 Chiptune Arp Boss",
+                    bpm: 156.0,
+                    time_sig_num: 4u8,
+                    time_sig_den: 4u8,
+                    loop_enabled: false,
+                    loop_start_beat: 0.0,
+                    loop_end_beat: 32.0,
+                    master_volume: 0.90,
+                    master_fx: requiem_core.MasterFxParams { glue_comp: 0.30, low_db: 1.0, high_db: 1.2, stereo_width: 1.15, mono_bass_hz: 120.0, ceiling_db: -0.3 },
+                }
+                // Track 1: NES 60Hz NTSC 037 Minor Arp Hero Chords
+                let pid1 = p.alloc_id(); let pat1 = requiem_core.Pattern.new(pid1, "NES Arp", 32.0)
+                let roots: [u8] = [64u8, 60u8, 62u8, 59u8, 64u8, 67u8, 65u8, 64u8]
+                for ri in 0..roots.len() {
+                    pat1.notes.push(requiem_core.Note { id: p.alloc_id(), pitch: roots[ri], start_beat: ri.to_f64() * 4.0, duration_beats: 3.85, velocity: 0.88 })
+                }
+                p.patterns.push(move pat1)
+                let tid1 = p.alloc_id()
+                p.tracks.push(requiem_core.Track {
+                    id: tid1, name: "NES 60Hz Arp", color: requiem_core.track_palette(4u64),
+                    instrument: .Synth { params: requiem_core.SynthParams.preset_nes_037_arp() },
+                    volume: 0.72, pan: -0.25,
+                    clips: [requiem_core.PlaylistClip { id: p.alloc_id(), pattern_id: pid1, start_beat: 0.0, length_beats: 32.0 }],
+                })
+                // Track 2: C64 SID 50Hz PAL Counter-Arp (bars 5..8)
+                let pid2 = p.alloc_id(); let pat2 = requiem_core.Pattern.new(pid2, "SID Hero", 32.0)
+                let sid_n: [u8] = [52u8, 55u8, 53u8, 52u8]
+                for si in 0..sid_n.len() {
+                    pat2.notes.push(requiem_core.Note { id: p.alloc_id(), pitch: sid_n[si], start_beat: 16.0 + si.to_f64() * 4.0, duration_beats: 3.8, velocity: 0.84 })
+                }
+                p.patterns.push(move pat2)
+                let tid2 = p.alloc_id()
+                p.tracks.push(requiem_core.Track {
+                    id: tid2, name: "C64 SID 50Hz", color: requiem_core.track_palette(1u64),
+                    instrument: .Synth { params: requiem_core.SynthParams.preset_c64_sid_50hz() },
+                    volume: 0.68, pan: 0.30,
+                    clips: [requiem_core.PlaylistClip { id: p.alloc_id(), pattern_id: pid2, start_beat: 0.0, length_beats: 32.0 }],
+                })
+                // Track 3: 8-Bit Driving Bassline
+                let pid3 = p.alloc_id(); let pat3 = requiem_core.Pattern.new(pid3, "Chip Bass", 32.0)
+                for ri in 0..roots.len() {
+                    let bp = roots[ri] - 24u8
+                    for s in 0..8u64 {
+                        pat3.notes.push(requiem_core.Note { id: p.alloc_id(), pitch: if s % 2u64 == 1u64 { bp + 12u8 } else { bp }, start_beat: ri.to_f64() * 4.0 + s.to_f64() * 0.5, duration_beats: 0.42, velocity: 0.90 })
+                    }
+                }
+                p.patterns.push(move pat3)
+                let tid3 = p.alloc_id()
+                p.tracks.push(requiem_core.Track {
+                    id: tid3, name: "Chip Bass", color: requiem_core.track_palette(2u64),
+                    instrument: .Synth { params: requiem_core.SynthParams.preset_cyber_bass() },
+                    volume: 0.82, pan: 0.0,
+                    clips: [requiem_core.PlaylistClip { id: p.alloc_id(), pattern_id: pid3, start_beat: 0.0, length_beats: 32.0 }],
+                })
+                // Track 4: 8-Bit / Metal Driving Drums
+                let pid4 = p.alloc_id(); let pat4 = requiem_core.Pattern.new(pid4, "Chip Drums", 32.0)
+                for b in 0..32u64 {
+                    let bf = b.to_f64()
+                    if b % 2u64 == 0u64 {
+                        pat4.notes.push(requiem_core.Note { id: p.alloc_id(), pitch: 36u8, start_beat: bf, duration_beats: 0.2, velocity: 0.95 })
+                    } else {
+                        pat4.notes.push(requiem_core.Note { id: p.alloc_id(), pitch: 38u8, start_beat: bf, duration_beats: 0.2, velocity: 0.94 })
+                    }
+                    pat4.notes.push(requiem_core.Note { id: p.alloc_id(), pitch: 48u8, start_beat: bf, duration_beats: 0.15, velocity: 0.72 })
+                    pat4.notes.push(requiem_core.Note { id: p.alloc_id(), pitch: 48u8, start_beat: bf + 0.5, duration_beats: 0.15, velocity: 0.58 })
+                }
+                p.patterns.push(move pat4)
+                let tid4 = p.alloc_id()
+                p.tracks.push(requiem_core.Track {
+                    id: tid4, name: "Chip Drums", color: requiem_core.track_palette(3u64),
+                    instrument: .Sampler { params: requiem_core.SamplerParams.drum_kit() },
+                    volume: 0.78, pan: 0.0,
+                    clips: [requiem_core.PlaylistClip { id: p.alloc_id(), pattern_id: pid4, start_beat: 0.0, length_beats: 32.0 }],
+                })
+                let _ = requiem_dsp.render_project_to_wav(p, 44100u32, 16.0, out_path) catch { _ => return 1u8 }
+                let _ = std.sys.Stdio.write_out(std.bytes.of_str("Rendered Chiptune Arp Showcase WAV: ${out_path}\n").view_of()) catch { _ => () }
                 return 0u8
             }
             if args[i] == "--render-retro-cyberspace" && i + 1u64 < args.len() {

@@ -1190,16 +1190,18 @@ priv fn RenderCore.render_subblock(
                     } else {
                         mod_p.drive = av
                     }
-                    c.slots[si].synth.render_block(
+                    c.slots[si].synth.render_block_at_bpm(
                         mod_p,
+                        bpm,
                         mut c.scratch_l.items.slice_mut(0u64, frames),
                         mut c.scratch_r.items.slice_mut(0u64, frames),
                         1.0,
                         1.0,
                     )
                 } else {
-                    c.slots[si].synth.render_block(
+                    c.slots[si].synth.render_block_at_bpm(
                         params,
+                        bpm,
                         mut c.scratch_l.items.slice_mut(0u64, frames),
                         mut c.scratch_r.items.slice_mut(0u64, frames),
                         1.0,
@@ -1233,8 +1235,9 @@ priv fn RenderCore.render_subblock(
                         mut c.scratch_r.items.slice_mut(0u64, frames),
                     )
                 } else {
-                    c.slots[si].synth.render_block(
+                    c.slots[si].synth.render_block_at_bpm(
                         requiem_core.SynthParams.preset_cyber_lead(),
+                        bpm,
                         mut c.scratch_l.items.slice_mut(0u64, frames),
                         mut c.scratch_r.items.slice_mut(0u64, frames),
                         1.0,

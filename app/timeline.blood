@@ -93,17 +93,20 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
                 })
             }
 
-            // Bar gridlines & bar numbers
-            let start_bar = std.f32.floor(scroll / (zoom * 4.0)).to_u64()
-            let num_bars = std.f32.ceil(view_w / std.f32.max(zoom * 4.0, 4.0)).to_u64() + 2u64
+            // Odd-meter-aware Bar gridlines & bar numbers (4/4, 3/4, 5/4, 6/8, 7/8!)
+            let pl_sig = s.core.project.sig_at(0.0)
+            let pl_bar_b = (std.num.clamp(pl_sig.0.to_u64(), 1u64, 16u64).to_f32()) * (4.0 / std.num.clamp(pl_sig.1.to_u64(), 1u64, 16u64).to_f32())
+            let bar_px = std.f32.max(zoom * pl_bar_b, 4.0)
+            let start_bar = std.f32.floor(scroll / bar_px).to_u64()
+            let num_bars = std.f32.ceil(view_w / bar_px).to_u64() + 2u64
             let total_h = ruler_h + track_count.to_f32() * lane_h
             for bi in start_bar..(start_bar + num_bars) {
-                let bx = (bi.to_f32() * 4.0 * zoom) - scroll
+                let bx = (bi.to_f32() * pl_bar_b * zoom) - scroll
                 let _ = v.paint_rect(ui.PaintRect {
                     at: ui.Rect { x: bx, y: 0.0, w: 1.0, h: total_h },
                     fill: if bi % 4u64 == 0u64 { c_border_hi() } else { c_border() },
                 })
-                if zoom * 4.0 >= 28.0 || bi % 4u64 == 0u64 {
+                if bar_px >= 28.0 || bi % 4u64 == 0u64 {
                     let _ = v.paint_text("${bi + 1u64}", ui.PaintText {
                         at: ui.Rect { x: bx + 4.0, y: 4.0, w: 36.0, h: 14.0 },
                         color: c_text_sec(),
@@ -256,8 +259,8 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
                 })
             }
             for bi in start_bar..(start_bar + num_bars) {
-                let bx = (bi.to_f32() * 4.0 * zoom) - scroll
-                if zoom * 4.0 >= 28.0 || bi % 4u64 == 0u64 {
+                let bx = (bi.to_f32() * pl_bar_b * zoom) - scroll
+                if bar_px >= 28.0 || bi % 4u64 == 0u64 {
                     let _ = v.paint_text("${bi + 1u64}", ui.PaintText {
                         at: ui.Rect { x: bx + 4.0, y: 4.0, w: 36.0, h: 14.0 },
                         color: c_text_sec(),
@@ -518,6 +521,7 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                 draw_pill(mut v, "tool_slide", "Slide", s.draw_slide_mode, c_amber(), .ToggleDrawSlideMode)
                 draw_pill(mut v, "tool_props", "Props", s.props_note_id.is_some(), c_emerald(), .OpenNoteProps)
                 draw_pill(mut v, "tool_pwrs", "Tools", s.show_pr_tools, c_amber(), .TogglePrTools)
+                draw_pill(mut v, "tool_stps", "Steps", s.show_step_seq, c_amber(), .ToggleStepSeq)
                 draw_pill(mut v, "pr_snap", "1/${s.snap_div}", false, c_crimson(), .CycleSnap)
                 draw_pill(mut v, "pr_ghost", "Ghost", s.show_ghost, c_crimson(), .ToggleGhost)
                 draw_pill(mut v, "pr_vel", "Vel", s.show_vel, c_crimson(), .ToggleVel)
@@ -734,19 +738,24 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                     p_cur -= 1
                 }
 
-                // 2. Vertical beat & bar gridlines
-                let start_beat = std.f32.floor(scroll_x / std.f32.max(zoom_x, 1.0)).to_u64()
-                let vis_beats = std.f32.ceil(view_w / std.f32.max(zoom_x, 1.0)).to_u64() + 2u64
-                for bi in start_beat..(start_beat + vis_beats) {
-                    let bx = bi.to_f32() * zoom_x - scroll_x
-                    let is_bar = (bi % 4u64) == 0u64
+                // 2. Odd-meter-aware Vertical beat & bar gridlines (exact for 7/8, 6/8, 5/4, 3/4, 4/4!)
+                let pr_sig = s.core.project.sig_at(0.0)
+                let pr_sn = std.num.clamp(pr_sig.0.to_u64(), 1u64, 16u64)
+                let pr_sd = std.num.clamp(pr_sig.1.to_u64(), 1u64, 16u64)
+                let pr_step_b: f32 = 4.0 / pr_sd.to_f32()
+                let step_px = std.f32.max(zoom_x * pr_step_b, 2.0)
+                let start_step = std.f32.floor(scroll_x / step_px).to_u64()
+                let vis_steps = std.f32.ceil(view_w / step_px).to_u64() + 2u64
+                for si in start_step..(start_step + vis_steps) {
+                    let bx = si.to_f32() * pr_step_b * zoom_x - scroll_x
+                    let is_bar = (si % pr_sn) == 0u64
                     let _ = v.paint_rect(ui.PaintRect {
                         at: ui.Rect { x: bx, y: ruler_h, w: 1.0, h: view_h - ruler_h },
                         fill: if is_bar { c_border_hi() } else { ui.Color.srgb(28u8, 32u8, 44u8, 1.0) },
                     })
                     // Sub-beat lines when zoomed in
-                    if zoom_x >= 48.0 {
-                        let sub_x = bx + zoom_x * 0.5
+                    if step_px >= 40.0 {
+                        let sub_x = bx + step_px * 0.5
                         let _ = v.paint_rect(ui.PaintRect {
                             at: ui.Rect { x: sub_x, y: ruler_h, w: 1.0, h: view_h - ruler_h },
                             fill: ui.Color.srgb(21u8, 24u8, 33u8, 1.0),
@@ -862,17 +871,17 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                     })
                 }
 
-                // 6. Top Bar Ruler Overlay
+                // 6. Top Bar Ruler Overlay (Odd-meter exact!)
                 let _ = v.paint_rect(ui.PaintRect {
                     at: ui.Rect { x: 0.0, y: 0.0, w: view_w, h: ruler_h },
                     fill: c_base(),
                     border_w: 1.0,
                     border_color: c_border(),
                 })
-                for bi in start_beat..(start_beat + vis_beats) {
-                    if (bi % 4u64) == 0u64 {
-                        let bx = bi.to_f32() * zoom_x - scroll_x
-                        let bar_num = (bi / 4u64) + 1u64
+                for si in start_step..(start_step + vis_steps) {
+                    if (si % pr_sn) == 0u64 {
+                        let bx = si.to_f32() * pr_step_b * zoom_x - scroll_x
+                        let bar_num = (si / pr_sn) + 1u64
                         let _ = v.paint_text("${bar_num}", ui.PaintText {
                             at: ui.Rect { x: bx + 7.0, y: 4.0, w: 32.0, h: 14.0 },
                             color: c_text_sec(),
@@ -914,7 +923,13 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                         .Down { button, .. } => {
                             let beat = std.f64.max(((ev.x + scroll_x) / std.f32.max(zoom_x, 1.0)).to_f64(), 0.0)
                             if ev.y <= ruler_h {
-                                .Send(.SeekBeat { beat })
+                                if ev.mods.shift {
+                                    .Send(.SetLoopStartBeat { beat })
+                                } else if ev.mods.opt {
+                                    .Send(.SetLoopEndBeat { beat })
+                                } else {
+                                    .Send(.SeekBeat { beat })
+                                }
                             } else {
                                 let row = std.f32.floor((ev.y - ruler_h + scroll_y) / row_h).to_i64()
                                 let pitch = std.num.clamp(top_pitch - row, low_pitch, top_pitch).to_u8()
@@ -997,6 +1012,148 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                             .Up { .. } => {
                                 if is_vel_drag { .Send(.PrVelocityEnd) } else { .Pass }
                             }
+                            _ => .Pass
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// FL-STYLE 16-STEP DRUM & GROOVE CHANNEL RACK STRIP (Bidirectional Pattern Sync)
+// ============================================================================
+
+pub fn draw_step_sequencer(s: DawState, mut v: ui.View<Msg>) {
+    let wrap_st = v.style(ui.Style {
+        bg: .Some(c_panel()),
+        border: .Some(c_border()),
+        border_w: 1.0,
+        pad: ui.Insets { left: 8.0, top: 3.0, right: 8.0, bottom: 3.0 },
+        clip_children: true,
+    })
+    let hdr_st = v.style(ui.Style { color: .Some(c_crimson_hi()), font: f_micro() })
+    let dim_st = v.style(ui.Style { color: .Some(c_text_dim()), font: f_micro() })
+    let lbl_st = v.style(ui.Style { color: .Some(c_text_sec()), font: f_micro_mono() })
+
+    let is_drum = if s.selected_track < s.core.project.tracks.len() {
+        match s.core.project.tracks[s.selected_track].instrument {
+            .Sampler { params } => params.drum_map_mode
+            .Vst { params } => params.is_drum_kit
+            _ => false
+        }
+    } else { false }
+
+    let sig = s.core.project.sig_at(0.0)
+    let sn = std.num.clamp(sig.0.to_u64(), 1u64, 16u64)
+    let sd = std.num.clamp(sig.1.to_u64(), 1u64, 16u64)
+    let bar_b = sn.to_f64() * (4.0 / sd.to_f64())
+    let steps_per_bar = std.num.clamp(std.f64.round(bar_b * 4.0).to_u64(), 4u64, 32u64)
+    let pat_idx_opt = s.active_pattern_index()
+    let total_bars: u64 = if pat_idx_opt is .Some(pix) {
+        std.num.max(std.f64.ceil(s.core.project.patterns[pix].length_beats / std.f64.max(bar_b, 1.0)).to_u64(), 1u64)
+    } else { 1u64 }
+    let cur_bar = std.num.min(s.step_seq_bar, total_bars - 1u64)
+    let bar_start_b = cur_bar.to_f64() * bar_b
+    let active_step: i64 = if s.core.playing {
+        let rel_b = s.core.playhead_beat - bar_start_b
+        if rel_b >= 0.0 && rel_b < bar_b {
+            std.f64.floor(rel_b * 4.0).to_i64()
+        } else { -1 }
+    } else { -1 }
+
+    // 8 rows: Core GM Metal Drum Kit pads on drum tracks, or 8 In-Scale pitches on synth/melodic tracks!
+    let row_pitches: Vec<u8> = []
+    let row_labels: Vec<str> = []
+    if is_drum {
+        row_pitches = [36u8, 38u8, 42u8, 46u8, 39u8, 43u8, 49u8, 52u8]
+        row_labels = ["M.Kick", "Snare", "ClHat", "OpHat", "Clap", "RkTom", "Crash", "China"]
+    } else {
+        let eff_scale = if s.scale_kind == .Off { requiem_core.ScaleKind.NaturalMinor } else { s.scale_kind }
+        let base_p: u8 = 48u8 + (s.scale_root % 12u8)
+        let cur_p = base_p
+        for ri in 0..8u64 {
+            row_pitches.push(cur_p)
+            row_labels.push(requiem_core.note_name(cur_p))
+            cur_p = requiem_core.step_pitch_in_scale(cur_p, 1, s.scale_root, eff_scale)
+        }
+        // Reverse melodic rows so highest note is at top, bass root at bottom!
+        let rev_p: Vec<u8> = []
+        let rev_l: Vec<str> = []
+        for ri in 0..8u64 {
+            let k = 7u64 - ri
+            rev_p.push(row_pitches[k])
+            rev_l.push(row_labels[k].clone())
+        }
+        row_pitches = move rev_p
+        row_labels = move rev_l
+    }
+
+    let tr_col = if s.selected_track < s.core.project.tracks.len() {
+        rgb_color(s.core.project.tracks[s.selected_track].color, 0.94)
+    } else { c_crimson_hi() }
+
+    v.col("step_seq", ui.Box { w: .Fill, h: .Fixed { pt: 158.0 }, gap: 1.5, style: wrap_st }) { mut v =>
+        v.row("st_hdr", ui.Box { h: .Fixed { pt: 20.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("st_hl", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                v.text("st_t", "STEP SEQUENCER (${steps_per_bar} STEPS / ${sn}/${sd})", hdr_st)
+                draw_pill(mut v, "st_bp", "<", cur_bar > 0u64, c_crimson(), .StepSeqPage { delta: -1 })
+                v.text("st_bn", "Bar ${cur_bar + 1u64}/${total_bars}", lbl_st)
+                draw_pill(mut v, "st_bnx", ">", cur_bar + 1u64 < total_bars, c_crimson(), .StepSeqPage { delta: 1 })
+                draw_pill(mut v, "st_q", "Quant+Swg (${s.swing_pct}%)", s.swing_pct > 0u8, c_amber(), .QuantizeSelected)
+            }
+            v.row("st_hr", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                v.text("st_hint", "Click: Toggle  |  Shift+Click: Accent  |  R-Click: Clear", dim_st)
+                draw_pill(mut v, "st_x", "x", false, c_crimson(), .ToggleStepSeq)
+            }
+        }
+
+        for ri in 0..8u64 {
+            let rp = row_pitches[ri]
+            let rlbl = row_labels[ri].clone()
+            v.row("st_r_${ri}", ui.Box { w: .Fill, h: .Fixed { pt: 15.0 }, align: .Center, gap: 3.0 }) { mut v =>
+                v.row("st_lb_${ri}", ui.Box { w: .Fixed { pt: 52.0 }, h: .Fill, align: .Center }) { mut v =>
+                    v.text("l", rlbl, lbl_st)
+                }
+                for si in 0..steps_per_bar {
+                    let target_b = bar_start_b + si.to_f64() * 0.25
+                    let step_vel: f32 = 0.0
+                    if pat_idx_opt is .Some(pix) {
+                        for n in s.core.project.patterns[pix].notes {
+                            if n.pitch == rp && std.f64.abs(n.start_beat - target_b) < 0.11 {
+                                step_vel = n.velocity
+                                break
+                            }
+                        }
+                    }
+                    let is_on = step_vel > 0.05
+                    let is_acc = step_vel >= 0.95
+                    let is_play = active_step == si.to_i64()
+                    let grp_alt = ((si / 4u64) % 2u64) == 1u64
+                    let bg = if is_acc {
+                        c_amber()
+                    } else if is_on {
+                        tr_col
+                    } else if grp_alt {
+                        ui.Color.srgb(30u8, 33u8, 44u8, 1.0)
+                    } else {
+                        ui.Color.srgb(22u8, 25u8, 34u8, 1.0)
+                    }
+                    let brd = if is_play { c_emerald() } else if is_on { c_text_pri() } else { c_border() }
+                    let pad_st = v.style(ui.Style {
+                        bg: .Some(bg),
+                        hover_bg: .Some(if is_on { c_crimson_hi() } else { c_hover() }),
+                        border: .Some(brd),
+                        border_w: if is_play { 1.8 } else { 1.0 },
+                        radius: 2.0,
+                    })
+                    v.rect("sp_${ri}_${si}", ui.Box { w: .Fill, h: .Fixed { pt: 13.0 }, style: pad_st })
+                    v.on_input { move ev =>
+                        match ev.kind {
+                            .Down { button: .Left, .. } => .Send(.StepSeqToggle { pitch: rp, step_idx: si, accent: ev.mods.shift, clear_only: false })
+                            .Down { button: .Right, .. } => .Send(.StepSeqToggle { pitch: rp, step_idx: si, accent: false, clear_only: true })
+                            .Up { .. } => .Send(.AuditionStop)
                             _ => .Pass
                         }
                     }
