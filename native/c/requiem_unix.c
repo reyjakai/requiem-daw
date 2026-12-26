@@ -439,3 +439,10 @@ int32_t req_vst_get_state(int32_t h, uint8_t *out, size_t cap) {
     (void)h;(void)out;(void)cap;
     return 0;
 }
+int32_t req_vst_param_count(int32_t h) { (void)h; return 0; }
+int32_t req_vst_param_name(int32_t h, int32_t idx, uint8_t *out, size_t cap) {
+    (void)h; (void)idx; (void)out; (void)cap;
+    return 0;
+}
+float req_vst_get_param(int32_t h, int32_t idx) { (void)h; (void)idx; return 0.0f; }
+void req_vst_set_param(int32_t h, int32_t idx, float value) { (void)h; (void)idx; (void)value; }

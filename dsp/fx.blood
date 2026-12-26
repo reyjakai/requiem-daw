@@ -368,6 +368,8 @@ pub struct TrackFxProcessor {
     dt_lp_r: OnePole = OnePole {}
     // Sidechain Ducking Envelope
     pub sc_env: f32 = 0.0
+    // SNES S-DSP 8-Tap FIR Echo & 4-Bit BRR Lo-Fi Processor
+    snes_echo: SnesEchoBrr
 }
 
 pub fn TrackFxProcessor.new(sr_in: f32) -> TrackFxProcessor {
@@ -396,6 +398,7 @@ pub fn TrackFxProcessor.new(sr_in: f32) -> TrackFxProcessor {
         rev_r1: Vec.filled(std.num.max((2141.0 * sc).to_u64(), 256u64), 0.0f32),
         dt_buf_l: Vec.filled(std.num.max((1024.0 * sc).to_u64(), 256u64), 0.0f32),
         dt_buf_r: Vec.filled(std.num.max((1024.0 * sc).to_u64(), 256u64), 0.0f32),
+        snes_echo: SnesEchoBrr.new(sample_rate),
     }
 }
 
@@ -516,6 +519,7 @@ pub fn TrackFxProcessor.reset(mut p: TrackFxProcessor) {
     for x in mut p.rev_r1 { x = 0.0 }
     for x in mut p.dt_buf_l { x = 0.0 }
     for x in mut p.dt_buf_r { x = 0.0 }
+    p.snes_echo.reset()
 }
 
 priv fn db_to_lin(db: f32) -> f32 {
@@ -1040,6 +1044,18 @@ pub fn TrackFxProcessor.process_block(
 
         buf_l[i] = if l == l && l > -16.0 && l < 16.0 { l } else { 0.0 }
         buf_r[i] = if r == r && r > -16.0 && r < 16.0 { r } else { 0.0 }
+    }
+    // 9. Authentic Sony SNES S-DSP 4-Bit BRR + 32kHz Gaussian Shimmer + 8-Tap BIBO-Stable FIR Echo!
+    if fx.snes_echo_enabled {
+        p.snes_echo.process_block(
+            fx.snes_brr_amt,
+            fx.snes_echo_mix,
+            fx.snes_echo_ms,
+            fx.snes_echo_fb,
+            fx.snes_fir_preset,
+            mut buf_l,
+            mut buf_r,
+        )
     }
     if mud_amt <= 0.01 {
         p.mud_gr_db = 0.0

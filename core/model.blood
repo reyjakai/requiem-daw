@@ -15,6 +15,10 @@ pub service VstHost default VstHost.Null {
     fn vst_process(handle: i32, bpm: f64, beat: f64, playing: bool, sig_num: i32, sig_den: i32, mut out_l: [f32], mut out_r: [f32]) -> bool
     fn vst_process_fx(handle: i32, bpm: f64, beat: f64, playing: bool, sig_num: i32, sig_den: i32, mut io_l: [f32], mut io_r: [f32]) -> bool
     fn vst_get_state(handle: i32) -> Vec<u8>
+    fn vst_param_count(handle: i32) -> i32
+    fn vst_param_name(handle: i32, idx: i32) -> str
+    fn vst_get_param(handle: i32, idx: i32) -> f32
+    fn vst_set_param(handle: i32, idx: i32, value: f32)
 }
 
 pub layer VstHost.Null: VstHost {
@@ -28,6 +32,10 @@ pub layer VstHost.Null: VstHost {
     fn vst_process(handle: i32, bpm: f64, beat: f64, playing: bool, sig_num: i32, sig_den: i32, mut out_l: [f32], mut out_r: [f32]) -> bool { false }
     fn vst_process_fx(handle: i32, bpm: f64, beat: f64, playing: bool, sig_num: i32, sig_den: i32, mut io_l: [f32], mut io_r: [f32]) -> bool { false }
     fn vst_get_state(handle: i32) -> Vec<u8> { [] }
+    fn vst_param_count(handle: i32) -> i32 { 0 }
+    fn vst_param_name(handle: i32, idx: i32) -> str { "" }
+    fn vst_get_param(handle: i32, idx: i32) -> f32 { 0.0 }
+    fn vst_set_param(handle: i32, idx: i32, value: f32) {}
 }
 
 /// Pure-Blood Neural Amp Modeler (`.nam`) inference service — answered by `NamHost.Null` in headless
@@ -66,6 +74,8 @@ pub struct Note {
     pub pan: f32 = 0.0
     pub fine_pitch: f32 = 0.0
     pub articulation: u8 = 0u8 // 0=Normal, 1=PalmMute, 2=Dead/Ghost, 3=PinchHarmonic
+    pub probability: f32 = 1.0 // 0.05..=1.0 trigger probability (1.0 = always plays)
+    pub ratchet: u8 = 1u8      // 1..=8 evenly subdivided stutter/trap/metal roll hits
 }
 
 pub fn note_articulation_label(art: u8) -> str {
@@ -74,6 +84,125 @@ pub fn note_articulation_label(art: u8) -> str {
         2u8 => "Dead / Ghost"
         3u8 => "Harmonic"
         _ => "Normal"
+    }
+}
+
+/// Real-time musical chord detector (`Em9`, `B7#9`, `C/E`, `E5`, `D#dim7`, etc.) from active MIDI pitches.
+pub fn detect_chord_name(pitches: [u8]) -> str {
+    if pitches.is_empty() { return "" }
+    let names: [str] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+    let lowest: u8 = 127u8
+    let mask: u32 = 0u32
+    let pc_count: u64 = 0u64
+    for p in pitches {
+        if p < lowest { lowest = p }
+        let pc = (p % 12u8).to_u32()
+        let bit = 1u32 << pc
+        if (mask & bit) == 0u32 {
+            mask = mask | bit
+            pc_count += 1u64
+        }
+    }
+    let bass_pc = (lowest % 12u8).to_u64()
+    if pc_count == 1u64 {
+        let oct = (lowest / 12u8).to_i32() - 1
+        return "${names[bass_pc]}${oct}"
+    }
+    if pc_count == 2u64 {
+        // Check intervals relative to bass first
+        let other_pc: u64 = 0u64
+        for pc in 0..12u64 {
+            if pc != bass_pc && ((mask >> pc.to_u32()) & 1u32) != 0u32 {
+                other_pc = pc
+                break
+            }
+        }
+        let iv = (other_pc + 12u64 - bass_pc) % 12u64
+        if iv == 7u64 { return "${names[bass_pc]}5" }
+        if iv == 5u64 { return "${names[other_pc]}5/${names[bass_pc]}" }
+        if iv == 4u64 { return "${names[bass_pc]}(no5)" }
+        if iv == 3u64 { return "${names[bass_pc]}m(no5)" }
+        if iv == 6u64 { return "${names[bass_pc]}b5" }
+        return "${names[bass_pc]}+${names[other_pc]}"
+    }
+
+    // Score all 12 possible roots against standard triads, 7ths, 9ths, sus, dim, aug, power, and Hendrix 7#9!
+    let tpl_masks: [u32] = [
+        (1u32 << 0u32) | (1u32 << 4u32) | (1u32 << 7u32),                                     // Major
+        (1u32 << 0u32) | (1u32 << 3u32) | (1u32 << 7u32),                                     // Minor
+        (1u32 << 0u32) | (1u32 << 2u32) | (1u32 << 7u32),                                     // sus2
+        (1u32 << 0u32) | (1u32 << 5u32) | (1u32 << 7u32),                                     // sus4
+        (1u32 << 0u32) | (1u32 << 3u32) | (1u32 << 6u32),                                     // dim
+        (1u32 << 0u32) | (1u32 << 4u32) | (1u32 << 8u32),                                     // aug
+        (1u32 << 0u32) | (1u32 << 4u32) | (1u32 << 7u32) | (1u32 << 11u32),                   // maj7
+        (1u32 << 0u32) | (1u32 << 4u32) | (1u32 << 7u32) | (1u32 << 10u32),                   // 7
+        (1u32 << 0u32) | (1u32 << 3u32) | (1u32 << 7u32) | (1u32 << 10u32),                   // m7
+        (1u32 << 0u32) | (1u32 << 3u32) | (1u32 << 7u32) | (1u32 << 11u32),                   // m(maj7)
+        (1u32 << 0u32) | (1u32 << 3u32) | (1u32 << 6u32) | (1u32 << 10u32),                   // m7b5
+        (1u32 << 0u32) | (1u32 << 3u32) | (1u32 << 6u32) | (1u32 << 9u32),                    // dim7
+        (1u32 << 0u32) | (1u32 << 5u32) | (1u32 << 7u32) | (1u32 << 10u32),                   // 7sus4
+        (1u32 << 0u32) | (1u32 << 4u32) | (1u32 << 7u32) | (1u32 << 9u32),                    // 6
+        (1u32 << 0u32) | (1u32 << 3u32) | (1u32 << 7u32) | (1u32 << 9u32),                    // m6
+        (1u32 << 0u32) | (1u32 << 2u32) | (1u32 << 4u32) | (1u32 << 7u32),                    // add9
+        (1u32 << 0u32) | (1u32 << 2u32) | (1u32 << 3u32) | (1u32 << 7u32),                    // m(add9)
+        (1u32 << 0u32) | (1u32 << 2u32) | (1u32 << 4u32) | (1u32 << 7u32) | (1u32 << 10u32),  // 9
+        (1u32 << 0u32) | (1u32 << 2u32) | (1u32 << 4u32) | (1u32 << 7u32) | (1u32 << 11u32),  // maj9
+        (1u32 << 0u32) | (1u32 << 2u32) | (1u32 << 3u32) | (1u32 << 7u32) | (1u32 << 10u32),  // m9
+        (1u32 << 0u32) | (1u32 << 3u32) | (1u32 << 4u32) | (1u32 << 7u32) | (1u32 << 10u32),  // 7#9
+    ]
+    let tpl_names: [str] = [
+        "", "m", "sus2", "sus4", "dim", "aug",
+        "maj7", "7", "m7", "m(maj7)", "m7b5", "dim7", "7sus4",
+        "6", "m6", "add9", "m(add9)", "9", "maj9", "m9", "7#9",
+    ]
+    let best_score: i32 = -1000
+    let best_root: u64 = bass_pc
+    let best_tpl: u64 = 0u64
+
+    for root in 0..12u64 {
+        if ((mask >> root.to_u32()) & 1u32) == 0u32 { continue }
+        // Rotate pitch-class bitmask so `root` sits at bit 0
+        let rel: u32 = 0u32
+        for pc in 0..12u64 {
+            if ((mask >> pc.to_u32()) & 1u32) != 0u32 {
+                let iv = (pc + 12u64 - root) % 12u64
+                rel = rel | (1u32 << iv.to_u32())
+            }
+        }
+        for ti in 0..tpl_masks.len() {
+            let tm = tpl_masks[ti]
+            let matched = rel & tm
+            let extra = rel & (0xFFFu32 ^ tm)
+            let missing = tm & (0xFFFu32 ^ rel)
+            let m_cnt: i32 = 0
+            let e_cnt: i32 = 0
+            let mis_cnt: i32 = 0
+            for b in 0..12u32 {
+                if ((matched >> b) & 1u32) != 0u32 { m_cnt += 1 }
+                if ((extra >> b) & 1u32) != 0u32 { e_cnt += 1 }
+                if ((missing >> b) & 1u32) != 0u32 { mis_cnt += 1 }
+            }
+            // Allow omitting perfect 5th (bit 7) on 4/5-note extensions (e.g. root+3rd+7th+9th = m9/7#9)
+            let only_5th_missing = mis_cnt == 1 && missing == (1u32 << 7u32) && m_cnt >= 3
+            if mis_cnt > 0 && !only_5th_missing { continue }
+            let sc: i32 = m_cnt * 12 - e_cnt * 14 - (if only_5th_missing { 3 } else { 0 })
+            if root == bass_pc { sc += 5 }
+            if e_cnt == 0 && mis_cnt == 0 { sc += 10 }
+            if sc > best_score {
+                best_score = sc
+                best_root = root
+                best_tpl = ti
+            }
+        }
+    }
+    if best_score < 20 {
+        return "${names[bass_pc]} cluster"
+    }
+    let base_name = "${names[best_root]}${tpl_names[best_tpl]}"
+    if best_root != bass_pc {
+        "${base_name}/${names[bass_pc]}"
+    } else {
+        move base_name
     }
 }
 
@@ -112,6 +241,90 @@ pub struct AudioClip {
     pub source_bpm: f64 = 0.0        // 0 = free 1:1 playback; >0 = tempo-sync rate (project_bpm / source_bpm)
     pub loop_clip: bool = false
     pub stretch_mode: bool = false   // Pitch-locked WSOLA / phase-aligned grain time-stretching!
+}
+
+@derive(Copy)
+pub struct CompRegion {
+    pub start_frac: f32  // 0.0..=1.0 along clip duration
+    pub end_frac: f32    // 0.0..=1.0 along clip duration
+    pub take_idx: u64    // index into AudioTakeLane.take_sample_idxs
+}
+
+pub struct AudioTakeLane {
+    pub clip_id: u64
+    pub take_sample_idxs: Vec<u64> = []
+    pub active_take: u64 = 0u64
+    pub comp_regions: Vec<CompRegion> = []
+    pub expanded: bool = false
+}
+
+/// Evaluate active sample index (and optional 5ms cosine micro-crossfade partner) at clip fraction `frac` (`0..1`).
+/// Returns `(primary_sidx, secondary_sidx, secondary_blend)` where `secondary_blend` is `0.0` away from seams.
+pub fn AudioTakeLane.eval_comp_at(
+    lane: AudioTakeLane,
+    fallback_sidx: u64,
+    frac: f32,
+    xfade_frac: f32,
+) -> (u64, u64, f32) {
+    if lane.take_sample_idxs.is_empty() {
+        return (fallback_sidx, fallback_sidx, 0.0)
+    }
+    let def_take = std.num.min(lane.active_take, lane.take_sample_idxs.len() - 1u64)
+    let def_sidx = lane.take_sample_idxs[def_take]
+    if lane.comp_regions.is_empty() {
+        return (def_sidx, def_sidx, 0.0)
+    }
+    let f = std.f32.clamp(frac, 0.0, 1.0)
+    let cur_sidx = def_sidx
+    let cur_reg: Option<u64> = .None
+    for i in 0..lane.comp_regions.len() {
+        let cr = lane.comp_regions[i]
+        if f >= cr.start_frac && f <= cr.end_frac {
+            let ti = std.num.min(cr.take_idx, lane.take_sample_idxs.len() - 1u64)
+            cur_sidx = lane.take_sample_idxs[ti]
+            cur_reg = .Some(i)
+            break
+        }
+    }
+    let xf = std.f32.clamp(xfade_frac, 0.0, 0.15)
+    if xf > 0.00001 {
+        if cur_reg is .Some(ri) {
+            let cr = lane.comp_regions[ri]
+            // Equal-power / raised-cosine blend at the right edge of `cr` into the next region or default take!
+            let dist_end = cr.end_frac - f
+            if dist_end >= 0.0 && dist_end < xf && cr.end_frac < 0.999 {
+                let next_sidx = def_sidx
+                for j in 0..lane.comp_regions.len() {
+                    if j != ri && std.f32.abs(lane.comp_regions[j].start_frac - cr.end_frac) < 0.004 {
+                        let tj = std.num.min(lane.comp_regions[j].take_idx, lane.take_sample_idxs.len() - 1u64)
+                        next_sidx = lane.take_sample_idxs[tj]
+                        break
+                    }
+                }
+                if next_sidx != cur_sidx {
+                    let t = std.f32.clamp(1.0 - (dist_end / xf), 0.0, 1.0)
+                    let blend = 0.5 - 0.5 * std.f32.cos(std.f32.PI * t)
+                    return (cur_sidx, next_sidx, blend)
+                }
+            }
+        } else {
+            // Left-edge raised-cosine crossfade when entering a comp region from default take / gap!
+            for j in 0..lane.comp_regions.len() {
+                let cr = lane.comp_regions[j]
+                let dist_start = cr.start_frac - f
+                if cr.start_frac > 0.001 && dist_start >= 0.0 && dist_start < xf {
+                    let tj = std.num.min(cr.take_idx, lane.take_sample_idxs.len() - 1u64)
+                    let next_sidx = lane.take_sample_idxs[tj]
+                    if next_sidx != cur_sidx {
+                        let t = std.f32.clamp(1.0 - (dist_start / xf), 0.0, 1.0)
+                        let blend = 0.5 - 0.5 * std.f32.cos(std.f32.PI * t)
+                        return (cur_sidx, next_sidx, blend)
+                    }
+                }
+            }
+        }
+    }
+    (cur_sidx, cur_sidx, 0.0)
 }
 
 @derive(Copy)
@@ -558,6 +771,8 @@ pub fn apply_pr_tool(mut proj: Project, pat_idx: u64, selected: [u64], kind: PrT
                                 pan: n.pan,
                                 fine_pitch: n.fine_pitch,
                                 articulation: n.articulation,
+                                probability: n.probability,
+                                ratchet: n.ratchet,
                             })
                             added += 1u64
                         }
@@ -623,6 +838,8 @@ pub fn apply_pr_tool(mut proj: Project, pat_idx: u64, selected: [u64], kind: PrT
                         duration_beats: step * 0.90,
                         velocity: vel,
                         articulation: n0.articulation,
+                        probability: n0.probability,
+                        ratchet: n0.ratchet,
                     })
                     created += 1u64
                 }
@@ -834,6 +1051,56 @@ pub struct SynthParams {
     pub arp_semi_y: u8 = 7u8        // 0..15 semitones (Y nibble; 0 = 2-step arp)
     pub arp_octaves: u8 = 1u8       // 1..3 octaves
     pub arp_dir: u8 = 0u8           // 0=Up, 1=Down, 2=UpDown
+    // Authentic NES 2A03 & Game Boy DMG Hardware Chip Engine (0=Off/64-Partial Harmor, 1=NES Pulse, 2=NES Tri, 3=NES Noise, 4=GB Wave, 5=NES DPCM)
+    pub retro_chip_mode: u8 = 0u8
+    pub retro_chip_duty: u8 = 2u8   // Mode-specific Duty/Wave/Noise/DPCM selector (0..3)
+    pub retro_chip_sweep: f32 = 0.0 // 0..1 chiptune pitch vibrato depth
+}
+
+pub fn synth_retro_chip_label(m: u8) -> str {
+    match m % 6u8 {
+        1u8 => "NES 2A03 Pulse"
+        2u8 => "NES 4-Bit Tri"
+        3u8 => "NES LFSR Noise"
+        4u8 => "GB DMG Wave"
+        5u8 => "NES 1-Bit DPCM"
+        _ => "OFF (Harmor)"
+    }
+}
+
+pub fn synth_retro_duty_label(mode: u8, duty: u8) -> str {
+    match mode % 6u8 {
+        2u8 => match duty % 4u8 {
+            0u8 => "Pure 4b"
+            1u8 => "Warm"
+            2u8 => "Crisp"
+            _ => "Sub-Oct"
+        }
+        3u8 => match duty % 4u8 {
+            0u8 => "15b White"
+            1u8 => "93b Metal"
+            2u8 => "Perc Wht"
+            _ => "Perc Mtl"
+        }
+        4u8 => match duty % 4u8 {
+            0u8 => "Hollow"
+            1u8 => "Nasal Ld"
+            2u8 => "Warm Org"
+            _ => "Grit Bass"
+        }
+        5u8 => match duty % 4u8 {
+            0u8 => "Sunsoft"
+            1u8 => "DMC Tom"
+            2u8 => "Saw 1b"
+            _ => "5th Organ"
+        }
+        _ => match duty % 4u8 {
+            0u8 => "12.5%"
+            1u8 => "25%"
+            2u8 => "50%"
+            _ => "75%"
+        }
+    }
 }
 
 pub fn synth_arp_mode_label(m: u8) -> str {
@@ -2355,7 +2622,68 @@ pub fn SynthParams.presets() -> Vec<SynthParams> {
         // Sega Genesis YM2612 4-Op FM Suite (indices 37..38)
         SynthParams.preset_ym2612_funk_slap(),
         SynthParams.preset_thunder_force_brass(),
+        // Authentic NES 2A03 & Game Boy DMG Hardware Chip Suite (indices 39..41)
+        SynthParams.preset_nes_2a03_pulse(),
+        SynthParams.preset_nes_triangle_bass(),
+        SynthParams.preset_gb_dmg_wave(),
     ]
+}
+
+pub fn SynthParams.preset_nes_2a03_pulse() -> SynthParams {
+    SynthParams {
+        preset_name: "NES 2A03 Pulse 25%",
+        unison_voices: 1u8,
+        unison_detune: 0.0,
+        unison_pan: 0.0,
+        attack: 0.002,
+        decay: 0.14,
+        sustain: 0.86,
+        release: 0.05,
+        drive: 0.0,
+        chorus_mix: 0.0,
+        reverb_mix: 0.04,
+        retro_chip_mode: 1u8,
+        retro_chip_duty: 1u8,
+        retro_chip_sweep: 0.0,
+    }
+}
+
+pub fn SynthParams.preset_nes_triangle_bass() -> SynthParams {
+    SynthParams {
+        preset_name: "NES 4-Bit Triangle Bass",
+        unison_voices: 1u8,
+        unison_detune: 0.0,
+        unison_pan: 0.0,
+        attack: 0.002,
+        decay: 0.22,
+        sustain: 0.92,
+        release: 0.04,
+        drive: 0.0,
+        chorus_mix: 0.0,
+        reverb_mix: 0.0,
+        retro_chip_mode: 2u8,
+        retro_chip_duty: 2u8,
+        retro_chip_sweep: 0.0,
+    }
+}
+
+pub fn SynthParams.preset_gb_dmg_wave() -> SynthParams {
+    SynthParams {
+        preset_name: "Game Boy DMG Wave Lead",
+        unison_voices: 1u8,
+        unison_detune: 0.0,
+        unison_pan: 0.0,
+        attack: 0.003,
+        decay: 0.18,
+        sustain: 0.85,
+        release: 0.07,
+        drive: 0.05,
+        chorus_mix: 0.0,
+        reverb_mix: 0.06,
+        retro_chip_mode: 4u8,
+        retro_chip_duty: 1u8,
+        retro_chip_sweep: 0.0,
+    }
 }
 
 // ============================================================================
@@ -2462,6 +2790,22 @@ pub struct TrackFxParams {
     pub sidechain_release: f32 = 0.14
     // 9. Native VST2/VST3 Audio FX Insert Slot
     pub vst_fx_enabled: bool = false
+    // 10. SNES S-DSP 8-Tap Programmable FIR Echo & 4-Bit BRR Gaussian Shimmer
+    pub snes_echo_enabled: bool = false
+    pub snes_brr_amt: f32 = 0.35
+    pub snes_echo_mix: f32 = 0.38
+    pub snes_echo_ms: f32 = 128.0
+    pub snes_echo_fb: f32 = 0.52
+    pub snes_fir_preset: u8 = 0u8 // 0=Warm Hall, 1=Dark Cavern, 2=Bright Arcade, 3=Dreamy Comb
+}
+
+pub fn snes_fir_preset_label(p: u8) -> str {
+    match p % 4u8 {
+        1u8 => "Dark Cavern"
+        2u8 => "Bright Arcade"
+        3u8 => "Dreamy Comb"
+        _ => "Warm Hall"
+    }
 }
 
 pub fn TrackFxParams.any_active(fx: TrackFxParams) -> bool {
@@ -2470,7 +2814,7 @@ pub fn TrackFxParams.any_active(fx: TrackFxParams) -> bool {
     fx.eq_hpf_hz > 22.0 || fx.eq_lpf_hz < 19500.0 ||
     std.f32.abs(fx.eq_low_db) > 0.1 || std.f32.abs(fx.eq_mid_db) > 0.1 || std.f32.abs(fx.eq_high_db) > 0.1 ||
     fx.dynamic_mud_tamer > 0.01 ||
-    fx.delay_mix > 0.005 || fx.reverb_mix > 0.005 || fx.double_track > 0.005 || fx.vst_fx_enabled
+    fx.delay_mix > 0.005 || fx.reverb_mix > 0.005 || fx.double_track > 0.005 || fx.vst_fx_enabled || fx.snes_echo_enabled
 }
 
 /// Master Bus Mastering Chain + Mix Sub-Buses (Drums/Guitars/VGM) + Shared Aux Returns + Reference A/B.
@@ -2529,6 +2873,11 @@ pub enum AutoTarget {
     ModWheel
     AmpGain
     DelayMix
+    Macro1
+    Macro2
+    Macro3
+    Macro4
+    VstParam
 }
 
 pub fn AutoTarget.label(t: AutoTarget) -> str {
@@ -2542,6 +2891,11 @@ pub fn AutoTarget.label(t: AutoTarget) -> str {
         .ModWheel => "Mod Wheel"
         .AmpGain => "Amp Gain"
         .DelayMix => "Delay Mix"
+        .Macro1 => "Macro 1"
+        .Macro2 => "Macro 2"
+        .Macro3 => "Macro 3"
+        .Macro4 => "Macro 4"
+        .VstParam => "VST Param"
     }
 }
 
@@ -2555,7 +2909,12 @@ pub fn AutoTarget.next(t: AutoTarget) -> AutoTarget {
         .ModWheel => .ReverbMix
         .ReverbMix => .DelayMix
         .DelayMix => .Pan
-        .Pan => .Volume
+        .Pan => .Macro1
+        .Macro1 => .Macro2
+        .Macro2 => .Macro3
+        .Macro3 => .Macro4
+        .Macro4 => .VstParam
+        .VstParam => .Volume
     }
 }
 
@@ -2570,6 +2929,11 @@ pub fn AutoTarget.to_key(t: AutoTarget) -> str {
         .ModWheel => "ModWheel"
         .AmpGain => "AmpGain"
         .DelayMix => "DelayMix"
+        .Macro1 => "Macro1"
+        .Macro2 => "Macro2"
+        .Macro3 => "Macro3"
+        .Macro4 => "Macro4"
+        .VstParam => "VstParam"
     }
 }
 
@@ -2582,46 +2946,124 @@ pub fn AutoTarget.from_key(s: str) -> AutoTarget {
     if s == "ModWheel" { return .ModWheel }
     if s == "AmpGain" { return .AmpGain }
     if s == "DelayMix" { return .DelayMix }
+    if s == "Macro1" { return .Macro1 }
+    if s == "Macro2" { return .Macro2 }
+    if s == "Macro3" { return .Macro3 }
+    if s == "Macro4" { return .Macro4 }
+    if s == "VstParam" { return .VstParam }
     .FilterCutoff
 }
 
 @derive(Copy)
 pub struct AutoPoint {
     pub beat: f64
-    pub value: f32   // normalized 0.0..=1.0
+    pub value: f32         // normalized 0.0..=1.0
+    pub curve: f32 = 0.0   // -1.0..=1.0 exponential/logarithmic tension curve to next point
+    pub step_hold: bool = false // true = hold `value` flat until next point (step automation)
+}
+
+pub fn auto_lfo_shape_label(s: u8) -> str {
+    match s % 4u8 {
+        1u8 => "Tri"
+        2u8 => "Saw"
+        3u8 => "Square"
+        _ => "Sine"
+    }
 }
 
 pub struct AutomationLane {
     pub enabled: bool = false
     pub target: AutoTarget = AutoTarget.FilterCutoff
     pub points: Vec<AutoPoint> = []
+    pub lfo_rate: f32 = 0.0   // cycles per beat (0 = OFF, 0.25=1/bar, 0.5=1/2, 1=1/4, 2=1/8, 4=1/16)
+    pub lfo_depth: f32 = 0.0  // 0.0..=1.0 bipolar LFO depth
+    pub lfo_shape: u8 = 0u8   // 0=Sine, 1=Tri, 2=Saw, 3=Square
 }
 
-/// Evaluate piecewise-linear normalized automation value (0..1) at `beat`.
+/// Evaluate automation value (0..1) at `beat` with per-segment Bezier tension curve, Step/Hold mode, and tempo-synced LFO!
 pub fn AutomationLane.eval(lane: AutomationLane, beat: f64) -> Option<f32> {
-    if !lane.enabled || lane.points.is_empty() {
+    if !lane.enabled || beat != beat { return .None }
+    let has_lfo = lane.lfo_rate > 0.005 && lane.lfo_depth > 0.005
+    if lane.points.is_empty() && !has_lfo {
         return .None
     }
-    if lane.points.len() == 1u64 || beat <= lane.points[0u64].beat {
-        return .Some(std.f32.clamp(lane.points[0u64].value, 0.0, 1.0))
-    }
-    let last = lane.points.len() - 1u64
-    if beat >= lane.points[last].beat {
-        return .Some(std.f32.clamp(lane.points[last].value, 0.0, 1.0))
-    }
-    for i in 0..last {
-        let a = lane.points[i]
-        let b = lane.points[i + 1u64]
-        if beat >= a.beat && beat <= b.beat {
-            let span = b.beat - a.beat
-            if span <= 0.00001 {
-                return .Some(std.f32.clamp(b.value, 0.0, 1.0))
+    let base: f32 = 0.5
+    if lane.points.len() == 1u64 {
+        base = std.f32.clamp(lane.points[0u64].value, 0.0, 1.0)
+    } else if lane.points.len() > 1u64 {
+        let last = lane.points.len() - 1u64
+        if beat <= lane.points[0u64].beat {
+            base = std.f32.clamp(lane.points[0u64].value, 0.0, 1.0)
+        } else if beat >= lane.points[last].beat {
+            base = std.f32.clamp(lane.points[last].value, 0.0, 1.0)
+        } else {
+            base = std.f32.clamp(lane.points[last].value, 0.0, 1.0)
+            for i in 0..last {
+                let a = lane.points[i]
+                let b = lane.points[i + 1u64]
+                if beat >= a.beat && beat < b.beat {
+                    let span = b.beat - a.beat
+                    if span <= 0.00001 {
+                        base = std.f32.clamp(b.value, 0.0, 1.0)
+                    } else if a.step_hold {
+                        base = std.f32.clamp(a.value, 0.0, 1.0)
+                    } else {
+                        let t = std.f32.clamp(((beat - a.beat) / span).to_f32(), 0.0, 1.0)
+                        let c = std.f32.clamp(a.curve, -1.0, 1.0)
+                        let shaped = if std.f32.abs(c) < 0.005 {
+                            t
+                        } else {
+                            std.f32.pow(t, std.f32.exp2(-c * 2.5))
+                        }
+                        base = std.f32.clamp(a.value + (b.value - a.value) * shaped, 0.0, 1.0)
+                    }
+                    break
+                }
             }
-            let t = ((beat - a.beat) / span).to_f32()
-            return .Some(std.f32.clamp(a.value + (b.value - a.value) * t, 0.0, 1.0))
         }
     }
-    .Some(std.f32.clamp(lane.points[last].value, 0.0, 1.0))
+    if has_lfo {
+        let cyc = std.f64.max(beat, 0.0) * lane.lfo_rate.to_f64()
+        let ph = (cyc - std.f64.floor(cyc)).to_f32()
+        let w: f32 = match lane.lfo_shape % 4u8 {
+            1u8 => 1.0 - 4.0 * std.f32.abs(ph - 0.5)
+            2u8 => 1.0 - 2.0 * ph
+            3u8 => if ph < 0.5 { 1.0 } else { -1.0 }
+            _ => std.f32.sin(std.f32.TAU * ph)
+        }
+        base = std.f32.clamp(base + w * std.f32.clamp(lane.lfo_depth, 0.0, 1.0) * 0.5, 0.0, 1.0)
+    }
+    .Some(base)
+}
+
+/// Shift all automation points in a lane horizontally by `delta_beats` (clamped >= 0.0) for Playlist Automation Clip dragging!
+pub fn AutomationLane.shift_beats(mut lane: AutomationLane, delta_beats: f64) {
+    if lane.points.is_empty() { return }
+    let min_b = lane.points[0u64].beat
+    let eff_d = if min_b + delta_beats < 0.0 { -min_b } else { delta_beats }
+    for i in 0..lane.points.len() {
+        lane.points[i].beat = std.f64.max(lane.points[i].beat + eff_d, 0.0)
+    }
+}
+
+/// Set curve tension (`-1..+1`) on the segment containing `beat` (or nearest preceding point).
+pub fn AutomationLane.set_segment_curve(mut lane: AutomationLane, beat: f64, curve: f32) {
+    if lane.points.is_empty() { return }
+    let c = std.f32.clamp(curve, -1.0, 1.0)
+    let idx: u64 = 0u64
+    for i in 0..lane.points.len() {
+        if lane.points[i].beat <= beat + 0.01 { idx = i } else { break }
+    }
+    lane.points[idx].curve = c
+}
+
+/// Toggle Step/Hold mode on all points or the segment containing `beat`.
+pub fn AutomationLane.toggle_step_hold(mut lane: AutomationLane) {
+    if lane.points.is_empty() { return }
+    let any_on = false
+    for pt in lane.points { if pt.step_hold { any_on = true; break } }
+    let next = !any_on
+    for i in 0..lane.points.len() { lane.points[i].step_hold = next }
 }
 
 pub fn AutomationLane.set_point(mut lane: AutomationLane, beat: f64, value: f32) {
@@ -2635,7 +3077,9 @@ pub fn AutomationLane.set_point(mut lane: AutomationLane, beat: f64, value: f32)
             return
         }
     }
-    lane.points.push(AutoPoint { beat: b, value: v })
+    let inh_curve: f32 = if !lane.points.is_empty() { lane.points[0u64].curve } else { 0.0 }
+    let inh_step = !lane.points.is_empty() && lane.points[0u64].step_hold
+    lane.points.push(AutoPoint { beat: b, value: v, curve: inh_curve, step_hold: inh_step })
     lane.points.sort_by { (a: AutoPoint, c: AutoPoint) -> Ordering =>
         if a.beat < c.beat { .Less } else if a.beat > c.beat { .Greater } else { .Equal }
     }
@@ -2652,7 +3096,9 @@ pub fn AutomationLane.record_point(mut lane: AutomationLane, beat: f64, value: f
             return
         }
     }
-    lane.points.push(AutoPoint { beat: qb, value: v })
+    let inh_curve: f32 = if !lane.points.is_empty() { lane.points[0u64].curve } else { 0.0 }
+    let inh_step = !lane.points.is_empty() && lane.points[0u64].step_hold
+    lane.points.push(AutoPoint { beat: qb, value: v, curve: inh_curve, step_hold: inh_step })
     lane.points.sort_by { (a: AutoPoint, c: AutoPoint) -> Ordering =>
         if a.beat < c.beat { .Less } else if a.beat > c.beat { .Greater } else { .Equal }
     }
@@ -2714,9 +3160,153 @@ pub struct Track {
     pub frozen: bool = false
     pub auto_lane: AutomationLane = AutomationLane {}
     pub extra_auto_lanes: Vec<AutomationLane> = []
+    pub show_auto_in_playlist: bool = false
+    // 4 Per-Track Macro Knobs + Native VST2/VST3 Parameter Automation Mapping
+    pub macro_1: f32 = 0.5
+    pub macro_2: f32 = 0.5
+    pub macro_3: f32 = 0.5
+    pub macro_4: f32 = 0.5
+    pub macro_param_1: i32 = 0
+    pub macro_param_2: i32 = 1
+    pub macro_param_3: i32 = 2
+    pub macro_param_4: i32 = 3
+    pub vst_auto_param: i32 = 0
     pub clips: Vec<PlaylistClip> = []
     pub audio_clips: Vec<AudioClip> = []
     pub audio_clip_paths: Vec<str> = []
+    pub audio_take_lanes: Vec<AudioTakeLane> = []
+}
+
+pub fn Track.macro_val(tr: Track, slot: u8) -> f32 {
+    match slot % 4u8 {
+        0u8 => tr.macro_1
+        1u8 => tr.macro_2
+        2u8 => tr.macro_3
+        _ => tr.macro_4
+    }
+}
+
+pub fn Track.set_macro_val(mut tr: Track, slot: u8, v: f32) {
+    let cl = std.f32.clamp(v, 0.0, 1.0)
+    match slot % 4u8 {
+        0u8 => tr.macro_1 = cl
+        1u8 => tr.macro_2 = cl
+        2u8 => tr.macro_3 = cl
+        _ => tr.macro_4 = cl
+    }
+}
+
+pub fn Track.macro_param(tr: Track, slot: u8) -> i32 {
+    match slot % 4u8 {
+        0u8 => tr.macro_param_1
+        1u8 => tr.macro_param_2
+        2u8 => tr.macro_param_3
+        _ => tr.macro_param_4
+    }
+}
+
+pub fn Track.set_macro_param(mut tr: Track, slot: u8, pidx: i32) {
+    let p = std.num.max(pidx, 0)
+    match slot % 4u8 {
+        0u8 => tr.macro_param_1 = p
+        1u8 => tr.macro_param_2 = p
+        2u8 => tr.macro_param_3 = p
+        _ => tr.macro_param_4 = p
+    }
+}
+
+pub fn Track.find_take_lane(tr: Track, clip_id: u64) -> Option<u64> {
+    for i in 0..tr.audio_take_lanes.len() {
+        if tr.audio_take_lanes[i].clip_id == clip_id { return .Some(i) }
+    }
+    .None
+}
+
+/// Append a recorded audio take (`new_sample_idx`) onto an existing AudioClip's take lane and activate it!
+pub fn Track.add_take_to_clip(mut tr: Track, clip_id: u64, new_sample_idx: u64) {
+    let base_sidx: u64 = 0u64
+    let clip_pos: Option<u64> = .None
+    for ci in 0..tr.audio_clips.len() {
+        if tr.audio_clips[ci].id == clip_id {
+            base_sidx = tr.audio_clips[ci].sample_idx
+            clip_pos = .Some(ci)
+            break
+        }
+    }
+    if tr.find_take_lane(clip_id) is .Some(li) {
+        tr.audio_take_lanes[li].take_sample_idxs.push(new_sample_idx)
+        tr.audio_take_lanes[li].active_take = tr.audio_take_lanes[li].take_sample_idxs.len() - 1u64
+        tr.audio_take_lanes[li].expanded = true
+    } else {
+        let idxs: Vec<u64> = [base_sidx, new_sample_idx]
+        tr.audio_take_lanes.push(AudioTakeLane {
+            clip_id,
+            take_sample_idxs: move idxs,
+            active_take: 1u64,
+            comp_regions: [],
+            expanded: true,
+        })
+    }
+    if clip_pos is .Some(ci) {
+        tr.audio_clips[ci].sample_idx = new_sample_idx
+    }
+}
+
+/// Switch the primary active take on an AudioClip (also syncs `AudioClip.sample_idx` for waveform display).
+pub fn Track.set_active_take(mut tr: Track, clip_id: u64, take_idx: u64) {
+    let .Some(li) = tr.find_take_lane(clip_id) else { return }
+    let n = tr.audio_take_lanes[li].take_sample_idxs.len()
+    if n == 0u64 { return }
+    let clamped = std.num.min(take_idx, n - 1u64)
+    tr.audio_take_lanes[li].active_take = clamped
+    let sidx = tr.audio_take_lanes[li].take_sample_idxs[clamped]
+    for ci in 0..tr.audio_clips.len() {
+        if tr.audio_clips[ci].id == clip_id {
+            tr.audio_clips[ci].sample_idx = sidx
+            break
+        }
+    }
+}
+
+/// Swipe-comp `[f0..f1]` (0..1 of clip length) to `take_idx`, cleanly carving overlapping regions!
+pub fn Track.swipe_comp_region(mut tr: Track, clip_id: u64, f0_in: f32, f1_in: f32, take_idx: u64) {
+    let .Some(li) = tr.find_take_lane(clip_id) else { return }
+    let n = tr.audio_take_lanes[li].take_sample_idxs.len()
+    if n == 0u64 { return }
+    let a = std.f32.clamp(std.f32.min(f0_in, f1_in), 0.0, 1.0)
+    let b = std.f32.clamp(std.f32.max(f0_in, f1_in), 0.0, 1.0)
+    if b - a < 0.01 { return }
+    let t_ix = std.num.min(take_idx, n - 1u64)
+    let next_regs: Vec<CompRegion> = []
+    for cr in tr.audio_take_lanes[li].comp_regions {
+        if cr.end_frac <= a + 0.001 || cr.start_frac >= b - 0.001 {
+            next_regs.push(cr)
+        } else {
+            if cr.start_frac < a - 0.002 {
+                next_regs.push(CompRegion { start_frac: cr.start_frac, end_frac: a, take_idx: cr.take_idx })
+            }
+            if cr.end_frac > b + 0.002 {
+                next_regs.push(CompRegion { start_frac: b, end_frac: cr.end_frac, take_idx: cr.take_idx })
+            }
+        }
+    }
+    next_regs.push(CompRegion { start_frac: a, end_frac: b, take_idx: t_ix })
+    next_regs.sort_by { (x: CompRegion, y: CompRegion) -> Ordering =>
+        if x.start_frac < y.start_frac { .Less } else if x.start_frac > y.start_frac { .Greater } else { .Equal }
+    }
+    // Coalesce adjacent identical-take regions
+    let merged: Vec<CompRegion> = []
+    for cr in next_regs {
+        if !merged.is_empty() {
+            let last_i = merged.len() - 1u64
+            if merged[last_i].take_idx == cr.take_idx && std.f32.abs(merged[last_i].end_frac - cr.start_frac) < 0.004 {
+                merged[last_i].end_frac = std.f32.max(merged[last_i].end_frac, cr.end_frac)
+                continue
+            }
+        }
+        merged.push(cr)
+    }
+    tr.audio_take_lanes[li].comp_regions = move merged
 }
 
 /// Return MIDI Keyswitch note number for `(profile, articulation)` across major pro metal guitar VSTs!
@@ -2819,9 +3409,9 @@ pub fn Track.switch_active_auto_lane(mut tr: Track, next_target: AutoTarget) {
 }
 
 pub fn Track.active_auto_lane_count(tr: Track) -> u64 {
-    let n: u64 = if tr.auto_lane.enabled && !tr.auto_lane.points.is_empty() { 1u64 } else { 0u64 }
+    let n: u64 = if tr.auto_lane.enabled && (!tr.auto_lane.points.is_empty() || (tr.auto_lane.lfo_rate > 0.005 && tr.auto_lane.lfo_depth > 0.005)) { 1u64 } else { 0u64 }
     for lane in tr.extra_auto_lanes {
-        if lane.enabled && !lane.points.is_empty() { n += 1u64 }
+        if lane.enabled && (!lane.points.is_empty() || (lane.lfo_rate > 0.005 && lane.lfo_depth > 0.005)) { n += 1u64 }
     }
     n
 }
@@ -3057,6 +3647,8 @@ pub fn Project.make_clip_unique(mut p: Project, track_idx: u64, clip_id: u64) ->
             pan: n.pan,
             fine_pitch: n.fine_pitch,
             articulation: n.articulation,
+            probability: n.probability,
+            ratchet: n.ratchet,
         })
     }
     let new_pat = Pattern {
@@ -3169,10 +3761,130 @@ pub fn Project.split_audio_clip_at(mut p: Project, track_idx: u64, clip_id: u64,
             p.tracks[track_idx].audio_clips[ci].length_beats = split_beat - st
             p.tracks[track_idx].audio_clips[ci].fade_out_sec = 0.008
             p.tracks[track_idx].audio_clips.push(right_ac)
+            // Remap any Multi-Take / Swipe Comp lane cleanly across left [0..split_frac] and right [split_frac..1]!
+            if p.tracks[track_idx].find_take_lane(clip_id) is .Some(tli) {
+                let sf = std.f32.clamp(((split_beat - st) / std.f64.max(en - st, 0.01)).to_f32(), 0.01, 0.99)
+                let orig_tl = p.tracks[track_idx].audio_take_lanes[tli].clone()
+                let left_regs: Vec<CompRegion> = []
+                let right_regs: Vec<CompRegion> = []
+                for cr in orig_tl.comp_regions {
+                    if cr.start_frac < sf {
+                        let a = std.f32.clamp(cr.start_frac / sf, 0.0, 1.0)
+                        let b = std.f32.clamp(std.f32.min(cr.end_frac, sf) / sf, 0.0, 1.0)
+                        if b - a > 0.005 { left_regs.push(CompRegion { start_frac: a, end_frac: b, take_idx: cr.take_idx }) }
+                    }
+                    if cr.end_frac > sf {
+                        let a = std.f32.clamp((std.f32.max(cr.start_frac, sf) - sf) / (1.0 - sf), 0.0, 1.0)
+                        let b = std.f32.clamp((cr.end_frac - sf) / (1.0 - sf), 0.0, 1.0)
+                        if b - a > 0.005 { right_regs.push(CompRegion { start_frac: a, end_frac: b, take_idx: cr.take_idx }) }
+                    }
+                }
+                p.tracks[track_idx].audio_take_lanes[tli].comp_regions = move left_regs
+                p.tracks[track_idx].audio_take_lanes.push(AudioTakeLane {
+                    clip_id: new_id,
+                    take_sample_idxs: orig_tl.take_sample_idxs,
+                    active_take: orig_tl.active_take,
+                    comp_regions: move right_regs,
+                    expanded: orig_tl.expanded,
+                })
+            }
             return .Some(new_id)
         }
     }
     .None
+}
+
+/// Consolidate / Glue multiple MIDI PlaylistClips on `track_idx` into a single continuous Pattern + PlaylistClip!
+/// If `clip_ids` has < 2 clips on `track_idx`, consolidates ALL clips on `track_idx` (when >= 2 exist).
+pub fn Project.consolidate_clips(mut p: Project, track_idx: u64, clip_ids: [u64]) -> Option<u64> {
+    if track_idx >= p.tracks.len() { return .None }
+    let chosen: Vec<PlaylistClip> = []
+    for cl in p.tracks[track_idx].clips {
+        let hit = false
+        for cid in clip_ids { if cid == cl.id { hit = true; break } }
+        if hit { chosen.push(cl) }
+    }
+    if chosen.len() < 2u64 {
+        if p.tracks[track_idx].clips.len() < 2u64 { return .None }
+        chosen.clear()
+        for cl in p.tracks[track_idx].clips { chosen.push(cl) }
+    }
+    let min_s: f64 = 999999.0
+    let max_e: f64 = 0.0
+    for cl in chosen {
+        if cl.start_beat < min_s { min_s = cl.start_beat }
+        let en = cl.start_beat + cl.length_beats
+        if en > max_e { max_e = en }
+    }
+    if max_e <= min_s + 0.01 { return .None }
+    let span = max_e - min_s
+    let new_pid = p.alloc_id()
+    let merged_notes: Vec<Note> = []
+    for cl in chosen {
+        if p.pattern_index(cl.pattern_id) is .Some(pix) {
+            let pat_len = std.f64.max(p.patterns[pix].length_beats, 0.25)
+            let off: f64 = 0.0
+            while off < cl.length_beats - 0.000001 {
+                for n in p.patterns[pix].notes {
+                    let rel_in_clip = off + n.start_beat
+                    if rel_in_clip >= cl.length_beats - 0.000001 { continue }
+                    let abs_s = cl.start_beat + rel_in_clip
+                    let clipped_dur = std.f64.min(n.duration_beats, cl.length_beats - rel_in_clip)
+                    let nid = p.alloc_id()
+                    merged_notes.push(Note {
+                        id: nid,
+                        pitch: n.pitch,
+                        start_beat: std.f64.max(abs_s - min_s, 0.0),
+                        duration_beats: std.f64.max(clipped_dur, 0.0625),
+                        velocity: n.velocity,
+                        slide: n.slide,
+                        pan: n.pan,
+                        fine_pitch: n.fine_pitch,
+                        articulation: n.articulation,
+                        probability: n.probability,
+                        ratchet: n.ratchet,
+                    })
+                }
+                off += pat_len
+            }
+        }
+    }
+    merged_notes.sort_by { (a: Note, b: Note) -> Ordering =>
+        if a.start_beat < b.start_beat { .Less } else if a.start_beat > b.start_beat { .Greater } else { .Equal }
+    }
+    // Deduplicate identical overlapping notes (same pitch within 5 millibeats) from overlapping glued clips!
+    let dedup_notes: Vec<Note> = []
+    for mn in merged_notes {
+        let dup = false
+        for dn in dedup_notes {
+            if dn.pitch == mn.pitch && std.f64.abs(dn.start_beat - mn.start_beat) < 0.005 {
+                dup = true; break
+            }
+        }
+        if !dup { dedup_notes.push(mn) }
+    }
+    let new_pat = Pattern {
+        id: new_pid,
+        name: "${p.tracks[track_idx].name} (Merged)",
+        length_beats: span,
+        notes: move dedup_notes,
+    }
+    p.patterns.push(move new_pat)
+    let keep_clips: Vec<PlaylistClip> = []
+    for cl in p.tracks[track_idx].clips {
+        let removed = false
+        for ch in chosen { if ch.id == cl.id { removed = true; break } }
+        if !removed { keep_clips.push(cl) }
+    }
+    let new_cid = p.alloc_id()
+    keep_clips.push(PlaylistClip {
+        id: new_cid,
+        pattern_id: new_pid,
+        start_beat: min_s,
+        length_beats: span,
+    })
+    p.tracks[track_idx].clips = move keep_clips
+    .Some(new_cid)
 }
 
 pub fn Project.alloc_id(mut p: Project) -> u64 {
@@ -4483,6 +5195,11 @@ pub fn write_synth_json(mut w: std.json.Writer, s: SynthParams) {
         w.field_u64("arp_octaves", s.arp_octaves.to_u64())
         w.field_u64("arp_dir", s.arp_dir.to_u64())
     }
+    if s.retro_chip_mode > 0u8 {
+        w.field_u64("retro_chip_mode", s.retro_chip_mode.to_u64())
+        w.field_u64("retro_chip_duty", s.retro_chip_duty.to_u64())
+        if std.f32.abs(s.retro_chip_sweep) > 0.005 { w.field_f32("retro_chip_sweep", s.retro_chip_sweep) }
+    }
     w.end_object()
 }
 
@@ -4726,6 +5443,14 @@ pub fn encode_project_json(p: Project) -> str {
             w.field_f32("sidechain_release", tr.fx.sidechain_release)
         }
         if tr.fx.vst_fx_enabled { w.field_bool("vst_fx_enabled", true) }
+        if tr.fx.snes_echo_enabled {
+            w.field_bool("snes_echo_enabled", true)
+            w.field_f32("snes_brr_amt", tr.fx.snes_brr_amt)
+            w.field_f32("snes_echo_mix", tr.fx.snes_echo_mix)
+            w.field_f32("snes_echo_ms", tr.fx.snes_echo_ms)
+            w.field_f32("snes_echo_fb", tr.fx.snes_echo_fb)
+            w.field_u64("snes_fir_preset", tr.fx.snes_fir_preset.to_u64())
+        }
         w.end_object()
 
         w.key("clips")
@@ -4775,17 +5500,22 @@ pub fn encode_project_json(p: Project) -> str {
         if tr.vst_fx_state_bytes is .Some(fsb) && !fsb.is_empty() && fsb.len() <= 524288u64 {
             w.field_str("vst_fx_state_hex", bytes_to_hex(fsb.view_of()))
         }
-        if tr.auto_lane.enabled || !tr.auto_lane.points.is_empty() {
+        if tr.auto_lane.enabled || !tr.auto_lane.points.is_empty() || tr.auto_lane.lfo_depth > 0.005 {
             w.key("auto_lane")
             w.begin_object()
             w.field_bool("enabled", tr.auto_lane.enabled)
             w.field_str("target", tr.auto_lane.target.to_key())
+            if tr.auto_lane.lfo_rate > 0.005 { w.field_f32("lfo_rate", tr.auto_lane.lfo_rate) }
+            if tr.auto_lane.lfo_depth > 0.005 { w.field_f32("lfo_depth", tr.auto_lane.lfo_depth) }
+            if tr.auto_lane.lfo_shape > 0u8 { w.field_u64("lfo_shape", tr.auto_lane.lfo_shape.to_u64()) }
             w.key("points")
             w.begin_array()
             for ap in tr.auto_lane.points {
                 w.begin_object()
                 w.field_f64("beat", ap.beat)
                 w.field_f32("value", ap.value)
+                if std.f32.abs(ap.curve) > 0.005 { w.field_f32("curve", ap.curve) }
+                if ap.step_hold { w.field_bool("step_hold", true) }
                 w.end_object()
             }
             w.end_array()
@@ -4795,19 +5525,64 @@ pub fn encode_project_json(p: Project) -> str {
             w.key("extra_auto_lanes")
             w.begin_array()
             for el in tr.extra_auto_lanes {
-                if !el.enabled && el.points.is_empty() { continue }
+                if !el.enabled && el.points.is_empty() && el.lfo_depth <= 0.005 { continue }
                 w.begin_object()
                 w.field_bool("enabled", el.enabled)
                 w.field_str("target", el.target.to_key())
+                if el.lfo_rate > 0.005 { w.field_f32("lfo_rate", el.lfo_rate) }
+                if el.lfo_depth > 0.005 { w.field_f32("lfo_depth", el.lfo_depth) }
+                if el.lfo_shape > 0u8 { w.field_u64("lfo_shape", el.lfo_shape.to_u64()) }
                 w.key("points")
                 w.begin_array()
                 for ap in el.points {
                     w.begin_object()
                     w.field_f64("beat", ap.beat)
                     w.field_f32("value", ap.value)
+                    if std.f32.abs(ap.curve) > 0.005 { w.field_f32("curve", ap.curve) }
+                    if ap.step_hold { w.field_bool("step_hold", true) }
                     w.end_object()
                 }
                 w.end_array()
+                w.end_object()
+            }
+            w.end_array()
+        }
+        if tr.show_auto_in_playlist { w.field_bool("show_auto_in_playlist", true) }
+        if std.f32.abs(tr.macro_1 - 0.5) > 0.005 || std.f32.abs(tr.macro_2 - 0.5) > 0.005 || std.f32.abs(tr.macro_3 - 0.5) > 0.005 || std.f32.abs(tr.macro_4 - 0.5) > 0.005 || tr.macro_param_1 != 0 || tr.macro_param_2 != 1 || tr.macro_param_3 != 2 || tr.macro_param_4 != 3 || tr.vst_auto_param != 0 {
+            w.field_f32("macro_1", tr.macro_1)
+            w.field_f32("macro_2", tr.macro_2)
+            w.field_f32("macro_3", tr.macro_3)
+            w.field_f32("macro_4", tr.macro_4)
+            w.field_u64("macro_param_1", std.num.max(tr.macro_param_1, 0).to_u64())
+            w.field_u64("macro_param_2", std.num.max(tr.macro_param_2, 0).to_u64())
+            w.field_u64("macro_param_3", std.num.max(tr.macro_param_3, 0).to_u64())
+            w.field_u64("macro_param_4", std.num.max(tr.macro_param_4, 0).to_u64())
+            w.field_u64("vst_auto_param", std.num.max(tr.vst_auto_param, 0).to_u64())
+        }
+        if !tr.audio_take_lanes.is_empty() {
+            w.key("audio_take_lanes")
+            w.begin_array()
+            for tl in tr.audio_take_lanes {
+                w.begin_object()
+                w.field_u64("clip_id", tl.clip_id)
+                w.field_u64("active_take", tl.active_take)
+                if tl.expanded { w.field_bool("expanded", true) }
+                w.key("take_sample_idxs")
+                w.begin_array()
+                for si in tl.take_sample_idxs { w.u64(si) }
+                w.end_array()
+                if !tl.comp_regions.is_empty() {
+                    w.key("comp_regions")
+                    w.begin_array()
+                    for cr in tl.comp_regions {
+                        w.begin_object()
+                        w.field_f32("start_frac", cr.start_frac)
+                        w.field_f32("end_frac", cr.end_frac)
+                        w.field_u64("take_idx", cr.take_idx)
+                        w.end_object()
+                    }
+                    w.end_array()
+                }
                 w.end_object()
             }
             w.end_array()
@@ -4836,6 +5611,8 @@ pub fn encode_project_json(p: Project) -> str {
             if std.f32.abs(n.pan) > 0.005 { w.field_f32("pan", n.pan) }
             if std.f32.abs(n.fine_pitch) > 0.005 { w.field_f32("fine_pitch", n.fine_pitch) }
             if n.articulation > 0u8 { w.field_u64("articulation", n.articulation.to_u64()) }
+            if n.probability < 0.995 { w.field_f32("probability", n.probability) }
+            if n.ratchet > 1u8 { w.field_u64("ratchet", n.ratchet.to_u64()) }
             w.end_object()
         }
         w.end_array()
@@ -4987,6 +5764,9 @@ pub fn decode_synth_value(v: std.json.Value) -> SynthParams {
         arp_semi_y: std.num.clamp(j_u64(v, "arp_semi_y", 7u64), 0u64, 15u64).to_u8(),
         arp_octaves: std.num.clamp(j_u64(v, "arp_octaves", 1u64), 1u64, 3u64).to_u8(),
         arp_dir: (j_u64(v, "arp_dir", 0u64) % 3u64).to_u8(),
+        retro_chip_mode: (j_u64(v, "retro_chip_mode", 0u64) % 6u64).to_u8(),
+        retro_chip_duty: (j_u64(v, "retro_chip_duty", 2u64) % 4u64).to_u8(),
+        retro_chip_sweep: std.f32.clamp(j_f32(v, "retro_chip_sweep", 0.0), -1.0, 1.0),
     }
 }
 
@@ -5189,6 +5969,12 @@ pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
                         sidechain_depth: j_f32(fv, "sidechain_depth", 0.50),
                         sidechain_release: j_f32(fv, "sidechain_release", 0.14),
                         vst_fx_enabled: j_bool(fv, "vst_fx_enabled", false),
+                        snes_echo_enabled: j_bool(fv, "snes_echo_enabled", false),
+                        snes_brr_amt: std.f32.clamp(j_f32(fv, "snes_brr_amt", 0.35), 0.0, 1.0),
+                        snes_echo_mix: std.f32.clamp(j_f32(fv, "snes_echo_mix", 0.38), 0.0, 1.0),
+                        snes_echo_ms: std.f32.clamp(j_f32(fv, "snes_echo_ms", 128.0), 16.0, 240.0),
+                        snes_echo_fb: std.f32.clamp(j_f32(fv, "snes_echo_fb", 0.52), 0.0, 0.88),
+                        snes_fir_preset: (j_u64(fv, "snes_fir_preset", 0u64) % 4u64).to_u8(),
                     }
                 }
 
@@ -5241,12 +6027,17 @@ pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
                 if tv.get_view("auto_lane") is .Some(alv) {
                     auto_lane.enabled = j_bool(alv, "enabled", false)
                     auto_lane.target = AutoTarget.from_key(j_str(alv, "target", "FilterCutoff"))
+                    auto_lane.lfo_rate = std.f32.clamp(j_f32(alv, "lfo_rate", 0.0), 0.0, 8.0)
+                    auto_lane.lfo_depth = std.f32.clamp(j_f32(alv, "lfo_depth", 0.0), 0.0, 1.0)
+                    auto_lane.lfo_shape = (j_u64(alv, "lfo_shape", 0u64) % 4u64).to_u8()
                     if alv.get_view("points") is .Some(ptarr) {
                         for pi in 0..ptarr.len() {
                             if ptarr.at_view(pi) is .Some(ptv) {
                                 auto_lane.points.push(AutoPoint {
                                     beat: std.f64.clamp(j_f64(ptv, "beat", 0.0), 0.0, 8192.0),
                                     value: std.f32.clamp(j_f32(ptv, "value", 0.5), 0.0, 1.0),
+                                    curve: std.f32.clamp(j_f32(ptv, "curve", 0.0), -1.0, 1.0),
+                                    step_hold: j_bool(ptv, "step_hold", false),
                                 })
                             }
                         }
@@ -5263,6 +6054,9 @@ pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
                             let el = AutomationLane {
                                 enabled: j_bool(elv, "enabled", false),
                                 target: AutoTarget.from_key(j_str(elv, "target", "Volume")),
+                                lfo_rate: std.f32.clamp(j_f32(elv, "lfo_rate", 0.0), 0.0, 8.0),
+                                lfo_depth: std.f32.clamp(j_f32(elv, "lfo_depth", 0.0), 0.0, 1.0),
+                                lfo_shape: (j_u64(elv, "lfo_shape", 0u64) % 4u64).to_u8(),
                             }
                             if elv.get_view("points") is .Some(ptarr) {
                                 for pi in 0..ptarr.len() {
@@ -5270,6 +6064,8 @@ pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
                                         el.points.push(AutoPoint {
                                             beat: std.f64.clamp(j_f64(ptv, "beat", 0.0), 0.0, 8192.0),
                                             value: std.f32.clamp(j_f32(ptv, "value", 0.5), 0.0, 1.0),
+                                            curve: std.f32.clamp(j_f32(ptv, "curve", 0.0), -1.0, 1.0),
+                                            step_hold: j_bool(ptv, "step_hold", false),
                                         })
                                     }
                                 }
@@ -5278,6 +6074,41 @@ pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
                                 }
                             }
                             extra_auto_lanes.push(move el)
+                        }
+                    }
+                }
+
+                let take_lanes: Vec<AudioTakeLane> = []
+                if tv.get_view("audio_take_lanes") is .Some(tlarr) {
+                    for tli in 0..tlarr.len() {
+                        if tlarr.at_view(tli) is .Some(tlv) {
+                            let idxs: Vec<u64> = []
+                            if tlv.get_view("take_sample_idxs") is .Some(siarr) {
+                                for si in 0..siarr.len() {
+                                    if siarr.at_view(si) is .Some(siv) {
+                                        idxs.push(siv.as_u64() ?? 0u64)
+                                    }
+                                }
+                            }
+                            let regs: Vec<CompRegion> = []
+                            if tlv.get_view("comp_regions") is .Some(crarr) {
+                                for cri in 0..crarr.len() {
+                                    if crarr.at_view(cri) is .Some(crv) {
+                                        regs.push(CompRegion {
+                                            start_frac: std.f32.clamp(j_f32(crv, "start_frac", 0.0), 0.0, 1.0),
+                                            end_frac: std.f32.clamp(j_f32(crv, "end_frac", 1.0), 0.0, 1.0),
+                                            take_idx: j_u64(crv, "take_idx", 0u64),
+                                        })
+                                    }
+                                }
+                            }
+                            take_lanes.push(AudioTakeLane {
+                                clip_id: j_u64(tlv, "clip_id", 0u64),
+                                take_sample_idxs: move idxs,
+                                active_take: j_u64(tlv, "active_take", 0u64),
+                                comp_regions: move regs,
+                                expanded: j_bool(tlv, "expanded", false),
+                            })
                         }
                     }
                 }
@@ -5311,9 +6142,20 @@ pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
                     },
                     auto_lane: move auto_lane,
                     extra_auto_lanes: move extra_auto_lanes,
+                    show_auto_in_playlist: j_bool(tv, "show_auto_in_playlist", false),
+                    macro_1: std.f32.clamp(j_f32(tv, "macro_1", 0.5), 0.0, 1.0),
+                    macro_2: std.f32.clamp(j_f32(tv, "macro_2", 0.5), 0.0, 1.0),
+                    macro_3: std.f32.clamp(j_f32(tv, "macro_3", 0.5), 0.0, 1.0),
+                    macro_4: std.f32.clamp(j_f32(tv, "macro_4", 0.5), 0.0, 1.0),
+                    macro_param_1: std.num.min(j_u64(tv, "macro_param_1", 0u64), 4096u64).to_i32(),
+                    macro_param_2: std.num.min(j_u64(tv, "macro_param_2", 1u64), 4096u64).to_i32(),
+                    macro_param_3: std.num.min(j_u64(tv, "macro_param_3", 2u64), 4096u64).to_i32(),
+                    macro_param_4: std.num.min(j_u64(tv, "macro_param_4", 3u64), 4096u64).to_i32(),
+                    vst_auto_param: std.num.min(j_u64(tv, "vst_auto_param", 0u64), 4096u64).to_i32(),
                     clips: move clips,
                     audio_clips: move aclips,
                     audio_clip_paths: move apaths,
+                    audio_take_lanes: move take_lanes,
                 })
             }
         }
@@ -5336,6 +6178,8 @@ pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
                                 pan: std.f32.clamp(j_f32(nv, "pan", 0.0), -1.0, 1.0),
                                 fine_pitch: std.f32.clamp(j_f32(nv, "fine_pitch", 0.0), -24.0, 24.0),
                                 articulation: (j_u64(nv, "articulation", 0u64) % 4u64).to_u8(),
+                                probability: std.f32.clamp(j_f32(nv, "probability", 1.0), 0.05, 1.0),
+                                ratchet: std.num.clamp(j_u64(nv, "ratchet", 1u64), 1u64, 8u64).to_u8(),
                             })
                         }
                     }

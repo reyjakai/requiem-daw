@@ -10,9 +10,9 @@ priv fn rms_stereo(l: [f32], r: [f32]) -> f32 {
     std.f64.sqrt(sum / std.f64.max((l.len() * 2u64).to_f64(), 1.0)).to_f32()
 }
 
-test "all 37 synth presets (including majestic hybrid, 4-op fm, argent doom & chiptune arp suite) produce clean stereo audio" {
+test "all 42 synth presets (including majestic hybrid, 4-op fm, argent doom, chiptune arp & retro chip suite) produce clean stereo audio" {
     let presets = requiem_core.SynthParams.presets()
-    assert(presets.len() == 39u64)
+    assert(presets.len() == 42u64)
     for pr in presets {
         let synth = RequiemSynth.new(44100.0)
         synth.note_on(60u8, 0.90, pr)
@@ -571,9 +571,9 @@ test "fl studio polyphonic pitch drop slides held B5 down to F#5 in both Requiem
     assert(khz > 710.0 && khz < 775.0)
 }
 
-test "all 37 RequiemSynth presets and extreme Argent DOOM chaos feedback render cleanly with zero NaN or blowup" {
+test "all 42 RequiemSynth presets and extreme Argent DOOM chaos feedback render cleanly with zero NaN or blowup" {
     let presets = requiem_core.SynthParams.presets()
-    assert(presets.len() == 39u64)
+    assert(presets.len() == 42u64)
     for pi in 0..presets.len() {
         let s = RequiemSynth.new(44100.0)
         let pr = presets[pi]
@@ -1348,5 +1348,62 @@ test "Cycle 11: Stereo Split Dual-Cab (Mesa/Engl), Live Master/Mud GR Telemetry 
         cg.project.master_fx.guitar_bus_mute = true
         cg.render_block(mut rbl.items.slice_mut(0u64, 4096u64), mut rbr.items.slice_mut(0u64, 4096u64))
         assert(cg.guitar_bus_mud_gr_db() == 0.0)
+    }
+}
+
+test "v1.0.0 Swarm DSP: SNES S-DSP in TrackFx, NES/GB Chip in RenderCore, Swipe Comping & Note Ratchet" {
+    provide { requiem_core.VstHost.Null, requiem_core.NamHost.Null } {
+        let sr: f32 = 44100.0
+
+        // 1. TrackFxProcessor SNES S-DSP 8-Tap FIR Echo + 4-Bit BRR produces lush bounded tail!
+        let fx = TrackFxProcessor.new(sr)
+        let n: u64 = 8192u64
+        let sl = Vec.filled(n, 0.0f32); let sr_b = Vec.filled(n, 0.0f32)
+        for i in 0..1024u64 {
+            let v = std.f32.sin(std.f32.TAU * 440.0 * i.to_f32() / sr) * 0.75
+            sl[i] = v; sr_b[i] = v
+        }
+        let p_snes = requiem_core.TrackFxParams {
+            snes_echo_enabled: true, snes_brr_amt: 0.55, snes_echo_mix: 0.65,
+            snes_echo_ms: 48.0, snes_echo_fb: 0.65, snes_fir_preset: 0u8,
+        }
+        fx.process_block(p_snes, 136.0, mut sl.items.slice_mut(0u64, n), mut sr_b.items.slice_mut(0u64, n))
+        assert(rms_stereo(sl.view_of()[3000..7500], sr_b.view_of()[3000..7500]) > 0.04)
+
+        // 2. NES 2A03 Pulse + Game Boy DMG Wave presets render cleanly inside RenderCore with Note Ratchet 4x!
+        let p = requiem_core.Project.new_empty()
+        p.bpm = 120.0; p.loop_end_beat = 4.0
+        p.tracks[0u64].instrument = .Synth { params: requiem_core.SynthParams.preset_nes_2a03_pulse() }
+        p.patterns[0u64].notes.push(requiem_core.Note {
+            id: p.alloc_id(), pitch: 64u8, start_beat: 0.0, duration_beats: 1.0, velocity: 0.92, ratchet: 4u8, probability: 1.0,
+        })
+        let core = RenderCore.new(sr, move p)
+        let off = core.render_offline_stereo(1.0, false)
+        assert(rms_stereo(off.0.view_of(), off.1.view_of()) > 0.05)
+
+        // 3. Multi-Take Swipe Comping in RenderCore: Take 0 silent, Take 1 loud -> second half has full audio & zero NaNs!
+        let pc = requiem_core.Project.new_empty()
+        pc.bpm = 120.0; pc.loop_end_beat = 4.0
+        pc.tracks[0u64].instrument = .AudioTrack { input_monitor: false }
+        pc.tracks[0u64].clips.clear()
+        let acid = pc.alloc_id()
+        pc.tracks[0u64].audio_clips.push(requiem_core.AudioClip { id: acid, sample_idx: 0u64, start_beat: 0.0, length_beats: 2.0 })
+        pc.tracks[0u64].add_take_to_clip(acid, 1u64)
+        pc.tracks[0u64].swipe_comp_region(acid, 0.0, 0.5, 0u64)
+        pc.tracks[0u64].swipe_comp_region(acid, 0.5, 1.0, 1u64)
+        let tid = pc.tracks[0u64].id
+        let cc = RenderCore.new(sr, move pc)
+        let sil_l = Vec.filled(44100u64, 0.0f32); let sil_r = Vec.filled(44100u64, 0.0f32)
+        let loud_l = Vec.filled(44100u64, 0.0f32); let loud_r = Vec.filled(44100u64, 0.0f32)
+        for i in 0..44100u64 {
+            let v = std.f32.sin(std.f32.TAU * 330.0 * i.to_f32() / sr) * 0.70
+            loud_l[i] = v; loud_r[i] = v
+        }
+        let _ = cc.add_track_audio_sample(tid, LoadedSample { path: "t0.wav", sample_rate: sr, left: move sil_l, right: move sil_r })
+        let _ = cc.add_track_audio_sample(tid, LoadedSample { path: "t1.wav", sample_rate: sr, left: move loud_l, right: move loud_r })
+        let off_c = cc.render_offline_stereo(1.0, false)
+        let rms_first = rms_stereo(off_c.0.view_of()[2000..18000], off_c.1.view_of()[2000..18000])
+        let rms_second = rms_stereo(off_c.0.view_of()[26000..40000], off_c.1.view_of()[26000..40000])
+        assert(rms_first < 0.005 && rms_second > 0.25)
     }
 }

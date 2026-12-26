@@ -7,16 +7,21 @@
 
 #include <windows.h>
 #include <objbase.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
 
-#define REQ_MAX_VSTS      32
-#define REQ_VST_MAX_MIDI  256
-#define REQ_VST_MAX_CH    64
-#define REQ_VST_MAX_BLK   2048
+#define REQ_MAX_VSTS           32
+#define REQ_VST_MAX_MIDI       256
+#define REQ_VST_MAX_CH         64
+#define REQ_VST_MAX_BLK        2048
+#define REQ_VST_MAX_PARAMS     256
+#define REQ_VST_PARAM_NAME_MAX 128
+#define REQ_VST_PARAM_Q_CAP    256
+#define REQ_VST_PARAM_Q_MASK   (REQ_VST_PARAM_Q_CAP - 1)
 
 // Status codes returned by req_vst_status(handle)
 #define REQ_VST_ST_NONE    0
@@ -303,6 +308,20 @@ typedef struct IPlugViewVtbl {
 
 typedef struct IPlugView { IPlugViewVtbl *lpVtbl; } IPlugView;
 
+typedef struct Vst3ParameterInfo {
+    uint32_t id;
+    uint16_t title[128];
+    uint16_t shortTitle[128];
+    uint16_t units[128];
+    int32_t  stepCount;
+    double   defaultNormalizedValue;
+    int32_t  unitId;
+    int32_t  flags;
+} Vst3ParameterInfo;
+
+static_assert(sizeof(Vst3ParameterInfo) == 792, "VST3 ParameterInfo ABI size mismatch");
+static_assert(offsetof(Vst3ParameterInfo, defaultNormalizedValue) == 776, "VST3 ParameterInfo ABI offset mismatch");
+
 typedef struct IEditControllerVtbl {
     FUnknownVtbl base;
     tresult (STDMETHODCALLTYPE *initialize)(void *self, FUnknown *context);
@@ -311,7 +330,7 @@ typedef struct IEditControllerVtbl {
     tresult (STDMETHODCALLTYPE *setState)(void *self, void *state);
     tresult (STDMETHODCALLTYPE *getState)(void *self, void *state);
     int32_t (STDMETHODCALLTYPE *getParameterCount)(void *self);
-    tresult (STDMETHODCALLTYPE *getParameterInfo)(void *self, int32_t paramIndex, void *info);
+    tresult (STDMETHODCALLTYPE *getParameterInfo)(void *self, int32_t paramIndex, Vst3ParameterInfo *info);
     tresult (STDMETHODCALLTYPE *getParamStringByValue)(void *self, uint32_t id, double val, uint16_t *str);
     tresult (STDMETHODCALLTYPE *getParamValueByString)(void *self, uint32_t id, uint16_t *str, double *val);
     double  (STDMETHODCALLTYPE *normalizedParamToPlain)(void *self, uint32_t id, double val);
@@ -407,7 +426,9 @@ static tresult STDMETHODCALLTYPE ha_createInst(void *self, void *cid, void *iid,
 static HostAppVtbl g_host_app_vtbl = { { ha_qi, ha_addref, ha_release }, ha_getName, ha_createInst };
 static HostAppObj g_host_app = { &g_host_app_vtbl };
 
-// Minimal IComponentHandler
+// Per-instance IComponentHandler (forwards native GUI performEdit changes to audio processor)
+struct ReqVstInst;
+
 typedef struct CompHandlerVtbl {
     FUnknownVtbl base;
     tresult (STDMETHODCALLTYPE *beginEdit)(void *self, uint32_t id);
@@ -417,7 +438,8 @@ typedef struct CompHandlerVtbl {
 } CompHandlerVtbl;
 
 typedef struct CompHandlerObj {
-    CompHandlerVtbl *lpVtbl;
+    CompHandlerVtbl   *lpVtbl;
+    struct ReqVstInst *inst;
 } CompHandlerObj;
 
 static tresult STDMETHODCALLTYPE ch_qi(void *self, const Vst3TUID iid, void **obj) {
@@ -425,11 +447,10 @@ static tresult STDMETHODCALLTYPE ch_qi(void *self, const Vst3TUID iid, void **ob
     *obj = NULL; return kNoInterface;
 }
 static tresult STDMETHODCALLTYPE ch_be(void *self, uint32_t id) { (void)self; (void)id; return kResultOk; }
-static tresult STDMETHODCALLTYPE ch_pe(void *self, uint32_t id, double v) { (void)self; (void)id; (void)v; return kResultOk; }
+static tresult STDMETHODCALLTYPE ch_pe(void *self, uint32_t id, double v);
 static tresult STDMETHODCALLTYPE ch_ee(void *self, uint32_t id) { (void)self; (void)id; return kResultOk; }
 static tresult STDMETHODCALLTYPE ch_rc(void *self, int32_t f) { (void)self; (void)f; return kResultOk; }
 static CompHandlerVtbl g_comp_handler_vtbl = { { ch_qi, ha_addref, ha_release }, ch_be, ch_pe, ch_ee, ch_rc };
-static CompHandlerObj g_comp_handler = { &g_comp_handler_vtbl };
 
 // Memory IBStream for VST3 getState / setState
 typedef struct MemBStreamVtbl {
@@ -551,9 +572,9 @@ static void *STDMETHODCALLTYPE pc_add(void *self, const uint32_t *id, int32_t *i
 static EmptyParamChangesVtbl g_empty_pc_vtbl = { { pc_qi, ha_addref, ha_release }, pc_cnt, pc_get, pc_add };
 static EmptyParamChangesObj  g_empty_pc = { &g_empty_pc_vtbl };
 
-// Real zero-alloc IParameterChanges + IParamValueQueue for VST3 MIDI CC & Pitch-Bend via IMidiMapping
-#define REQ_VST3_MAX_PQ  16
-#define REQ_VST3_MAX_PTS 16
+// Real zero-alloc IParameterChanges + IParamValueQueue for VST3 automation, MIDI CC & Pitch-Bend
+#define REQ_VST3_MAX_PQ  272
+#define REQ_VST3_MAX_PTS 8
 
 typedef struct MemParamValQueueVtbl {
     FUnknownVtbl base;
@@ -678,6 +699,79 @@ typedef struct ReqMidiMsg {
     uint8_t pad;
 } ReqMidiMsg;
 
+// Lock-free bounded MPSC ring buffer for audio-thread parameter automation
+typedef struct ReqParamSlot {
+    volatile LONG seq;
+    int32_t       idx;
+    uint32_t      param_id;
+    float         value;
+} ReqParamSlot;
+
+typedef struct ReqParamRing {
+    ReqParamSlot  slots[REQ_VST_PARAM_Q_CAP];
+    volatile LONG write_pos;
+    volatile LONG read_pos;
+} ReqParamRing;
+
+static inline LONG float_to_bits(float f) {
+    LONG b = 0;
+    memcpy(&b, &f, sizeof(b));
+    return b;
+}
+
+static inline float bits_to_float(LONG b) {
+    float f = 0.0f;
+    memcpy(&f, &b, sizeof(f));
+    return f;
+}
+
+static void param_ring_init(ReqParamRing *r) {
+    for (int32_t i = 0; i < REQ_VST_PARAM_Q_CAP; i++) {
+        r->slots[i].seq = i;
+        r->slots[i].idx = 0;
+        r->slots[i].param_id = 0;
+        r->slots[i].value = 0.0f;
+    }
+    r->write_pos = 0;
+    r->read_pos = 0;
+}
+
+static int param_ring_push(ReqParamRing *r, int32_t idx, uint32_t param_id, float value) {
+    for (;;) {
+        LONG pos = InterlockedCompareExchange(&r->write_pos, 0, 0);
+        ReqParamSlot *slot = &r->slots[pos & REQ_VST_PARAM_Q_MASK];
+        LONG seq = InterlockedCompareExchange(&slot->seq, 0, 0);
+        LONG diff = seq - pos;
+        if (diff == 0) {
+            if (InterlockedCompareExchange(&r->write_pos, pos + 1, pos) == pos) {
+                slot->idx = idx;
+                slot->param_id = param_id;
+                slot->value = value;
+                InterlockedExchange(&slot->seq, pos + 1);
+                return 1;
+            }
+        } else if (diff < 0) {
+            return 0;
+        }
+    }
+}
+
+static int param_ring_pop(ReqParamRing *r, int32_t *out_idx, uint32_t *out_id, float *out_val) {
+    LONG pos = r->read_pos;
+    ReqParamSlot *slot = &r->slots[pos & REQ_VST_PARAM_Q_MASK];
+    LONG seq = InterlockedCompareExchange(&slot->seq, 0, 0);
+    LONG diff = seq - (pos + 1);
+    if (diff == 0) {
+        *out_idx = slot->idx;
+        *out_id  = slot->param_id;
+        *out_val = slot->value;
+        r->read_pos = pos + 1;
+        InterlockedExchange(&slot->seq, pos + REQ_VST_PARAM_Q_CAP);
+        return 1;
+    }
+    return 0;
+}
+
 typedef struct ReqVstInst {
     int              in_use;
     int              is_vst3;
@@ -685,10 +779,16 @@ typedef struct ReqVstInst {
     volatile LONG    want_gui;    // set to 1 to show native GUI on STA thread
     volatile LONG    want_destroy;// set to 1 to terminate STA thread & unload
     volatile LONG    want_state;  // set to 1 to serialize plugin state on STA thread
+    volatile LONG    want_param_get;  // set to 1 to query live VST3 param on STA thread
+    volatile LONG    want_param_sync; // set to 1 to push dirty VST3 params to IEditController on STA thread
+    CRITICAL_SECTION sta_req_cs;
     HANDLE           state_ev;
     uint8_t         *state_buf;
     size_t           state_cap;
     int32_t          state_res;
+    HANDLE           param_ev;
+    int32_t          param_req_idx;
+    float            param_req_res;
     wchar_t          path[1024];
     wchar_t          gui_title[256];
     uint8_t         *init_state;
@@ -698,6 +798,18 @@ typedef struct ReqVstInst {
     CRITICAL_SECTION midi_cs;
     ReqMidiMsg       midi_q[REQ_VST_MAX_MIDI];
     int32_t          midi_cnt;
+
+    // Parameter discovery cache & lock-free automation staging (populated on STA before READY)
+    int32_t          param_count;
+    uint32_t         vst3_param_ids[REQ_VST_MAX_PARAMS];
+    char             param_names[REQ_VST_MAX_PARAMS][REQ_VST_PARAM_NAME_MAX];
+    int32_t          param_name_len[REQ_VST_MAX_PARAMS];
+    volatile LONG    param_val_bits[REQ_VST_MAX_PARAMS];
+    volatile LONG    param_pending_audio[REQ_VST_MAX_PARAMS];
+    volatile LONG    param_overflow_dirty[REQ_VST_MAX_PARAMS];
+    volatile LONG    param_pending_ui[REQ_VST_MAX_PARAMS];
+    volatile LONG    param_overflow;
+    ReqParamRing     param_ring;
 
     HANDLE           sta_thread;
     DWORD            sta_tid;
@@ -718,6 +830,7 @@ typedef struct ReqVstInst {
     IAudioProcessor *vst3_proc;
     IEditController *vst3_ctrl;
     int              vst3_ctrl_separate;
+    CompHandlerObj   vst3_comp_handler;
     IPlugView       *vst3_view;
     PlugFrameObj     vst3_frame;
     MemEventList     vst3_evlist;
@@ -736,6 +849,95 @@ typedef struct ReqVstInst {
     float           *out_ch[REQ_VST_MAX_CH];
     int32_t          alloc_ch;
 } ReqVstInst;
+
+static tresult STDMETHODCALLTYPE ch_pe(void *self, uint32_t id, double v) {
+    CompHandlerObj *ch = (CompHandlerObj *)self;
+    ReqVstInst *inst = ch ? ch->inst : NULL;
+    if (inst && inst->in_use && InterlockedCompareExchange(&inst->status, 0, 0) == REQ_VST_ST_READY) {
+        if (!isfinite(v)) return kResultOk;
+        if (v < 0.0) v = 0.0;
+        if (v > 1.0) v = 1.0;
+        float fv = (float)v;
+        int32_t found_idx = -1;
+        for (int32_t i = 0; i < inst->param_count; i++) {
+            if (inst->vst3_param_ids[i] == id) {
+                found_idx = i;
+                InterlockedExchange(&inst->param_val_bits[i], float_to_bits(fv));
+                break;
+            }
+        }
+        if (found_idx >= 0) {
+            InterlockedIncrement(&inst->param_pending_audio[found_idx]);
+            if (!param_ring_push(&inst->param_ring, found_idx, id, fv)) {
+                InterlockedExchange(&inst->param_overflow_dirty[found_idx], 1);
+                InterlockedExchange(&inst->param_overflow, 1);
+                InterlockedDecrement(&inst->param_pending_audio[found_idx]);
+            }
+        } else {
+            param_ring_push(&inst->param_ring, -1, id, fv);
+        }
+    }
+    return kResultOk;
+}
+
+static int32_t utf16_to_utf8_buf(const uint16_t *src, size_t max_u16, char *dst, size_t dst_cap) {
+    if (!src || !dst || dst_cap == 0) return 0;
+    size_t u16_len = 0;
+    while (u16_len < max_u16 && src[u16_len] != 0) u16_len++;
+    if (u16_len == 0) {
+        dst[0] = '\0';
+        return 0;
+    }
+    int n = WideCharToMultiByte(CP_UTF8, 0, (const wchar_t *)src, (int)u16_len, dst, (int)(dst_cap - 1), NULL, NULL);
+    if (n <= 0) {
+        dst[0] = '\0';
+        return 0;
+    }
+    dst[n] = '\0';
+    return (int32_t)n;
+}
+
+static int32_t vst2_str_to_utf8_buf(const char *src, char *dst, size_t dst_cap) {
+    if (!src || !dst || dst_cap == 0) return 0;
+    size_t len = strlen(src);
+    if (len == 0) {
+        dst[0] = '\0';
+        return 0;
+    }
+    int pure_ascii = 1;
+    for (size_t i = 0; i < len; i++) {
+        if ((unsigned char)src[i] >= 0x80u) { pure_ascii = 0; break; }
+    }
+    if (pure_ascii) {
+        size_t n = len < (dst_cap - 1) ? len : (dst_cap - 1);
+        memcpy(dst, src, n);
+        dst[n] = '\0';
+        return (int32_t)n;
+    }
+    wchar_t wtmp[256];
+    int wn = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, src, (int)len, wtmp, 255);
+    if (wn > 0) {
+        size_t n = len < (dst_cap - 1) ? len : (dst_cap - 1);
+        if (n < len) {
+            while (n > 0 && ((unsigned char)src[n] & 0xC0u) == 0x80u) n--;
+        }
+        memcpy(dst, src, n);
+        dst[n] = '\0';
+        return (int32_t)n;
+    }
+    wn = MultiByteToWideChar(CP_ACP, 0, src, (int)len, wtmp, 255);
+    if (wn <= 0) {
+        dst[0] = '\0';
+        return 0;
+    }
+    int un = WideCharToMultiByte(CP_UTF8, 0, wtmp, wn, dst, (int)(dst_cap - 1), NULL, NULL);
+    if (un <= 0) {
+        dst[0] = '\0';
+        return 0;
+    }
+    dst[un] = '\0';
+    return (int32_t)un;
+}
 
 static ReqVstInst g_vsts[REQ_MAX_VSTS];
 static CRITICAL_SECTION g_pool_cs;
@@ -991,6 +1193,31 @@ static int init_vst2_on_sta(ReqVstInst *inst, const wchar_t *dll_path) {
     }
     fx->dispatcher(fx, 12, 0, 1, NULL, 0.0f);          // effMainsChanged(on)
     fx->dispatcher(fx, 71, 0, 0, NULL, 0.0f);          // effStartProcess
+
+    // Cache VST2 parameter names & initial values on STA thread before READY
+    inst->param_count = 0;
+    {
+        int32_t raw_cnt = fx->num_params;
+        if (raw_cnt < 0) raw_cnt = 0;
+        if (raw_cnt > REQ_VST_MAX_PARAMS) raw_cnt = REQ_VST_MAX_PARAMS;
+        for (int32_t i = 0; i < raw_cnt; i++) {
+            char raw_name[256];
+            memset(raw_name, 0, sizeof(raw_name));
+            fx->dispatcher(fx, 8, i, 0, raw_name, 0.0f); // effGetParamName
+            raw_name[sizeof(raw_name) - 1] = '\0';
+            int32_t nlen = vst2_str_to_utf8_buf(raw_name, inst->param_names[i], REQ_VST_PARAM_NAME_MAX);
+            if (nlen <= 0) {
+                nlen = snprintf(inst->param_names[i], REQ_VST_PARAM_NAME_MAX, "Param %d", i + 1);
+            }
+            inst->param_name_len[i] = nlen > 0 ? nlen : 0;
+            float fv = fx->get_param ? fx->get_param(fx, i) : 0.0f;
+            if (!isfinite(fv)) fv = 0.0f;
+            if (fv < 0.0f) fv = 0.0f;
+            if (fv > 1.0f) fv = 1.0f;
+            inst->param_val_bits[i] = float_to_bits(fv);
+        }
+        inst->param_count = raw_cnt;
+    }
     return 1;
 }
 
@@ -1061,8 +1288,10 @@ static int init_vst3_on_sta(ReqVstInst *inst, const wchar_t *dll_path) {
             }
         }
     }
+    inst->vst3_comp_handler.lpVtbl = &g_comp_handler_vtbl;
+    inst->vst3_comp_handler.inst = inst;
     if (ctrl) {
-        ctrl->lpVtbl->setComponentHandler(ctrl, &g_comp_handler);
+        ctrl->lpVtbl->setComponentHandler(ctrl, &inst->vst3_comp_handler);
         if (sep_ctrl) {
             IConnectionPoint *cp_c = NULL, *cp_e = NULL;
             if (comp->lpVtbl->base.queryInterface(comp, IID_IConnPoint, (void **)&cp_c) == kResultOk &&
@@ -1200,7 +1429,59 @@ static int init_vst3_on_sta(ReqVstInst *inst, const wchar_t *dll_path) {
             mm->lpVtbl->base.release(mm);
         }
     }
+
+    // Cache VST3 ParamIDs, UTF-8 names & initial normalized values on STA thread before READY
+    inst->param_count = 0;
+    if (ctrl && ctrl->lpVtbl->getParameterCount && ctrl->lpVtbl->getParameterInfo) {
+        int32_t raw_cnt = ctrl->lpVtbl->getParameterCount(ctrl);
+        if (raw_cnt < 0) raw_cnt = 0;
+        if (raw_cnt > REQ_VST_MAX_PARAMS) raw_cnt = REQ_VST_MAX_PARAMS;
+        for (int32_t i = 0; i < raw_cnt; i++) {
+            Vst3ParameterInfo pinfo;
+            memset(&pinfo, 0, sizeof(pinfo));
+            if (ctrl->lpVtbl->getParameterInfo(ctrl, i, &pinfo) == kResultOk) {
+                inst->vst3_param_ids[i] = pinfo.id;
+                int32_t nlen = utf16_to_utf8_buf(pinfo.title, 128, inst->param_names[i], REQ_VST_PARAM_NAME_MAX);
+                if (nlen <= 0) {
+                    nlen = utf16_to_utf8_buf(pinfo.shortTitle, 128, inst->param_names[i], REQ_VST_PARAM_NAME_MAX);
+                }
+                if (nlen <= 0) {
+                    nlen = snprintf(inst->param_names[i], REQ_VST_PARAM_NAME_MAX, "Param %d", i + 1);
+                }
+                inst->param_name_len[i] = nlen > 0 ? nlen : 0;
+                double dv = pinfo.defaultNormalizedValue;
+                if (ctrl->lpVtbl->getParamNormalized) {
+                    dv = ctrl->lpVtbl->getParamNormalized(ctrl, pinfo.id);
+                }
+                if (!isfinite(dv)) dv = 0.0;
+                if (dv < 0.0) dv = 0.0;
+                if (dv > 1.0) dv = 1.0;
+                inst->param_val_bits[i] = float_to_bits((float)dv);
+            } else {
+                inst->vst3_param_ids[i] = (uint32_t)i;
+                int32_t nlen = snprintf(inst->param_names[i], REQ_VST_PARAM_NAME_MAX, "Param %d", i + 1);
+                inst->param_name_len[i] = nlen > 0 ? nlen : 0;
+                inst->param_val_bits[i] = float_to_bits(0.0f);
+            }
+        }
+        inst->param_count = raw_cnt;
+    }
     return 1;
+}
+
+static void sync_vst3_params_on_sta(ReqVstInst *inst) {
+    if (!inst->is_vst3 || !inst->vst3_ctrl || !inst->vst3_ctrl->lpVtbl->setParamNormalized) return;
+    if (InterlockedExchange(&inst->want_param_sync, 0) == 0) return;
+    int32_t cnt = inst->param_count;
+    for (int32_t i = 0; i < cnt; i++) {
+        if (InterlockedExchange(&inst->param_pending_ui[i], 0) != 0) {
+            float fv = bits_to_float(InterlockedCompareExchange(&inst->param_val_bits[i], 0, 0));
+            if (!isfinite(fv)) fv = 0.0f;
+            if (fv < 0.0f) fv = 0.0f;
+            if (fv > 1.0f) fv = 1.0f;
+            inst->vst3_ctrl->lpVtbl->setParamNormalized(inst->vst3_ctrl, inst->vst3_param_ids[i], (double)fv);
+        }
+    }
 }
 
 static DWORD WINAPI req_vst_sta_worker(LPVOID raw) {
@@ -1226,10 +1507,29 @@ static DWORD WINAPI req_vst_sta_worker(LPVOID raw) {
 
     InterlockedExchange(&inst->status, REQ_VST_ST_READY);
 
-    // STA message loop: handles live native GUI open/pump/close, state serialization & clean shutdown
+    // STA message loop: handles live native GUI open/pump/close, param sync/query, state serialization & clean shutdown
     while (InterlockedCompareExchange(&inst->want_destroy, 0, 0) == 0) {
         if (InterlockedExchange(&inst->want_gui, 0) != 0) {
             open_gui_on_sta(inst);
+        }
+        sync_vst3_params_on_sta(inst);
+        if (InterlockedExchange(&inst->want_param_get, 0) != 0) {
+            int32_t pidx = inst->param_req_idx;
+            float res = 0.0f;
+            if (pidx >= 0 && pidx < inst->param_count) {
+                res = bits_to_float(InterlockedCompareExchange(&inst->param_val_bits[pidx], 0, 0));
+                if (inst->is_vst3 && inst->vst3_ctrl && inst->vst3_ctrl->lpVtbl->getParamNormalized) {
+                    double dv = inst->vst3_ctrl->lpVtbl->getParamNormalized(inst->vst3_ctrl, inst->vst3_param_ids[pidx]);
+                    if (isfinite(dv)) {
+                        if (dv < 0.0) dv = 0.0;
+                        if (dv > 1.0) dv = 1.0;
+                        res = (float)dv;
+                        InterlockedExchange(&inst->param_val_bits[pidx], float_to_bits(res));
+                    }
+                }
+            }
+            inst->param_req_res = res;
+            if (inst->param_ev) SetEvent(inst->param_ev);
         }
         if (InterlockedExchange(&inst->want_state, 0) != 0) {
             int32_t written = 0;
@@ -1315,6 +1615,8 @@ static DWORD WINAPI req_vst_sta_worker(LPVOID raw) {
 
     if (inst->init_state) { free(inst->init_state); inst->init_state = NULL; }
     InterlockedExchange(&inst->status, REQ_VST_ST_NONE);
+    if (inst->state_ev) SetEvent(inst->state_ev);
+    if (inst->param_ev) SetEvent(inst->param_ev);
     CoUninitialize();
     return 0;
 }
@@ -1338,11 +1640,14 @@ int32_t req_vst_create(const uint8_t *path_utf8, size_t path_len, const uint8_t 
     }
     ReqVstInst *inst = &g_vsts[slot];
     memset(inst, 0, sizeof(ReqVstInst));
+    param_ring_init(&inst->param_ring);
     inst->in_use = 1;
     InterlockedExchange(&inst->status, REQ_VST_ST_LOADING);
     InitializeCriticalSection(&inst->audio_cs);
     InitializeCriticalSection(&inst->midi_cs);
+    InitializeCriticalSection(&inst->sta_req_cs);
     inst->state_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    inst->param_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
 
     int wn = MultiByteToWideChar(CP_UTF8, 0, (const char *)path_utf8, (int)path_len, inst->path, 1023);
     // Reject empty, UNC network paths (\\server\share), or non-.dll/.vst3 binaries!
@@ -1357,6 +1662,9 @@ int32_t req_vst_create(const uint8_t *path_utf8, size_t path_len, const uint8_t 
         inst->in_use = 0;
         DeleteCriticalSection(&inst->audio_cs);
         DeleteCriticalSection(&inst->midi_cs);
+        DeleteCriticalSection(&inst->sta_req_cs);
+        if (inst->state_ev) { CloseHandle(inst->state_ev); inst->state_ev = NULL; }
+        if (inst->param_ev) { CloseHandle(inst->param_ev); inst->param_ev = NULL; }
         LeaveCriticalSection(&g_pool_cs);
         return 0;
     }
@@ -1375,6 +1683,9 @@ int32_t req_vst_create(const uint8_t *path_utf8, size_t path_len, const uint8_t 
         inst->in_use = 0;
         DeleteCriticalSection(&inst->audio_cs);
         DeleteCriticalSection(&inst->midi_cs);
+        DeleteCriticalSection(&inst->sta_req_cs);
+        if (inst->state_ev) { CloseHandle(inst->state_ev); inst->state_ev = NULL; }
+        if (inst->param_ev) { CloseHandle(inst->param_ev); inst->param_ev = NULL; }
         LeaveCriticalSection(&g_pool_cs);
         return 0;
     }
@@ -1397,6 +1708,7 @@ void req_vst_destroy(int32_t handle) {
     if (!inst->in_use) { LeaveCriticalSection(&g_pool_cs); return; }
     InterlockedExchange(&inst->status, REQ_VST_ST_NONE);
     InterlockedExchange(&inst->want_destroy, 1);
+    if (inst->sta_tid) PostThreadMessageW(inst->sta_tid, WM_NULL, 0, 0);
     HANDLE th = inst->sta_thread;
     inst->sta_thread = NULL;
     LeaveCriticalSection(&g_pool_cs);
@@ -1408,12 +1720,16 @@ void req_vst_destroy(int32_t handle) {
     }
     EnterCriticalSection(&g_pool_cs);
     if (wait_res == WAIT_OBJECT_0) {
-        // Wait until any in-flight audio/midi callback exits before deleting CS
+        // Wait until any in-flight audio/midi/STA-RPC callback exits before deleting CS
         EnterCriticalSection(&inst->audio_cs);
         LeaveCriticalSection(&inst->audio_cs);
+        EnterCriticalSection(&inst->sta_req_cs);
+        LeaveCriticalSection(&inst->sta_req_cs);
         DeleteCriticalSection(&inst->audio_cs);
         DeleteCriticalSection(&inst->midi_cs);
+        DeleteCriticalSection(&inst->sta_req_cs);
         if (inst->state_ev) { CloseHandle(inst->state_ev); inst->state_ev = NULL; }
+        if (inst->param_ev) { CloseHandle(inst->param_ev); inst->param_ev = NULL; }
         inst->in_use = 0;
     }
     // If STA thread timed out, leave slot marked in_use (retired) so it is NEVER overwritten (zero UAF)!
@@ -1543,10 +1859,48 @@ static int32_t req_vst_process_impl(
                 }
                 inst->vst2->dispatcher(inst->vst2, 25, 0, 0, &inst->vst2_evs, 0.0f); // effProcessEvents
             }
+            if (offset == 0 && inst->vst2->set_param) {
+                int32_t p_idx = 0;
+                uint32_t p_id = 0;
+                float p_val = 0.0f;
+                while (param_ring_pop(&inst->param_ring, &p_idx, &p_id, &p_val)) {
+                    if (p_idx >= 0 && p_idx < inst->param_count) {
+                        inst->vst2->set_param(inst->vst2, p_idx, p_val);
+                        InterlockedDecrement(&inst->param_pending_audio[p_idx]);
+                    }
+                }
+                if (InterlockedExchange(&inst->param_overflow, 0) != 0) {
+                    for (int32_t i = 0; i < inst->param_count; i++) {
+                        if (InterlockedExchange(&inst->param_overflow_dirty[i], 0) != 0) {
+                            float fv = bits_to_float(InterlockedCompareExchange(&inst->param_val_bits[i], 0, 0));
+                            inst->vst2->set_param(inst->vst2, i, fv);
+                        }
+                    }
+                }
+            }
             inst->vst2->process_replacing(inst->vst2, inst->in_ch, inst->out_ch, (int32_t)frames);
         } else if (inst->is_vst3 && inst->vst3_proc) {
             inst->vst3_evlist.count = 0;
             inst->vst3_in_pc.count = 0;
+            if (offset == 0) {
+                int32_t p_idx = 0;
+                uint32_t p_id = 0;
+                float p_val = 0.0f;
+                while (param_ring_pop(&inst->param_ring, &p_idx, &p_id, &p_val)) {
+                    mpc_push_value(&inst->vst3_in_pc, p_id, (double)p_val);
+                    if (p_idx >= 0 && p_idx < inst->param_count) {
+                        InterlockedDecrement(&inst->param_pending_audio[p_idx]);
+                    }
+                }
+                if (InterlockedExchange(&inst->param_overflow, 0) != 0) {
+                    for (int32_t i = 0; i < inst->param_count; i++) {
+                        if (InterlockedExchange(&inst->param_overflow_dirty[i], 0) != 0) {
+                            float fv = bits_to_float(InterlockedCompareExchange(&inst->param_val_bits[i], 0, 0));
+                            mpc_push_value(&inst->vst3_in_pc, inst->vst3_param_ids[i], (double)fv);
+                        }
+                    }
+                }
+            }
             for (int32_t i = 0; i < chunk_mcnt; i++) {
                 uint8_t st = local_midi[i].status & 0xF0u;
                 uint8_t d1 = local_midi[i].data1 & 0x7Fu;
@@ -1691,6 +2045,12 @@ int32_t req_vst_get_state(int32_t handle, uint8_t *out_buf, size_t out_cap) {
     if (!inst->state_ev || !inst->sta_tid) return 0;
 
     // Marshal getState / effGetChunk cleanly onto the plugin's COM STA thread (never holds audio_cs or violates STA!)
+    EnterCriticalSection(&inst->sta_req_cs);
+    if (InterlockedCompareExchange(&inst->status, 0, 0) != REQ_VST_ST_READY ||
+        InterlockedCompareExchange(&inst->want_destroy, 0, 0) != 0) {
+        LeaveCriticalSection(&inst->sta_req_cs);
+        return 0;
+    }
     ResetEvent(inst->state_ev);
     inst->state_buf = out_buf;
     inst->state_cap = out_cap;
@@ -1698,8 +2058,101 @@ int32_t req_vst_get_state(int32_t handle, uint8_t *out_buf, size_t out_cap) {
     InterlockedExchange(&inst->want_state, 1);
     PostThreadMessageW(inst->sta_tid, WM_NULL, 0, 0);
     DWORD wr = WaitForSingleObject(inst->state_ev, 2000);
+    int32_t res = (wr == WAIT_OBJECT_0 && inst->state_res >= 0) ? inst->state_res : 0;
     inst->state_buf = NULL;
     inst->state_cap = 0;
-    if (wr != WAIT_OBJECT_0 || inst->state_res < 0) return 0;
-    return inst->state_res;
+    LeaveCriticalSection(&inst->sta_req_cs);
+    return res;
+}
+
+int32_t req_vst_param_count(int32_t handle) {
+    if (handle <= 0 || handle > REQ_MAX_VSTS) return 0;
+    ReqVstInst *inst = &g_vsts[handle - 1];
+    if (!inst->in_use || InterlockedCompareExchange(&inst->status, 0, 0) != REQ_VST_ST_READY) return 0;
+    int32_t cnt = inst->param_count;
+    if (cnt < 0) return 0;
+    if (cnt > REQ_VST_MAX_PARAMS) return REQ_VST_MAX_PARAMS;
+    return cnt;
+}
+
+int32_t req_vst_param_name(int32_t handle, int32_t idx, uint8_t *out, size_t out_cap) {
+    if (handle <= 0 || handle > REQ_MAX_VSTS || !out || out_cap == 0) return 0;
+    ReqVstInst *inst = &g_vsts[handle - 1];
+    if (!inst->in_use || InterlockedCompareExchange(&inst->status, 0, 0) != REQ_VST_ST_READY) return 0;
+    if (idx < 0 || idx >= inst->param_count) return 0;
+    int32_t len = inst->param_name_len[idx];
+    if (len <= 0) return 0;
+    const uint8_t *src = (const uint8_t *)inst->param_names[idx];
+    size_t copy_n = (size_t)len;
+    if (copy_n > out_cap) {
+        copy_n = out_cap;
+        while (copy_n > 0 && (src[copy_n] & 0xC0u) == 0x80u) {
+            copy_n--;
+        }
+    }
+    if (copy_n > 0) memcpy(out, src, copy_n);
+    return (int32_t)copy_n;
+}
+
+float req_vst_get_param(int32_t handle, int32_t idx) {
+    if (handle <= 0 || handle > REQ_MAX_VSTS) return 0.0f;
+    ReqVstInst *inst = &g_vsts[handle - 1];
+    if (!inst->in_use || InterlockedCompareExchange(&inst->status, 0, 0) != REQ_VST_ST_READY) return 0.0f;
+    if (idx < 0 || idx >= inst->param_count) return 0.0f;
+
+    // Immediate read-your-writes consistency if a set_param is queued for audio or UI sync
+    if (InterlockedCompareExchange(&inst->param_pending_audio[idx], 0, 0) > 0 ||
+        InterlockedCompareExchange(&inst->param_overflow_dirty[idx], 0, 0) != 0 ||
+        (inst->is_vst3 && InterlockedCompareExchange(&inst->param_pending_ui[idx], 0, 0) != 0)) {
+        float cached = bits_to_float(InterlockedCompareExchange(&inst->param_val_bits[idx], 0, 0));
+        if (!isfinite(cached)) return 0.0f;
+        if (cached < 0.0f) return 0.0f;
+        if (cached > 1.0f) return 1.0f;
+        return cached;
+    }
+
+    if (!inst->is_vst3) {
+        float val = bits_to_float(InterlockedCompareExchange(&inst->param_val_bits[idx], 0, 0));
+        EnterCriticalSection(&inst->audio_cs);
+        if (InterlockedCompareExchange(&inst->status, 0, 0) == REQ_VST_ST_READY && inst->vst2 && inst->vst2->get_param) {
+            val = inst->vst2->get_param(inst->vst2, idx);
+        }
+        LeaveCriticalSection(&inst->audio_cs);
+        if (!isfinite(val)) val = 0.0f;
+        if (val < 0.0f) val = 0.0f;
+        if (val > 1.0f) val = 1.0f;
+        InterlockedExchange(&inst->param_val_bits[idx], float_to_bits(val));
+        return val;
+    }
+
+    // VST3: lock-free O(1) read from atomic shadow cache (populated at init_vst3_on_sta,
+    // updated by req_vst_set_param and native GUI IComponentHandler::performEdit — zero UI/STA stalls!).
+    float val = bits_to_float(InterlockedCompareExchange(&inst->param_val_bits[idx], 0, 0));
+    if (!isfinite(val)) val = 0.0f;
+    if (val < 0.0f) val = 0.0f;
+    if (val > 1.0f) val = 1.0f;
+    return val;
+}
+
+void req_vst_set_param(int32_t handle, int32_t idx, float value) {
+    if (handle <= 0 || handle > REQ_MAX_VSTS) return;
+    ReqVstInst *inst = &g_vsts[handle - 1];
+    if (!inst->in_use || InterlockedCompareExchange(&inst->status, 0, 0) != REQ_VST_ST_READY) return;
+    if (idx < 0 || idx >= inst->param_count) return;
+    if (!isfinite(value)) return;
+    if (value < 0.0f) value = 0.0f;
+    if (value > 1.0f) value = 1.0f;
+
+    uint32_t pid = inst->is_vst3 ? inst->vst3_param_ids[idx] : (uint32_t)idx;
+    InterlockedExchange(&inst->param_val_bits[idx], float_to_bits(value));
+    InterlockedIncrement(&inst->param_pending_audio[idx]);
+    if (!param_ring_push(&inst->param_ring, idx, pid, value)) {
+        InterlockedExchange(&inst->param_overflow_dirty[idx], 1);
+        InterlockedExchange(&inst->param_overflow, 1);
+        InterlockedDecrement(&inst->param_pending_audio[idx]);
+    }
+    if (inst->is_vst3) {
+        InterlockedExchange(&inst->param_pending_ui[idx], 1);
+        InterlockedExchange(&inst->want_param_sync, 1);
+    }
 }

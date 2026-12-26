@@ -567,16 +567,27 @@ pub fn export_midi_bytes(project: Project) -> Vec<u8> {
                             continue
                         }
                         let abs_start = cl.start_beat + rel
-                        let dur = std.f64.min(note.duration_beats, cl.length_beats - rel)
-                        let abs_end = abs_start + std.f64.max(dur, 0.01)
-                        let st = std.f64.round(abs_start * tpq_f).to_u64()
-                        let en = std.num.max(std.f64.round(abs_end * tpq_f).to_u64(), st + 1u64)
+                        let dur = std.f64.max(std.f64.min(note.duration_beats, cl.length_beats - rel), 0.01)
+                        let r_cnt = std.num.clamp(note.ratchet.to_u64(), 1u64, 8u64)
+                        let r_step = dur / r_cnt.to_f64()
                         let k = std.num.min(note.pitch, 127u8)
-                        let v = std.f32.clamp(std.f32.round(note.velocity * 127.0), 1.0, 127.0).to_u8()
-                        evs.push(RawMidiEv { tick: st, prio: 2u8, status: 0x90u8, d1: k, d2: v })
-                        evs.push(RawMidiEv { tick: en, prio: 0u8, status: 0x80u8, d1: k, d2: 0u8 })
-                        if tr.keyswitch_enabled && !is_drums && !note.slide {
-                            ks_notes.push((st, en, note.articulation % 4u8))
+                        for ri in 0..r_cnt {
+                            let sub_s = abs_start + ri.to_f64() * r_step
+                            let sub_d = if r_cnt > 1u64 {
+                                std.f64.min(std.f64.max(r_step * 0.85, 0.005), r_step * 0.95)
+                            } else { dur }
+                            let sub_e = std.f64.min(sub_s + sub_d, cl.start_beat + cl.length_beats)
+                            let st = std.f64.round(sub_s * tpq_f).to_u64()
+                            let en = std.num.max(std.f64.round(sub_e * tpq_f).to_u64(), st + 1u64)
+                            let vel_f = if r_cnt > 1u64 {
+                                std.f32.clamp(note.velocity * (0.82 + 0.18 * (ri + 1u64).to_f32() / r_cnt.to_f32()), 0.10, 1.0)
+                            } else { note.velocity }
+                            let v = std.f32.clamp(std.f32.round(vel_f * 127.0), 1.0, 127.0).to_u8()
+                            evs.push(RawMidiEv { tick: st, prio: 2u8, status: 0x90u8, d1: k, d2: v })
+                            evs.push(RawMidiEv { tick: en, prio: 0u8, status: 0x80u8, d1: k, d2: 0u8 })
+                            if tr.keyswitch_enabled && !is_drums && !note.slide {
+                                ks_notes.push((st, en, note.articulation % 4u8))
+                            }
                         }
                     }
                     offset += pat_len

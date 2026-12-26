@@ -23,6 +23,10 @@ pub extern service NativeSys {
     fn vst_process(handle: i32, bpm: f64, beat: f64, playing: i32, sig_num: i32, sig_den: i32, mut out_l: [f32], mut out_r: [f32]) -> i32 = "req_vst_process"
     fn vst_process_fx(handle: i32, bpm: f64, beat: f64, playing: i32, sig_num: i32, sig_den: i32, mut io_l: [f32], mut io_r: [f32]) -> i32 = "req_vst_process_fx"
     fn vst_get_state(handle: i32, mut out_buf: [u8]) -> i32 = "req_vst_get_state"
+    fn vst_param_count(handle: i32) -> i32 = "req_vst_param_count"
+    fn vst_param_name(handle: i32, idx: i32, mut out: [u8]) -> i32 = "req_vst_param_name"
+    fn vst_get_param(handle: i32, idx: i32) -> f32 = "req_vst_get_param"
+    fn vst_set_param(handle: i32, idx: i32, value: f32) = "req_vst_set_param"
     fn nam_load(path: [u8]) -> i32 = "req_nam_load"
     fn nam_reset(handle: i32) = "req_nam_reset"
     fn nam_unload(handle: i32) = "req_nam_unload"
@@ -190,6 +194,31 @@ pub fn vst_get_state(handle: i32) -> Vec<u8> needs { NativeSys } {
     out
 }
 
+pub fn vst_param_count(handle: i32) -> i32 needs { NativeSys } {
+    if handle <= 0 { return 0 }
+    NativeSys.vst_param_count(handle)
+}
+
+pub fn vst_param_name(handle: i32, idx: i32) -> str needs { NativeSys } {
+    if handle <= 0 || idx < 0 { return "" }
+    let buf = Vec.filled(256u64, 0u8)
+    let n = NativeSys.vst_param_name(handle, idx, mut buf.items.slice_mut(0u64, 256u64))
+    if n <= 0 { return "" }
+    let capped = if n.to_u64() > 256u64 { 256u64 } else { n.to_u64() }
+    std.text.from_utf8_slice(buf.view_of()[0u64..capped]) catch { _ => "" }
+}
+
+pub fn vst_get_param(handle: i32, idx: i32) -> f32 needs { NativeSys } {
+    if handle <= 0 || idx < 0 { return 0.0 }
+    NativeSys.vst_get_param(handle, idx)
+}
+
+pub fn vst_set_param(handle: i32, idx: i32, value: f32) needs { NativeSys } {
+    if handle <= 0 || idx < 0 { return }
+    let v = std.f32.clamp(value, 0.0, 1.0)
+    NativeSys.vst_set_param(handle, idx, v)
+}
+
 /// fmt_kind: 0=MP3 320k, 1=OGG Vorbis, 2=FLAC, 3=M4A AAC
 pub fn transcode_audio(
     in_wav: str,
@@ -219,6 +248,10 @@ pub layer LiveVstHost: requiem_core.VstHost needs { NativeSys } {
         vst_process_fx(handle, bpm, beat, playing, sig_num, sig_den, mut io_l, mut io_r)
     }
     fn vst_get_state(handle: i32) -> Vec<u8> { vst_get_state(handle) }
+    fn vst_param_count(handle: i32) -> i32 { vst_param_count(handle) }
+    fn vst_param_name(handle: i32, idx: i32) -> str { vst_param_name(handle, idx) }
+    fn vst_get_param(handle: i32, idx: i32) -> f32 { vst_get_param(handle, idx) }
+    fn vst_set_param(handle: i32, idx: i32, value: f32) { vst_set_param(handle, idx, value) }
 }
 
 pub fn nam_load(path: str) -> i32 needs { NativeSys } {

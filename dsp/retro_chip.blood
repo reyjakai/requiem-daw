@@ -1,0 +1,1025 @@
+namespace requiem_dsp
+
+// ============================================================================
+// RETRO CHIP DSP MODULE:
+//   1. SnesEchoBrr   — Authentic Sony S-DSP (SPC700) 4-Bit BRR Block Quantizer
+//                      + 32 kHz 4-Point Gaussian Interpolation Shimmer
+//                      + 8-Tap Programmable FIR Echo Filter (4 Classic Presets,
+//                        all strictly BIBO-stable with L1 norm <= 1.0)
+//   2. RetroChipSynth — Authentic 8-Voice Polyphonic NES 2A03 + Game Boy DMG
+//                       Chip Synthesizer (Pulse / 4-Bit Triangle / 15-Bit LFSR
+//                       Noise / DMG 4-Bit Wave RAM / NES 1-Bit DPCM Crunch)
+//
+// 100% Zero-Allocation Real-Time Audio Path, Denormal-Flushed, NaN-Safe.
+// ============================================================================
+
+pub const RETRO_MAX_VOICES: u64 = 8u64
+pub const SNES_FIR_TAPS: u64 = 8u64
+
+priv fn rc_flush_denorm(x: f32) -> f32 {
+    if std.f32.abs(x) < 0.00000000000000000001 { 0.0 } else { x }
+}
+
+/// PolyBLEP residual for a step discontinuity of height 2.0 (-1 -> +1) at phase t in [0, 1).
+priv fn rc_poly_blep(t: f32, dt: f32) -> f32 {
+    if dt <= 0.000001 {
+        return 0.0
+    }
+    if t < dt {
+        let u = t / dt
+        u + u - u * u - 1.0
+    } else if t > 1.0 - dt {
+        let u = (t - 1.0) / dt
+        u * u + u + u + 1.0
+    } else {
+        0.0
+    }
+}
+
+/// Linear-interpolated delay-line read (zero allocation).
+priv fn rc_read_delay(buf: [f32], write_idx: u64, delay_samps: f32) -> f32 {
+    let len = buf.len()
+    let max_d = (len - 2u64).to_f32()
+    let d = std.f32.clamp(delay_samps, 1.0, max_d)
+    let d_int = std.f32.floor(d).to_u64()
+    let frac = d - d_int.to_f32()
+    let i0 = (write_idx + len - d_int) % len
+    let i1 = (write_idx + len - d_int - 1u64) % len
+    buf[i0] + (buf[i1] - buf[i0]) * frac
+}
+
+/// Read tap from 64-sample FIR history ring buffer at fractional offset `off >= 0.0`.
+priv fn rc_read_fir_hist(hist: [f32], head_idx: u64, off: f32) -> f32 {
+    let len = hist.len()
+    let d = std.f32.clamp(off, 0.0, (len - 2u64).to_f32())
+    let d_int = std.f32.floor(d).to_u64()
+    let frac = d - d_int.to_f32()
+    let i0 = (head_idx + len - d_int) % len
+    let i1 = (head_idx + len - d_int - 1u64) % len
+    hist[i0] + (hist[i1] - hist[i0]) * frac
+}
+
+/// Authentic Sony S-DSP 8-Tap FIR Presets (scaled by 1/128 like real hardware registers).
+/// Every preset satisfies L1 sum(|tap_k|) = 124/128 = 0.96875 <= 1.0, guaranteeing strict
+/// BIBO stability across all feedback values echo_fb in [0.0, 0.88]!
+/// - Preset 0: Chrono Trigger / FF6 Warm Hall (smooth low-pass 8-tap FIR)
+/// - Preset 1: Castlevania IV / Super Metroid Dark Cavern (band-pass eerie resonant 8-tap FIR)
+/// - Preset 2: Mega Man X / F-Zero Bright Arcade (crisp high-presence 8-tap FIR)
+/// - Preset 3: Donkey Kong Country / EarthBound Dreamy Comb (shimmering dual-polarity 8-tap FIR)
+pub fn snes_fir_taps(fir_preset: u8) -> (f32, f32, f32, f32, f32, f32, f32, f32) {
+    let inv128: f32 = 1.0 / 128.0
+    match fir_preset % 4u8 {
+        0u8 => (
+            6.0 * inv128,
+            12.0 * inv128,
+            20.0 * inv128,
+            24.0 * inv128,
+            24.0 * inv128,
+            20.0 * inv128,
+            12.0 * inv128,
+            6.0 * inv128,
+        ),
+        1u8 => (
+            -12.0 * inv128,
+            -16.0 * inv128,
+            12.0 * inv128,
+            22.0 * inv128,
+            22.0 * inv128,
+            12.0 * inv128,
+            -16.0 * inv128,
+            -12.0 * inv128,
+        ),
+        2u8 => (
+            84.0 * inv128,
+            16.0 * inv128,
+            -8.0 * inv128,
+            -4.0 * inv128,
+            4.0 * inv128,
+            -4.0 * inv128,
+            2.0 * inv128,
+            -2.0 * inv128,
+        ),
+        _ => (
+            34.0 * inv128,
+            12.0 * inv128,
+            -16.0 * inv128,
+            4.0 * inv128,
+            -4.0 * inv128,
+            16.0 * inv128,
+            -12.0 * inv128,
+            26.0 * inv128,
+        ),
+    }
+}
+
+/// Compute L1 norm sum(|tap_k|) for any SNES FIR preset (always <= 1.0 for BIBO stability).
+pub fn snes_fir_l1_norm(fir_preset: u8) -> f32 {
+    let t = snes_fir_taps(fir_preset)
+    std.f32.abs(t.0) + std.f32.abs(t.1) + std.f32.abs(t.2) + std.f32.abs(t.3)
+        + std.f32.abs(t.4) + std.f32.abs(t.5) + std.f32.abs(t.6) + std.f32.abs(t.7)
+}
+
+/// Authentic Sony S-DSP 4-point Gaussian interpolation kernel (uniform cubic B-spline match:
+/// exact unity DC sum, non-negative weights, C2 continuous, ~10 kHz silky 32 kHz SNES rolloff).
+priv fn rc_snes_gaussian4(s0: f32, s1: f32, s2: f32, s3: f32, frac: f32) -> f32 {
+    let t = std.f32.clamp(frac, 0.0, 1.0)
+    let om = 1.0 - t
+    let t2 = t * t
+    let t3 = t2 * t
+    let inv6: f32 = 1.0 / 6.0
+    let w0 = (om * om * om) * inv6
+    let w1 = (3.0 * t3 - 6.0 * t2 + 4.0) * inv6
+    let w2 = (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) * inv6
+    let w3 = t3 * inv6
+    w0 * s0 + w1 * s1 + w2 * s2 + w3 * s3
+}
+
+/// Quantize one 32 kHz sample through a 4-bit Sony BRR ADPCM Filter-1 block coder.
+priv fn rc_brr_encode_decode(
+    x: f32,
+    prev1: f32,
+    blk_peak: f32,
+    nibble_scale: f32,
+) -> (f32, f32) {
+    // Authentic S-DSP BRR Filter 1 predictor: y_pred = (15/16) * y[n-1]
+    let pred = prev1 * 0.9375
+    let err = x - pred
+    let abs_err = std.f32.abs(err)
+    let peak = if abs_err > blk_peak { abs_err } else { blk_peak }
+
+    // Power-of-2 BRR shift range quantized like real 4-bit block header (2^shift)
+    let raw_step = std.f32.max(peak / nibble_scale, 0.00048828125)
+    let shift_exp = std.f32.ceil(std.f32.log2(raw_step))
+    let step = std.f32.exp2(std.f32.clamp(shift_exp, -11.0, 0.0))
+
+    // Signed 4-bit nibble (-8..+7)
+    let q_nibble = std.f32.clamp(std.f32.round(err / step), -8.0, 7.0)
+    let dec = rc_flush_denorm(std.f32.clamp(pred + q_nibble * step, -1.5, 1.5))
+    (dec, rc_flush_denorm(peak))
+}
+
+// ============================================================================
+// 1. SNES S-DSP 8-TAP FIR ECHO + 4-BIT BRR LO-FI PROCESSOR
+// ============================================================================
+
+pub struct SnesEchoBrr {
+    sample_rate: f32
+    // 4-Bit BRR + 32 kHz Gaussian Interpolation Shimmer state
+    brr_aa_l: f32 = 0.0
+    brr_aa_r: f32 = 0.0
+    brr_phase: f32 = 0.0
+    brr_blk_cnt: u8 = 0u8
+    brr_peak_l: f32 = 0.002
+    brr_peak_r: f32 = 0.002
+    brr_prev_l: f32 = 0.0
+    brr_prev_r: f32 = 0.0
+    // 4-point Gaussian sample history ring per channel
+    g_l0: f32 = 0.0
+    g_l1: f32 = 0.0
+    g_l2: f32 = 0.0
+    g_l3: f32 = 0.0
+    g_r0: f32 = 0.0
+    g_r1: f32 = 0.0
+    g_r2: f32 = 0.0
+    g_r3: f32 = 0.0
+    // Stereo Echo Delay Lines (pre-allocated for up to 240 ms + margin)
+    echo_buf_l: Vec<f32>
+    echo_buf_r: Vec<f32>
+    echo_w: u64 = 0u64
+    echo_delay_cur: f32 = -1.0
+    // 8-Tap FIR History Rings (64 samples supports 32 kHz-equivalent tap stride up to 256 kHz!)
+    fir_hist_l: Vec<f32>
+    fir_hist_r: Vec<f32>
+    fir_idx: u64 = 0u64
+}
+
+pub fn SnesEchoBrr.new(sample_rate: f32) -> SnesEchoBrr {
+    let sr = std.f32.max(sample_rate, 8000.0)
+    // 260 ms stereo delay buffer covers full 16..240 ms SNES echo range with generous interpolation margin
+    let dly_len = std.num.max((sr * 0.26).to_u64() + 16u64, 2048u64)
+    SnesEchoBrr {
+        sample_rate: sr,
+        echo_buf_l: Vec.filled(dly_len, 0.0f32),
+        echo_buf_r: Vec.filled(dly_len, 0.0f32),
+        fir_hist_l: Vec.filled(64u64, 0.0f32),
+        fir_hist_r: Vec.filled(64u64, 0.0f32),
+    }
+}
+
+pub fn SnesEchoBrr.reset(mut s: SnesEchoBrr) {
+    s.brr_aa_l = 0.0
+    s.brr_aa_r = 0.0
+    s.brr_phase = 0.0
+    s.brr_blk_cnt = 0u8
+    s.brr_peak_l = 0.002
+    s.brr_peak_r = 0.002
+    s.brr_prev_l = 0.0
+    s.brr_prev_r = 0.0
+    s.g_l0 = 0.0; s.g_l1 = 0.0; s.g_l2 = 0.0; s.g_l3 = 0.0
+    s.g_r0 = 0.0; s.g_r1 = 0.0; s.g_r2 = 0.0; s.g_r3 = 0.0
+    for x in mut s.echo_buf_l { x = 0.0 }
+    for x in mut s.echo_buf_r { x = 0.0 }
+    s.echo_w = 0u64
+    s.echo_delay_cur = -1.0
+    for x in mut s.fir_hist_l { x = 0.0 }
+    for x in mut s.fir_hist_r { x = 0.0 }
+    s.fir_idx = 0u64
+}
+
+/// Process a stereo block in-place through Sony S-DSP 4-Bit BRR + 32 kHz Gaussian Shimmer
+/// followed by the Programmable 8-Tap FIR Stereo Echo Filter.
+/// - `brr_amt`:       0.0..1.0 (0 = transparent bypass, 1 = full 4-bit BRR + 32 kHz Gaussian rolloff)
+/// - `echo_mix`:      0.0..1.0 (wet echo send/return mix)
+/// - `echo_delay_ms`: 16.0..240.0 ms (authentic S-DSP EDL range, smoothly slewed)
+/// - `echo_fb`:       0.0..0.88 (strictly BIBO-stable across all 4 FIR presets!)
+/// - `fir_preset`:    0=Chrono/FF6 Warm Hall, 1=CV4/Metroid Dark Cavern, 2=MMX/F-Zero Bright Arcade, 3=DKC/EarthBound Dreamy Comb
+pub fn SnesEchoBrr.process_block(
+    mut s: SnesEchoBrr,
+    brr_amt: f32,
+    echo_mix: f32,
+    echo_delay_ms: f32,
+    echo_fb: f32,
+    fir_preset: u8,
+    mut l: [f32],
+    mut r: [f32],
+) {
+    let n = std.num.min(l.len(), r.len())
+    if n == 0u64 {
+        return
+    }
+    let brr = std.f32.clamp(brr_amt, 0.0, 1.0)
+    let mix = std.f32.clamp(echo_mix, 0.0, 1.0)
+    let dly_ms = std.f32.clamp(echo_delay_ms, 16.0, 240.0)
+    let fb = std.f32.clamp(echo_fb, 0.0, 0.88)
+    let preset = fir_preset % 4u8
+
+    let sr = s.sample_rate
+    let brr_on = brr > 0.0005
+    let echo_on = mix > 0.0005
+
+    // Gentle anti-aliasing pre-filter (~13.2 kHz) before 32 kHz BRR resampling
+    let aa_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 13200.0 / sr), 0.15, 0.96)
+    let brr_step = std.f32.clamp(32000.0 / sr, 0.05, 1.0)
+    // Scale nibble resolution smoothly from crisp 5-bit warmth to authentic 4-bit BRR crunch
+    let nibble_scale = 11.0 - brr * 3.8
+
+    // Echo delay parameters
+    let buf_len = s.echo_buf_l.len()
+    let max_dly = (buf_len - 4u64).to_f32()
+    let tgt_dly = std.f32.clamp(dly_ms * 0.001 * sr, 1.0, max_dly)
+    if s.echo_delay_cur < 0.0 {
+        s.echo_delay_cur = tgt_dly
+    }
+    let dly_slew = std.f32.clamp(1.0 - std.f32.exp(-1.0 / (0.028 * sr)), 0.0002, 0.1)
+
+    // 32 kHz-equivalent FIR tap stride so all 4 presets keep exact SNES frequency curves at 44.1/48/96 kHz
+    let fir_stride = std.f32.clamp(sr / 32000.0, 1.0, 7.0)
+    let taps = snes_fir_taps(preset)
+    let hist_len = s.fir_hist_l.len()
+    let dreamy_xfeed = preset == 3u8
+
+    for i in 0..n {
+        let in_l = l[i]
+        let in_r = r[i]
+        let sig_l = in_l
+        let sig_r = in_r
+
+        // Stage 1: 4-Bit BRR Block Quantization + 32 kHz 4-Point Gaussian Interpolation Shimmer
+        if brr_on {
+            s.brr_aa_l = rc_flush_denorm(s.brr_aa_l + (in_l - s.brr_aa_l) * aa_c)
+            s.brr_aa_r = rc_flush_denorm(s.brr_aa_r + (in_r - s.brr_aa_r) * aa_c)
+
+            s.brr_phase += brr_step
+            if s.brr_phase >= 1.0 {
+                s.brr_phase -= 1.0
+                if s.brr_blk_cnt == 0u8 {
+                    // Start of a new 16-sample BRR block: decay previous block range smoothly
+                    s.brr_peak_l = std.f32.max(s.brr_peak_l * 0.45, 0.0015)
+                    s.brr_peak_r = std.f32.max(s.brr_peak_r * 0.45, 0.0015)
+                }
+                s.brr_blk_cnt = (s.brr_blk_cnt + 1u8) & 15u8
+
+                let dl = rc_brr_encode_decode(s.brr_aa_l, s.brr_prev_l, s.brr_peak_l, nibble_scale)
+                s.brr_prev_l = dl.0
+                s.brr_peak_l = dl.1
+                s.g_l0 = s.g_l1
+                s.g_l1 = s.g_l2
+                s.g_l2 = s.g_l3
+                s.g_l3 = dl.0
+
+                let dr = rc_brr_encode_decode(s.brr_aa_r, s.brr_prev_r, s.brr_peak_r, nibble_scale)
+                s.brr_prev_r = dr.0
+                s.brr_peak_r = dr.1
+                s.g_r0 = s.g_r1
+                s.g_r1 = s.g_r2
+                s.g_r2 = s.g_r3
+                s.g_r3 = dr.0
+            }
+
+            let gl = rc_snes_gaussian4(s.g_l0, s.g_l1, s.g_l2, s.g_l3, s.brr_phase)
+            let gr = rc_snes_gaussian4(s.g_r0, s.g_r1, s.g_r2, s.g_r3, s.brr_phase)
+            sig_l = in_l * (1.0 - brr) + gl * brr
+            sig_r = in_r * (1.0 - brr) + gr * brr
+        }
+
+        // Stage 2: Sony S-DSP Programmable 8-Tap FIR Stereo Echo Filter
+        if echo_on {
+            s.echo_delay_cur += (tgt_dly - s.echo_delay_cur) * dly_slew
+            let w = s.echo_w
+            let del_l = rc_read_delay(s.echo_buf_l.view_of(), w, s.echo_delay_cur)
+            let del_r = rc_read_delay(s.echo_buf_r.view_of(), w, s.echo_delay_cur)
+
+            let fi = s.fir_idx
+            s.fir_hist_l[fi] = rc_flush_denorm(del_l)
+            s.fir_hist_r[fi] = rc_flush_denorm(del_r)
+
+            let hl = s.fir_hist_l.view_of()
+            let hr = s.fir_hist_r.view_of()
+            let f_l = taps.0 * rc_read_fir_hist(hl, fi, 0.0)
+                    + taps.1 * rc_read_fir_hist(hl, fi, fir_stride)
+                    + taps.2 * rc_read_fir_hist(hl, fi, fir_stride * 2.0)
+                    + taps.3 * rc_read_fir_hist(hl, fi, fir_stride * 3.0)
+                    + taps.4 * rc_read_fir_hist(hl, fi, fir_stride * 4.0)
+                    + taps.5 * rc_read_fir_hist(hl, fi, fir_stride * 5.0)
+                    + taps.6 * rc_read_fir_hist(hl, fi, fir_stride * 6.0)
+                    + taps.7 * rc_read_fir_hist(hl, fi, fir_stride * 7.0)
+            let f_r = taps.0 * rc_read_fir_hist(hr, fi, 0.0)
+                    + taps.1 * rc_read_fir_hist(hr, fi, fir_stride)
+                    + taps.2 * rc_read_fir_hist(hr, fi, fir_stride * 2.0)
+                    + taps.3 * rc_read_fir_hist(hr, fi, fir_stride * 3.0)
+                    + taps.4 * rc_read_fir_hist(hr, fi, fir_stride * 4.0)
+                    + taps.5 * rc_read_fir_hist(hr, fi, fir_stride * 5.0)
+                    + taps.6 * rc_read_fir_hist(hr, fi, fir_stride * 6.0)
+                    + taps.7 * rc_read_fir_hist(hr, fi, fir_stride * 7.0)
+            s.fir_idx = (fi + 1u64) % hist_len
+
+            // Preset 3 (DKC / EarthBound Dreamy Comb): convex 12% stereo shimmer crossfeed (strictly L1-preserving!)
+            let out_echo_l = if dreamy_xfeed { f_l * 0.88 + f_r * 0.12 } else { f_l }
+            let out_echo_r = if dreamy_xfeed { f_r * 0.88 + f_l * 0.12 } else { f_r }
+
+            s.echo_buf_l[w] = rc_flush_denorm(std.f32.clamp(sig_l + out_echo_l * fb, -4.0, 4.0))
+            s.echo_buf_r[w] = rc_flush_denorm(std.f32.clamp(sig_r + out_echo_r * fb, -4.0, 4.0))
+            s.echo_w = (w + 1u64) % buf_len
+
+            let dry_g = 1.0 - mix * 0.35
+            l[i] = sig_l * dry_g + out_echo_l * mix
+            r[i] = sig_r * dry_g + out_echo_r * mix
+        } else {
+            l[i] = sig_l
+            r[i] = sig_r
+        }
+    }
+}
+
+// ============================================================================
+// 2. AUTHENTIC NES 2A03 + GAME BOY DMG 8-VOICE CHIP SYNTHESIZER
+// ============================================================================
+
+/// Build the 4 classic 32-sample Game Boy DMG 4-Bit Programmable Wave RAM tables (128 floats, normalized -1..+1).
+/// - Wave 0: Hollow Square (Link's Awakening / Pokemon DMG classic)
+/// - Wave 1: Nasal Lead (Pokemon Battle / Metroid II reedy lead)
+/// - Wave 2: Warm Organ (Zelda / Tetris drawbar harmonic wave)
+/// - Wave 3: Gritty Bass (LSDJ / Mega Man GB saw-pulse hybrid bass)
+priv fn rc_build_gb_wave_ram() -> Vec<f32> {
+    let raw: [u8] = [
+        // Wave 0: Hollow Square (32 x 4-bit 0..15)
+        15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8,
+        15u8, 15u8, 15u8, 15u8, 10u8,  6u8,  0u8,  0u8,
+         0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,
+         0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  5u8, 10u8,
+        // Wave 1: Nasal Lead (32 x 4-bit 0..15)
+         8u8, 15u8, 15u8, 11u8,  4u8,  0u8,  4u8, 12u8,
+        14u8,  9u8,  2u8,  1u8,  6u8, 11u8,  9u8,  5u8,
+         7u8, 10u8,  8u8,  4u8,  2u8,  5u8,  9u8,  7u8,
+         3u8,  2u8,  6u8,  9u8,  7u8,  4u8,  5u8,  7u8,
+        // Wave 2: Warm Organ (32 x 4-bit 0..15)
+         8u8, 11u8, 14u8, 15u8, 15u8, 14u8, 12u8, 10u8,
+         9u8,  9u8, 10u8, 11u8, 11u8, 10u8,  9u8,  8u8,
+         7u8,  6u8,  5u8,  4u8,  4u8,  5u8,  6u8,  6u8,
+         5u8,  3u8,  1u8,  0u8,  0u8,  1u8,  4u8,  7u8,
+        // Wave 3: Gritty Bass (32 x 4-bit 0..15)
+        15u8, 15u8, 14u8, 14u8, 13u8, 12u8, 12u8, 11u8,
+        10u8,  9u8,  8u8,  7u8,  6u8,  5u8,  4u8,  3u8,
+        13u8, 12u8, 11u8, 10u8,  9u8,  8u8,  7u8,  6u8,
+         5u8,  4u8,  3u8,  2u8,  2u8,  1u8,  1u8,  0u8,
+    ]
+    let out = Vec.with_capacity(128u64)
+    for v in raw {
+        out.push((v.to_f32() / 7.5) - 1.0)
+    }
+    out
+}
+
+priv struct RetroChipVoice {
+    active: bool = false
+    pitch: u8 = 60u8
+    velocity: f32 = 1.0
+    chip_mode: u8 = 0u8
+    duty_or_wave: u8 = 0u8
+    f0: f32 = 261.63
+    phase: f32 = 0.0
+    sub_phase: f32 = 0.0
+    age: f32 = 0.0
+    // Smooth de-click envelope: 0=Idle, 1=Attack, 2=Decay, 3=Sustain, 4=Release
+    env_stage: u8 = 0u8
+    env_val: f32 = 0.0
+    vib_phase: f32 = 0.0
+    // NES 2A03 15-bit LFSR Noise register (must be non-zero!)
+    lfsr_reg: u16 = 1u16
+    lfsr_acc: f32 = 0.0
+    lfsr_out: f32 = 1.0
+    // NES 2A03 DPCM 7-bit Delta-Modulation counter (0..127, steps +/-2 per clock!)
+    dmc_level: i32 = 64i32
+    dmc_acc: f32 = 0.0
+    dmc_pitch_env: f32 = 1.0
+    dmc_out: f32 = 0.0
+}
+
+priv fn RetroChipVoice.new() -> RetroChipVoice {
+    RetroChipVoice {}
+}
+
+priv fn RetroChipVoice.trigger(
+    mut v: RetroChipVoice,
+    pitch: u8,
+    velocity: f32,
+    chip_mode: u8,
+    duty_or_wave: u8,
+    lfsr_seed: u16,
+) {
+    v.active = true
+    v.pitch = pitch
+    v.velocity = std.f32.clamp(velocity, 0.05, 1.0)
+    v.chip_mode = chip_mode % 5u8
+    v.duty_or_wave = duty_or_wave % 4u8
+    v.f0 = midi_to_hz(pitch)
+    v.phase = 0.0
+    v.sub_phase = 0.0
+    v.age = 0.0
+    v.env_stage = 1u8
+    // Keep current env_val on voice steal so re-trigger never clicks!
+    if v.env_val < 0.0001 {
+        v.env_val = 0.0
+    }
+    v.vib_phase = 0.0
+    v.lfsr_reg = if (lfsr_seed & 0x7FFFu16) == 0u16 { 1u16 } else { lfsr_seed & 0x7FFFu16 }
+    v.lfsr_acc = 0.0
+    v.lfsr_out = if (v.lfsr_reg & 1u16) == 0u16 { 1.0 } else { -1.0 }
+    v.dmc_level = 64i32
+    v.dmc_acc = 0.0
+    v.dmc_pitch_env = 1.0
+    v.dmc_out = 0.0
+}
+
+priv fn RetroChipVoice.release(mut v: RetroChipVoice) {
+    if v.active && v.env_stage != 4u8 {
+        v.env_stage = 4u8
+    }
+}
+
+priv fn RetroChipVoice.kill(mut v: RetroChipVoice) {
+    v.active = false
+    v.env_stage = 0u8
+    v.env_val = 0.0
+    v.dmc_level = 64i32
+    v.dmc_out = 0.0
+}
+
+/// Exact Ricoh 2A03 15-bit LFSR step.
+/// - `periodic == false`: 32767-step white noise (taps bit 0 XOR bit 1)
+/// - `periodic == true`:  93-step metallic periodic noise (taps bit 0 XOR bit 6)
+priv fn rc_step_lfsr_2a03(reg: u16, periodic: bool) -> u16 {
+    let r = if (reg & 0x7FFFu16) == 0u16 { 1u16 } else { reg & 0x7FFFu16 }
+    let tap = if periodic { (r >> 6u16) & 1u16 } else { (r >> 1u16) & 1u16 }
+    let fb = (r & 1u16) ^ tap
+    (r >> 1u16) | (fb << 14u16)
+}
+
+/// Evaluate target waveform in [-1, 1] for NES DPCM 1-bit delta-modulation encoder.
+priv fn rc_dpcm_target(phase: f32, sub_phase: f32, pitch_env: f32, variant: u8) -> f32 {
+    match variant % 4u8 {
+        0u8 => {
+            // Sunsoft Slap Bass: punchy triangle + saw harmonic bite + slap transient
+            let tri = 1.0 - 4.0 * std.f32.abs(phase - 0.5)
+            let saw = phase * 2.0 - 1.0
+            let slap = std.f32.sin(sub_phase * std.f32.TAU) * pitch_env * 0.45
+            std.f32.clamp(tri * 0.65 + saw * 0.35 + slap, -1.0, 1.0)
+        }
+        1u8 => {
+            // Castlevania / Mario 3 DPCM Tom & Drum: pitch-swept sine + snappy attack click
+            let body = std.f32.sin(phase * std.f32.TAU)
+            let click = (1.0 - 2.0 * sub_phase) * pitch_env * pitch_env * 0.55
+            std.f32.clamp(body * 0.90 + click, -1.0, 1.0)
+        }
+        2u8 => {
+            // DPCM Crunch Saw Lead
+            phase * 2.0 - 1.0
+        }
+        _ => {
+            // DPCM Lo-Fi Choir / Fifth Organ Crunch
+            let a = std.f32.sin(phase * std.f32.TAU)
+            let b = std.f32.sin(sub_phase * std.f32.TAU)
+            (a * 0.62 + b * 0.38)
+        }
+    }
+}
+
+pub struct RetroChipSynth {
+    sample_rate: f32
+    voices: Vec<RetroChipVoice>
+    gb_waves: Vec<f32>
+    seed_counter: u16 = 0x4C3Du16
+    // Authentic NES/GB 30 Hz output DC blocker (prevents asymmetric pulse & DPCM DC offset!)
+    dc_x_l: f32 = 0.0
+    dc_y_l: f32 = 0.0
+    dc_x_r: f32 = 0.0
+    dc_y_r: f32 = 0.0
+    // Live Pitch-Bend, Mod-Wheel Vibrato & FL Slide support
+    auto_pb_st: f32 = 0.0
+    auto_mw: f32 = 0.0
+    slide_offset_st: f32 = 0.0
+    slide_target_st: f32 = 0.0
+    slide_rate_st: f32 = 0.0
+    slide_rem_sec: f32 = 0.0
+}
+
+pub fn RetroChipSynth.new(sample_rate: f32) -> RetroChipSynth {
+    let sr = std.f32.max(sample_rate, 8000.0)
+    let voices = Vec.with_capacity(RETRO_MAX_VOICES)
+    for _ in 0..RETRO_MAX_VOICES {
+        voices.push(RetroChipVoice.new())
+    }
+    RetroChipSynth {
+        sample_rate: sr,
+        voices,
+        gb_waves: rc_build_gb_wave_ram(),
+    }
+}
+
+pub fn RetroChipSynth.note_on(
+    mut s: RetroChipSynth,
+    pitch: u8,
+    velocity: f32,
+    chip_mode: u8,
+    duty_or_wave: u8,
+) {
+    let slot: u64 = 0u64
+    let found = false
+    for i in 0..s.voices.len() {
+        if !s.voices[i].active {
+            slot = i
+            found = true
+            break
+        }
+    }
+    if !found {
+        // Prefer stealing the quietest releasing voice, otherwise the oldest held voice
+        let best_rel_env: f32 = 99.0
+        let found_rel = false
+        for i in 0..s.voices.len() {
+            if s.voices[i].env_stage == 4u8 && s.voices[i].env_val < best_rel_env {
+                best_rel_env = s.voices[i].env_val
+                slot = i
+                found_rel = true
+            }
+        }
+        if !found_rel {
+            let best_age: f32 = -1.0
+            for i in 0..s.voices.len() {
+                if s.voices[i].age > best_age {
+                    best_age = s.voices[i].age
+                    slot = i
+                }
+            }
+        }
+    }
+    s.seed_counter = rc_step_lfsr_2a03(s.seed_counter, false)
+    s.voices[slot].trigger(pitch, velocity, chip_mode, duty_or_wave, s.seed_counter)
+    s.slide_offset_st = 0.0
+    s.slide_target_st = 0.0
+    s.slide_rate_st = 0.0
+    s.slide_rem_sec = 0.0
+}
+
+pub fn RetroChipSynth.note_off(mut s: RetroChipSynth, pitch: u8) {
+    for v in mut s.voices {
+        if v.active && v.pitch == pitch && v.env_stage != 4u8 {
+            v.release()
+        }
+    }
+}
+
+pub fn RetroChipSynth.note_off_immediate(mut s: RetroChipSynth, pitch: u8) {
+    s.note_off(pitch)
+}
+
+pub fn RetroChipSynth.set_auto_expression(mut s: RetroChipSynth, pb_st: f32, mw: f32) {
+    s.auto_pb_st = std.f32.clamp(pb_st, -12.0, 12.0)
+    s.auto_mw = std.f32.clamp(mw, 0.0, 1.0)
+}
+
+pub fn RetroChipSynth.slide_to(mut s: RetroChipSynth, target_pitch: u8, fine_pitch: f32, _vel: f32, dur_sec: f32) {
+    let base_p: f32 = -1.0
+    for v in s.voices {
+        if v.active && v.env_stage != 4u8 { base_p = v.pitch.to_f32() }
+    }
+    if base_p < 0.0 { return }
+    let tgt_st = (target_pitch.to_f32() + fine_pitch) - base_p
+    let d = std.f32.max(dur_sec, 0.015)
+    s.slide_target_st = tgt_st
+    s.slide_rate_st = (tgt_st - s.slide_offset_st) / d
+    s.slide_rem_sec = d
+}
+
+pub fn RetroChipSynth.panic(mut s: RetroChipSynth) {
+    for v in mut s.voices {
+        v.kill()
+    }
+    s.dc_x_l = 0.0
+    s.dc_y_l = 0.0
+    s.dc_x_r = 0.0
+    s.dc_y_r = 0.0
+    s.slide_offset_st = 0.0
+    s.slide_target_st = 0.0
+    s.slide_rate_st = 0.0
+    s.slide_rem_sec = 0.0
+}
+
+pub fn RetroChipSynth.reset(mut s: RetroChipSynth) {
+    s.panic()
+}
+
+pub fn RetroChipSynth.active_voices(s: RetroChipSynth) -> u64 {
+    let count: u64 = 0u64
+    for v in s.voices {
+        if v.active {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Render polyphonic NES 2A03 / Game Boy DMG chip audio, accumulating into `out_l` and `out_r`.
+/// - `chip_mode`:    0=NES Pulse, 1=NES 4-Bit Triangle, 2=NES 15-Bit LFSR Noise, 3=GB DMG Wave RAM, 4=NES DPCM 1-Bit
+/// - `duty_or_wave`: 0..3 selector (Pulse duty 12.5/25/50/75%, Noise white/periodic, GB Wave 0..3, DPCM timbre 0..3)
+/// - `vibrato`:      0.0..1.0 chiptune pitch vibrato depth (up to +/-45 cents at ~5.8 Hz)
+pub fn RetroChipSynth.render_block(
+    mut s: RetroChipSynth,
+    chip_mode: u8,
+    duty_or_wave: u8,
+    vibrato: f32,
+    mut out_l: [f32],
+    mut out_r: [f32],
+    gain_l: f32,
+    gain_r: f32,
+) {
+    let n = std.num.min(out_l.len(), out_r.len())
+    if n == 0u64 {
+        return
+    }
+    let sr = s.sample_rate
+    let inv_sr = 1.0 / sr
+    let mode = chip_mode % 5u8
+    let sel = duty_or_wave % 4u8
+    let vib_amt = std.f32.clamp(vibrato + s.auto_mw * 0.75, 0.0, 1.0)
+    let vib_inc = 5.8 * inv_sr
+
+    // Authentic 2A03 Pulse duty cycles: 12.5%, 25%, 50%, 75%
+    let pulse_duty: f32 = match sel {
+        0u8 => 0.125,
+        1u8 => 0.25,
+        2u8 => 0.50,
+        _ => 0.75,
+    }
+
+    // Smooth de-click envelope rates
+    let atk_step = inv_sr / 0.0018
+    let rel_step = inv_sr / 0.016
+    let dc_r = std.f32.clamp(1.0 - (std.f32.TAU * 28.0 * inv_sr), 0.90, 0.9995)
+
+    // Decay rates tailored per hardware mode
+    let decay_time: f32 = match mode {
+        0u8 => 0.14,
+        1u8 => 0.12,
+        2u8 => if sel >= 2u8 { 0.16 } else { 0.25 },
+        3u8 => 0.16,
+        _ => if sel == 1u8 { 0.20 } else { 0.22 },
+    }
+    let sustain_lvl: f32 = match mode {
+        0u8 => 0.74,
+        1u8 => 0.92,
+        2u8 => if sel >= 2u8 { 0.0 } else { 0.68 },
+        3u8 => 0.80,
+        _ => if sel == 1u8 { 0.0 } else { 0.78 },
+    }
+    let dec_rate = inv_sr / decay_time
+    let dmc_env_decay = std.f32.exp(-inv_sr / 0.032)
+
+    let voice_scale: f32 = 0.30
+    let gb_base = (sel.to_u64()) * 32u64
+
+    for fi in 0..n {
+        if s.slide_rem_sec > 0.0 {
+            s.slide_offset_st += s.slide_rate_st * inv_sr
+            s.slide_rem_sec -= inv_sr
+            if s.slide_rem_sec <= 0.0 {
+                s.slide_offset_st = s.slide_target_st
+                s.slide_rem_sec = 0.0
+            }
+        }
+        let expr_mult = std.f32.exp2((s.auto_pb_st + s.slide_offset_st) / 12.0)
+        let sum: f32 = 0.0
+
+        for vi in 0..s.voices.len() {
+            if !s.voices[vi].active {
+                continue
+            }
+
+            // Envelope state machine (smooth attack + release so zero audio clicks!)
+            let stg = s.voices[vi].env_stage
+            let env = s.voices[vi].env_val
+            if stg == 1u8 {
+                env += atk_step
+                if env >= 1.0 {
+                    env = 1.0
+                    s.voices[vi].env_stage = 2u8
+                }
+            } else if stg == 2u8 {
+                env -= (env - sustain_lvl) * std.f32.min(dec_rate * 3.5, 0.25)
+                if sustain_lvl <= 0.0001 {
+                    env -= dec_rate * 0.35
+                    if env <= 0.0005 {
+                        s.voices[vi].kill()
+                        continue
+                    }
+                } else if std.f32.abs(env - sustain_lvl) < 0.002 {
+                    env = sustain_lvl
+                    s.voices[vi].env_stage = 3u8
+                }
+            } else if stg == 4u8 {
+                env -= rel_step
+                if env <= 0.0001 {
+                    s.voices[vi].kill()
+                    continue
+                }
+            }
+            s.voices[vi].env_val = rc_flush_denorm(std.f32.clamp(env, 0.0, 1.0))
+            s.voices[vi].age += inv_sr
+
+            // Subtle delayed chiptune vibrato (attacks stay dead-on in tune for first 70 ms!)
+            let freq = s.voices[vi].f0 * expr_mult
+            if vib_amt > 0.001 {
+                s.voices[vi].vib_phase += vib_inc
+                if s.voices[vi].vib_phase >= 1.0 {
+                    s.voices[vi].vib_phase -= 1.0
+                }
+                let vib_ramp = std.f32.clamp((s.voices[vi].age - 0.04) * 5.0, 0.0, 1.0)
+                let vib_lfo = std.f32.sin(s.voices[vi].vib_phase * std.f32.TAU)
+                let cents = vib_lfo * vib_amt * vib_ramp * 45.0
+                freq *= std.f32.exp2(cents / 1200.0)
+            }
+
+            let sample: f32 = 0.0
+            let eff_env = s.voices[vi].env_val
+
+            match mode {
+                0u8 => {
+                    // Mode 0: NES 2A03 Pulse (12.5% / 25% / 50% / 75% duty, PolyBLEP anti-aliased)
+                    let dt = std.f32.clamp(freq * inv_sr, 0.00001, 0.45)
+                    let p = s.voices[vi].phase
+                    let raw: f32 = if p < pulse_duty { 1.0 } else { -1.0 }
+                    let p_fall = if p >= pulse_duty { p - pulse_duty } else { p - pulse_duty + 1.0 }
+                    sample = raw + rc_poly_blep(p, dt) - rc_poly_blep(p_fall, dt)
+                    let next_p = p + dt
+                    s.voices[vi].phase = if next_p >= 1.0 { next_p - 1.0 } else { next_p }
+                    // Authentic 4-bit (16-level) NES hardware volume quantization during sustain/decay,
+                    // smoothly blended with continuous attack/release to prevent clicks!
+                    if s.voices[vi].env_stage == 2u8 || s.voices[vi].env_stage == 3u8 {
+                        let q_env = std.f32.round(eff_env * 15.0) / 15.0
+                        eff_env = eff_env * 0.35 + q_env * 0.65
+                    }
+                }
+                1u8 => {
+                    // Mode 1: NES 2A03 4-Bit Quantized 32-Step Triangle Bass (15..0..0..15)
+                    let dt = std.f32.clamp(freq * inv_sr, 0.00001, 0.45)
+                    let p = s.voices[vi].phase
+                    let step_u = (std.f32.floor(p * 32.0).to_u64()) & 31u64
+                    let tri_lvl = if step_u < 16u64 { 15u64 - step_u } else { step_u - 16u64 }
+                    let base_tri = (tri_lvl.to_f32() / 7.5) - 1.0
+                    sample = match sel {
+                        0u8 => base_tri,
+                        1u8 => std.f32.tanh(base_tri * 1.28) * 0.92,
+                        2u8 => base_tri * 0.85 + (if p < 0.5 { 0.15 } else { -0.15 }),
+                        _ => {
+                            // Classic Mega Man sub-octave triangle reinforcement
+                            let sp = s.voices[vi].sub_phase
+                            let s_u = (std.f32.floor(sp * 32.0).to_u64()) & 31u64
+                            let s_lvl = if s_u < 16u64 { 15u64 - s_u } else { s_u - 16u64 }
+                            let sub_tri = (s_lvl.to_f32() / 7.5) - 1.0
+                            let next_sp = sp + dt * 0.5
+                            s.voices[vi].sub_phase = if next_sp >= 1.0 { next_sp - 1.0 } else { next_sp }
+                            base_tri * 0.68 + sub_tri * 0.42
+                        }
+                    }
+                    let next_p = p + dt
+                    s.voices[vi].phase = if next_p >= 1.0 { next_p - 1.0 } else { next_p }
+                }
+                2u8 => {
+                    // Mode 2: NES 2A03 15-Bit LFSR Noise (Normal 32767-step white / 93-step metallic periodic)
+                    let periodic = (sel & 1u8) == 1u8
+                    let clock_hz = if periodic {
+                        std.f32.clamp(freq * 93.0, 220.0, sr * 4.0)
+                    } else {
+                        std.f32.clamp(freq * 32.0, 180.0, sr * 2.0)
+                    }
+                    s.voices[vi].lfsr_acc += clock_hz * inv_sr
+                    let steps: u64 = 0u64
+                    let acc_sum: f32 = 0.0
+                    let reg = s.voices[vi].lfsr_reg
+                    while s.voices[vi].lfsr_acc >= 1.0 && steps < 8u64 {
+                        s.voices[vi].lfsr_acc -= 1.0
+                        reg = rc_step_lfsr_2a03(reg, periodic)
+                        let bit_v: f32 = if (reg & 1u16) == 0u16 { 1.0 } else { -1.0 }
+                        acc_sum += bit_v
+                        steps += 1u64
+                    }
+                    if s.voices[vi].lfsr_acc >= 1.0 {
+                        s.voices[vi].lfsr_acc = s.voices[vi].lfsr_acc - std.f32.floor(s.voices[vi].lfsr_acc)
+                    }
+                    s.voices[vi].lfsr_reg = reg
+                    if steps > 0u64 {
+                        s.voices[vi].lfsr_out = acc_sum / steps.to_f32()
+                    }
+                    sample = s.voices[vi].lfsr_out * 0.85
+                }
+                3u8 => {
+                    // Mode 3: Game Boy DMG 4-Bit Programmable Wave RAM (32-sample 4-bit wavetable)
+                    let dt = std.f32.clamp(freq * inv_sr, 0.00001, 0.45)
+                    let p = s.voices[vi].phase
+                    let pos = p * 32.0
+                    let i0 = (std.f32.floor(pos).to_u64()) & 31u64
+                    let i1 = (i0 + 1u64) & 31u64
+                    let frac = pos - std.f32.floor(pos)
+                    let w0 = s.gb_waves[gb_base + i0]
+                    let w1 = s.gb_waves[gb_base + i1]
+                    // Crisp 4-bit DMG staircase character with gentle Nyquist interpolation on upper octaves
+                    let smooth_amt = std.f32.clamp((freq - 650.0) / 2800.0, 0.12, 0.65)
+                    sample = w0 + (w1 - w0) * (frac * smooth_amt)
+                    let next_p = p + dt
+                    s.voices[vi].phase = if next_p >= 1.0 { next_p - 1.0 } else { next_p }
+                }
+                _ => {
+                    // Mode 4: NES DPCM 1-Bit Delta-Modulation Crunch (7-bit counter stepping +/-2 per clock!)
+                    s.voices[vi].dmc_pitch_env = rc_flush_denorm(s.voices[vi].dmc_pitch_env * dmc_env_decay)
+                    let pe = s.voices[vi].dmc_pitch_env
+                    let eff_freq = if sel == 1u8 {
+                        freq * (1.0 + pe * 1.45)
+                    } else {
+                        freq
+                    }
+                    let dt = std.f32.clamp(eff_freq * inv_sr, 0.00001, 0.45)
+                    let sub_mult: f32 = if sel == 3u8 { 1.498307 } else if sel == 0u8 { 2.0 } else { 3.0 }
+                    let sub_dt = std.f32.clamp(eff_freq * sub_mult * inv_sr, 0.00001, 0.45)
+
+                    // Authentic NES 2A03 DMC clock rate (~5.2 kHz..33.1 kHz, scaling cleanly on upper octaves)
+                    let dmc_rate: f32 = match sel {
+                        0u8 => std.f32.clamp(eff_freq * 56.0, 7131.0, sr),
+                        1u8 => std.f32.clamp(eff_freq * 54.0, 8363.0, sr),
+                        2u8 => std.f32.clamp(eff_freq * 52.0, 7131.0, sr),
+                        _ => std.f32.clamp(eff_freq * 44.0, 5260.0, sr * 0.85),
+                    }
+                    s.voices[vi].dmc_acc += dmc_rate * inv_sr
+                    let p = s.voices[vi].phase
+                    let sp = s.voices[vi].sub_phase
+                    let lvl = s.voices[vi].dmc_level
+                    let ticked = false
+                    let d_steps: u64 = 0u64
+                    while s.voices[vi].dmc_acc >= 1.0 && d_steps < 4u64 {
+                        s.voices[vi].dmc_acc -= 1.0
+                        let tgt = rc_dpcm_target(p, sp, pe, sel)
+                        let tgt_lvl = std.f32.clamp((tgt * 0.5 + 0.5) * 127.0, 0.0, 127.0).to_i32()
+                        if tgt_lvl >= lvl {
+                            if lvl <= 125i32 { lvl += 2i32 }
+                        } else {
+                            if lvl >= 2i32 { lvl -= 2i32 }
+                        }
+                        ticked = true
+                        d_steps += 1u64
+                    }
+                    if s.voices[vi].dmc_acc >= 1.0 {
+                        s.voices[vi].dmc_acc = s.voices[vi].dmc_acc - std.f32.floor(s.voices[vi].dmc_acc)
+                    }
+                    s.voices[vi].dmc_level = lvl
+                    if ticked {
+                        s.voices[vi].dmc_out = std.f32.clamp(((lvl.to_f32() - 63.5) / 63.5) * 1.45, -1.0, 1.0)
+                    }
+                    let next_p = p + dt
+                    s.voices[vi].phase = if next_p >= 1.0 { next_p - 1.0 } else { next_p }
+                    let next_sp = sp + sub_dt
+                    s.voices[vi].sub_phase = if next_sp >= 1.0 { next_sp - 1.0 } else { next_sp }
+                    sample = s.voices[vi].dmc_out
+                }
+            }
+
+            sum += sample * eff_env * s.voices[vi].velocity * voice_scale
+        }
+
+        // Authentic 28 Hz NES/GB output DC-blocking high-pass filter
+        let dl = sum - s.dc_x_l + dc_r * s.dc_y_l
+        s.dc_x_l = rc_flush_denorm(sum)
+        s.dc_y_l = rc_flush_denorm(dl)
+
+        let dr = sum - s.dc_x_r + dc_r * s.dc_y_r
+        s.dc_x_r = rc_flush_denorm(sum)
+        s.dc_y_r = rc_flush_denorm(dr)
+
+        out_l[fi] += dl * gain_l
+        out_r[fi] += dr * gain_r
+    }
+}
+
+// ============================================================================
+// SELF-CONTAINED UNIT TESTS (BIBO STABILITY, BRR/ECHO, ALL 5 CHIP MODES)
+// ============================================================================
+
+test "snes fir presets all satisfy strict bibo stability l1 norm <= 1.0 and stay bounded at max feedback" {
+    for p in 0u8..4u8 {
+        let l1 = snes_fir_l1_norm(p)
+        assert(l1 > 0.5)
+        assert(l1 <= 1.0)
+
+        let fx = SnesEchoBrr.new(48000.0)
+        let l = Vec.filled(8192u64, 0.0f32)
+        let r = Vec.filled(8192u64, 0.0f32)
+        // Drive an impulse burst then verify echo ring decays and never explodes at echo_fb = 0.88!
+        for i in 0u64..1024u64 {
+            let v = std.f32.sin(i.to_f32() * 0.08) * 0.85
+            l[i] = v
+            r[i] = v * 0.9
+        }
+        fx.process_block(0.85, 0.65, 64.0, 0.88, p, mut l.items.slice_mut(0u64, 8192u64), mut r.items.slice_mut(0u64, 8192u64))
+
+        let peak: f32 = 0.0
+        let tail_e: f32 = 0.0
+        for i in 0u64..8192u64 {
+            let al = std.f32.abs(l[i])
+            let ar = std.f32.abs(r[i])
+            assert(al < 6.0)
+            assert(ar < 6.0)
+            if al > peak { peak = al }
+            if i >= 3200u64 {
+                tail_e += al * al + ar * ar
+            }
+        }
+        assert(peak > 0.20)
+        assert(tail_e > 0.01)
+        fx.reset()
+    }
+}
+
+test "retro chip synth produces clean polyphonic audio across all 5 nes and game boy modes" {
+    for mode in 0u8..5u8 {
+        for sel in 0u8..4u8 {
+            let synth = RetroChipSynth.new(44100.0)
+            synth.note_on(60u8, 0.92, mode, sel)
+            synth.note_on(67u8, 0.78, mode, sel)
+            assert(synth.active_voices() == 2u64)
+
+            let l = Vec.filled(4096u64, 0.0f32)
+            let r = Vec.filled(4096u64, 0.0f32)
+            synth.render_block(mode, sel, 0.35, mut l.items.slice_mut(0u64, 4096u64), mut r.items.slice_mut(0u64, 4096u64), 0.9, 0.9)
+
+            let sum_sq: f64 = 0.0
+            let peak: f32 = 0.0
+            for i in 0u64..4096u64 {
+                let al = std.f32.abs(l[i])
+                let ar = std.f32.abs(r[i])
+                assert(al < 2.0)
+                assert(ar < 2.0)
+                if al > peak { peak = al }
+                sum_sq += (al * al + ar * ar).to_f64()
+            }
+            let rms = std.f64.sqrt(sum_sq / 8192.0).to_f32()
+            assert(rms > 0.02)
+            assert(peak < 1.5)
+
+            // Release both notes and verify clean fade to silence
+            synth.note_off(60u8)
+            synth.note_off(67u8)
+            let rl = Vec.filled(2048u64, 0.0f32)
+            let rr = Vec.filled(2048u64, 0.0f32)
+            synth.render_block(mode, sel, 0.35, mut rl.items.slice_mut(0u64, 2048u64), mut rr.items.slice_mut(0u64, 2048u64), 0.9, 0.9)
+            assert(synth.active_voices() == 0u64)
+            synth.panic()
+        }
+    }
+
+    // Verify 8-voice polyphony cap & clean voice stealing when 10 notes trigger
+    let poly = RetroChipSynth.new(48000.0)
+    for k in 0u8..10u8 {
+        poly.note_on(48u8 + k * 2u8, 0.85, 0u8, 1u8)
+    }
+    assert(poly.active_voices() == RETRO_MAX_VOICES)
+    poly.panic()
+    assert(poly.active_voices() == 0u64)
+}

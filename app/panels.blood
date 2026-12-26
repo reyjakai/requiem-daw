@@ -1,5 +1,13 @@
 namespace requiem_app
 
+priv fn trunc_label(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let lim = std.num.max(max_bytes, 3u64) - 2u64
+    // Walk back off UTF-8 continuation bytes (10xxxxxx) so truncation never splits a multi-byte char!
+    while lim > 0u64 && (s.byte(lim) & 0xC0u8) == 0x80u8 { lim -= 1u64 }
+    "${s[0u64..lim]}.."
+}
+
 // ============================================================================
 // 1. UNIFIED 42px STUDIO HEADER BAR (Logo, Menus, Transport, LCD, Toggles)
 // ============================================================================
@@ -151,6 +159,7 @@ pub fn draw_open_menu(s: DawState, mut v: ui.View<Msg>) {
                 draw_pill(mut v, "f_new", "New", false, c_crimson(), .NewProject)
                 draw_pill(mut v, "f_open", "Open / FLP / MIDI...", false, c_crimson(), .OpenFile)
                 draw_pill(mut v, "f_save", "Save Project...", false, c_crimson(), .SaveProject)
+                draw_pill(mut v, "f_bndl", "Collect All & Save...", false, c_emerald(), .CollectAndSaveBundle)
                 if s.has_autosave {
                     draw_pill(mut v, "f_rec", "Recover Autosave", true, c_amber(), .RecoverAutosave)
                 }
@@ -836,7 +845,35 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                             draw_pill(mut v, "vfx_clr", "x", false, c_crimson(), .ClearTrackVstFx)
                         }
                     }
-                    v.text("vfx_nm", "Insert: ${vfx_lbl}", dim_st)
+                    v.text("vfx_nm", "Insert: ${trunc_label(vfx_lbl, 24u64)}", dim_st)
+                    // Discovered FX VST Parameters & Automation Target Picker (fixed-width safe inside 246pt Inspector!)
+                    if vfx_h > 0 && fx.vst_fx_enabled && !s.vst_param_names.is_empty() && !(tr.instrument is .Vst { .. }) {
+                        let fvp_cnt = s.vst_param_names.len()
+                        let auto_fp = if tr.vst_auto_param >= 0 && tr.vst_auto_param.to_u64() < fvp_cnt {
+                            s.vst_param_names[tr.vst_auto_param.to_u64()].clone()
+                        } else { "#${tr.vst_auto_param}" }
+                        v.row("fva_row", ui.Box { align: .Center, justify: .SpaceBetween, gap: 3.0 }) { mut v =>
+                            v.row("lbox", ui.Box { w: .Fixed { pt: 176.0 }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                                v.text("l", "Auto: ${trunc_label(auto_fp, 18u64)}", dim_st)
+                            }
+                            v.row("bs", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+                                draw_pill(mut v, "fva_p", "<", false, c_amber(), .CycleVstAutoParam { delta: -1 })
+                                draw_pill(mut v, "fva_n", ">", false, c_amber(), .CycleVstAutoParam { delta: 1 })
+                            }
+                        }
+                        let fshow = std.num.min(fvp_cnt, 4u64)
+                        for pi in 0..fshow {
+                            let p_i32 = pi.to_i32()
+                            let nm = s.vst_param_names[pi].clone()
+                            let pv: f32 = if pi < s.vst_param_vals.len() { s.vst_param_vals[pi] } else { 0.5 }
+                            v.row("fvp_${pi}", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                                v.row("lbox", ui.Box { w: .Fixed { pt: 136.0 }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                                    v.text("l", if nm.is_empty() { "Param #${pi}" } else { trunc_label(nm, 16u64) }, dim_st)
+                                }
+                                draw_h_slider(mut v, "s", 92.0, pv, c_amber()) { vn => .SetVstParamDirect { idx: p_i32, norm: vn } }
+                            }
+                        }
+                    }
 
                     // 1. CryptAmp (4x Oversampled TS808 + 5150 Preamp + Neural Amp `.nam` + Real FIR 4x12 Cab IR!)
                     v.row("amp_h", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
@@ -932,6 +969,17 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                     draw_fx_row(mut v, "fx_df", "Feedback", fmt_f2(fx.delay_feedback), fx.delay_feedback / 0.84, c_amber(), .DelayFeedback)
                     draw_fx_row(mut v, "fx_rm", "Hall Reverb", fmt_f2(fx.reverb_mix), fx.reverb_mix, c_emerald(), .ReverbMix)
                     draw_fx_row(mut v, "fx_rs", "Hall Size", fmt_f2(fx.reverb_size), (fx.reverb_size - 0.2) / 0.8, c_emerald(), .ReverbSize)
+
+                    // 6. Authentic Sony SNES S-DSP 8-Tap FIR Echo + 4-Bit BRR Lo-Fi
+                    v.row("sn_h", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.text("t", "SNES S-DSP ECHO & BRR", sec_st)
+                        draw_pill(mut v, "sn_en", if fx.snes_echo_enabled { "ON" } else { "OFF" }, fx.snes_echo_enabled, c_emerald(), .ToggleFx { which: .SnesEchoToggle })
+                    }
+                    draw_pill(mut v, "sn_fir", "8-Tap FIR: ${requiem_core.snes_fir_preset_label(fx.snes_fir_preset)}", fx.snes_echo_enabled, c_amber(), .ToggleFx { which: .SnesFirCycle })
+                    draw_fx_row(mut v, "fx_sbr", "4-Bit BRR", fmt_f2(fx.snes_brr_amt), fx.snes_brr_amt, c_crimson_hi(), .SnesBrrAmt)
+                    draw_fx_row(mut v, "fx_smx", "Echo Mix", fmt_f2(fx.snes_echo_mix), fx.snes_echo_mix, c_emerald(), .SnesEchoMix)
+                    draw_fx_row(mut v, "fx_sms", "Echo ms", "${fx.snes_echo_ms.to_u64()}ms", (fx.snes_echo_ms - 16.0) / 224.0, c_amber(), .SnesEchoMs)
+                    draw_fx_row(mut v, "fx_sfb", "Echo Fdbk", fmt_f2(fx.snes_echo_fb), fx.snes_echo_fb / 0.88, c_crimson(), .SnesEchoFb)
                 }
             } else {
             v.scroll("insp_scroll", ui.Box { w: .Fill, h: .Fill, gap: 7.0 }) { mut v =>
@@ -1007,6 +1055,30 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                         draw_param_row(mut v, "p_fma", "FM Depth", fmt_f2(params.fm_amount), params.fm_amount, c_crimson_hi(), .FmAmount)
                         draw_param_row(mut v, "p_fmr", "FM Ratio", fmt_f1(params.fm_ratio), (params.fm_ratio - 0.5) / 5.5, c_amber(), .FmRatio)
                         draw_param_row(mut v, "p_fmf", "FM Fdbk", fmt_f2(params.fm_feedback), params.fm_feedback, c_crimson(), .FmFeedback)
+
+                        v.text("s_chip", "NES 2A03 / GB DMG CHIP ENGINE", sec_st)
+                        v.row("chip_r", ui.Box { gap: 4.0 }) { mut v =>
+                            draw_pill(mut v, "ch_m", requiem_core.synth_retro_chip_label(params.retro_chip_mode), params.retro_chip_mode > 0u8, c_emerald(), .ToggleSynth { which: .RetroChipModeCycle })
+                            if params.retro_chip_mode > 0u8 {
+                                draw_pill(mut v, "ch_d", requiem_core.synth_retro_duty_label(params.retro_chip_mode, params.retro_chip_duty), true, c_amber(), .ToggleSynth { which: .RetroChipDutyCycle })
+                            }
+                        }
+                        if params.retro_chip_mode > 0u8 {
+                            draw_param_row(mut v, "p_cvb", "Chip Vib", fmt_f2(params.retro_chip_sweep), std.f32.clamp(params.retro_chip_sweep, 0.0, 1.0), c_emerald(), .RetroChipVib)
+                        }
+
+                        v.text("s_mac", "4 TRACK MACROS (AUTOMATABLE)", sec_st)
+                        let m_lbls = ["M1 Cut", "M2 Drv", "M3 FM", "M4 Spc"]
+                        for ms in 0u8..4u8 {
+                            let mv = tr.macro_val(ms)
+                            v.row("smac_${ms}", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                                v.text("l", m_lbls[ms.to_u64()], dim_st)
+                                draw_h_slider(mut v, "s", 116.0, mv, c_amber()) { vn => .SetTrackMacro { slot: ms, norm: vn } }
+                                v.row("vb", ui.Box { w: .Fixed { pt: 36.0 }, justify: .End }) { mut v =>
+                                    v.text("v", fmt_f2(mv), v.style(ui.Style { color: .Some(c_text_sec()), font: f_micro_mono() }))
+                                }
+                            }
+                        }
 
                         v.text("s_arg", "ARGENT / DOOM FX QUICK MACROS", sec_st)
                         v.row("arg_m1", ui.Box { gap: 4.0 }) { mut v =>
@@ -1102,6 +1174,61 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                         }
                         draw_pill(mut v, "vst_browse", "Browse VST2 / VST3...", false, c_crimson(), .BrowseTrackVst)
                         draw_pill(mut v, "vst_kit", "Load .sfz / .prismkit...", false, c_emerald(), .LoadTrackKitDialog)
+
+                        // Native VST2/VST3 Parameter Discovery + 4 Automatable Macro Knobs (fixed-width safe inside 246pt Inspector!)
+                        let vp_cnt = s.vst_param_names.len()
+                        let clip_lbl = v.style(ui.Style { clip_children: true })
+                        v.text("vst_mac_h", "4 MACRO KNOBS (${vp_cnt} VST PARAMS)", sec_st)
+                        for ms in 0u8..4u8 {
+                            let pidx = tr.macro_param(ms)
+                            let mv = tr.macro_val(ms)
+                            let pnm = if pidx >= 0 && pidx.to_u64() < vp_cnt { s.vst_param_names[pidx.to_u64()].clone() } else { "" }
+                            let m_lbl = if pnm.is_empty() { "M${ms.to_u64() + 1u64} #${pidx}" } else { "M${ms.to_u64() + 1u64}: ${trunc_label(pnm, 16u64)}" }
+                            v.row("vm_t_${ms}", ui.Box { align: .Center, justify: .SpaceBetween, gap: 2.0 }) { mut v =>
+                                v.row("lbox", ui.Box { w: .Fixed { pt: 180.0 }, style: clip_lbl }) { mut v =>
+                                    v.text("l", m_lbl, dim_st)
+                                }
+                                if vp_cnt > 1u64 {
+                                    v.row("bs", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+                                        draw_pill(mut v, "vm_p_${ms}", "<", false, c_crimson(), .CycleTrackMacroParam { slot: ms, delta: -1 })
+                                        draw_pill(mut v, "vm_n_${ms}", ">", false, c_crimson(), .CycleTrackMacroParam { slot: ms, delta: 1 })
+                                    }
+                                }
+                            }
+                            v.row("vm_s_${ms}", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                                draw_h_slider(mut v, "sl", 184.0, mv, c_emerald()) { vn => .SetTrackMacro { slot: ms, norm: vn } }
+                                v.row("vb", ui.Box { w: .Fixed { pt: 36.0 }, justify: .End }) { mut v =>
+                                    v.text("v", fmt_f2(mv), v.style(ui.Style { color: .Some(c_text_sec()), font: f_micro_mono() }))
+                                }
+                            }
+                        }
+                        if vp_cnt > 0u64 {
+                            let auto_pnm = if tr.vst_auto_param >= 0 && tr.vst_auto_param.to_u64() < vp_cnt {
+                                s.vst_param_names[tr.vst_auto_param.to_u64()].clone()
+                            } else { "" }
+                            let ap_disp = if auto_pnm.is_empty() { "#${tr.vst_auto_param}" } else { trunc_label(auto_pnm, 16u64) }
+                            v.row("va_row", ui.Box { align: .Center, justify: .SpaceBetween, gap: 3.0 }) { mut v =>
+                                v.row("lbox", ui.Box { w: .Fixed { pt: 176.0 }, style: clip_lbl }) { mut v =>
+                                    v.text("l", "Auto: ${ap_disp}", dim_st)
+                                }
+                                v.row("bs", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+                                    draw_pill(mut v, "va_p", "<", false, c_amber(), .CycleVstAutoParam { delta: -1 })
+                                    draw_pill(mut v, "va_n", ">", false, c_amber(), .CycleVstAutoParam { delta: 1 })
+                                }
+                            }
+                            let show_n = std.num.min(vp_cnt, 6u64)
+                            for pi in 0..show_n {
+                                let p_i32 = pi.to_i32()
+                                let nm = s.vst_param_names[pi].clone()
+                                let pv: f32 = if pi < s.vst_param_vals.len() { s.vst_param_vals[pi] } else { 0.5 }
+                                v.row("vp_${pi}", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                                    v.row("lbox", ui.Box { w: .Fixed { pt: 136.0 }, style: clip_lbl }) { mut v =>
+                                        v.text("l", if nm.is_empty() { "Param #${pi}" } else { trunc_label(nm, 16u64) }, dim_st)
+                                    }
+                                    draw_h_slider(mut v, "s", 92.0, pv, c_amber()) { vn => .SetVstParamDirect { idx: p_i32, norm: vn } }
+                                }
+                            }
+                        }
                         if params.is_drum_kit {
                             v.text("vgr_sec", "DRUM KIT GROOVES (GM 36-53)", sec_st)
                             v.row("vgr_r1", ui.Box { gap: 4.0 }) { mut v =>
@@ -1187,6 +1314,34 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                                     draw_pill(mut v, "ac_sl_${ci}", "Slice->Kit", false, c_amber(), .SliceAudioClipToKit { clip_idx: ci })
                                     draw_pill(mut v, "ac_am_${ci}", "Audio->MIDI", false, c_emerald(), .TranscribeAudioClipToMidi { clip_idx: ci })
                                     draw_pill(mut v, "ac_dt_${ci}", "Drum Trig", false, c_crimson_hi(), .ExtractDrumTriggersToTrack { clip_idx: ci })
+                                }
+                                // Multi-Take Loop Stack & Swipe Comping Controls!
+                                v.row("tk_h_${ci}", ui.Box { align: .Center, justify: .SpaceBetween, gap: 3.0 }) { mut v =>
+                                    let tk_cnt: u64 = if tr.find_take_lane(ac.id) is .Some(tli) { tr.audio_take_lanes[tli].take_sample_idxs.len() } else { 1u64 }
+                                    v.text("tkl", "Takes (${tk_cnt})", dim_st)
+                                    draw_pill(mut v, "tk_add_${ci}", "+ Take (.wav)", false, c_emerald(), .AddAudioTakeFromWav { clip_id: ac.id })
+                                }
+                                if tr.find_take_lane(ac.id) is .Some(tli) {
+                                    let tl = tr.audio_take_lanes[tli]
+                                    if tl.take_sample_idxs.len() > 1u64 {
+                                        v.row("tk_sel_${ci}", ui.Box { gap: 3.0 }) { mut v =>
+                                            let vis_t = std.num.min(tl.take_sample_idxs.len(), 6u64)
+                                            for ti_k in 0..vis_t {
+                                                draw_pill(mut v, "tk_${ci}_${ti_k}", "T${ti_k + 1u64}", tl.active_take == ti_k, c_amber(), .SelectAudioTake { clip_id: ac.id, take_idx: ti_k })
+                                            }
+                                            if !tl.comp_regions.is_empty() {
+                                                draw_pill(mut v, "tk_cl_${ci}", "Clr", false, c_crimson(), .ClearAudioComp { clip_id: ac.id })
+                                            }
+                                        }
+                                        // 4-Quarter Swipe Comp Phrase Assigner (5ms cosine crossfade at seams!)
+                                        v.row("tk_cmp_${ci}", ui.Box { align: .Center, gap: 3.0 }) { mut v =>
+                                            v.text("cl", "Comp T${tl.active_take + 1u64}:", dim_st)
+                                            draw_pill(mut v, "cq1_${ci}", "Q1", false, c_emerald(), .SwipeCompAudioTake { clip_id: ac.id, f0: 0.0, f1: 0.25, take_idx: tl.active_take })
+                                            draw_pill(mut v, "cq2_${ci}", "Q2", false, c_emerald(), .SwipeCompAudioTake { clip_id: ac.id, f0: 0.25, f1: 0.50, take_idx: tl.active_take })
+                                            draw_pill(mut v, "cq3_${ci}", "Q3", false, c_emerald(), .SwipeCompAudioTake { clip_id: ac.id, f0: 0.50, f1: 0.75, take_idx: tl.active_take })
+                                            draw_pill(mut v, "cq4_${ci}", "Q4", false, c_emerald(), .SwipeCompAudioTake { clip_id: ac.id, f0: 0.75, f1: 1.0, take_idx: tl.active_take })
+                                        }
+                                    }
                                 }
                                 v.row("ac_g_${ci}", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
                                     v.text("l", "Gain", dim_st)
@@ -1899,10 +2054,17 @@ pub fn draw_synth_rack_overlay(s: DawState, mut v: ui.View<Msg>) {
                                 draw_pill(mut v, "rkp_${i}", presets[i].preset_name, params.preset_name == presets[i].preset_name, c_crimson(), .ApplySynthPreset { preset_idx: i })
                             }
                         }
-                        v.text("h3", "HARDWARE CHIPTUNE ARPEGGIATOR & SEGA GENESIS 4-OP FM PRESETS", sec_st)
+                        v.text("h3", "HARDWARE CHIPTUNE ARPEGGIATOR, YM2612 FM & NES/GB CHIP PRESETS", sec_st)
                         v.row("pr_c5", ui.Box { gap: 5.0 }) { mut v =>
-                            for i in 34..presets.len() {
+                            for i in 34..std.num.min(presets.len(), 39u64) {
                                 draw_pill(mut v, "rkp_${i}", presets[i].preset_name, params.preset_name == presets[i].preset_name, if i >= 37u64 { c_emerald() } else { c_amber() }, .ApplySynthPreset { preset_idx: i })
+                            }
+                        }
+                        if presets.len() > 39u64 {
+                            v.row("pr_c6", ui.Box { gap: 5.0 }) { mut v =>
+                                for i in 39..presets.len() {
+                                    draw_pill(mut v, "rkp_${i}", presets[i].preset_name, params.preset_name == presets[i].preset_name, c_crimson_hi(), .ApplySynthPreset { preset_idx: i })
+                                }
                             }
                         }
                     }
@@ -2068,6 +2230,23 @@ pub fn draw_note_props_overlay(s: DawState, mut v: ui.View<Msg>) {
             v.row("np_art_r", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
                 v.text("l", "Articulation", lbl_st)
                 draw_pill(mut v, "np_art", requiem_core.note_articulation_label(note.articulation), note.articulation > 0u8, c_amber(), .CyclePropsArticulation)
+            }
+            // Note Probability (5%..100%)
+            v.row("np_prob", ui.Box { align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
+                v.text("l", "Probability", lbl_st)
+                v.row("r", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    draw_h_slider(mut v, "sl", 132.0, (note.probability - 0.05) / 0.95, c_emerald()) { vn => Msg.SetPropsProbability { norm: vn } }
+                    v.text("v", "${(note.probability * 100.0).to_u64()}%", val_st)
+                }
+            }
+            // Note Ratchet / Stutter Roll (1x..8x)
+            v.row("np_rat", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("l", "Ratchet / Roll", lbl_st)
+                v.row("r", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    draw_pill(mut v, "rt_m", "-", false, c_crimson(), .StepPropsRatchet { delta: -1 })
+                    v.text("v", "${note.ratchet}x", val_st)
+                    draw_pill(mut v, "rt_p", "+", false, c_crimson(), .StepPropsRatchet { delta: 1 })
+                }
             }
 
             v.row("np_foot", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>

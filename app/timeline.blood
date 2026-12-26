@@ -47,6 +47,7 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
                 draw_pill(mut v, "pl_uniq", "Unique", s.selected_clip_id.is_some(), c_amber(), .MakeClipUnique)
                 draw_pill(mut v, "pl_splt", "Split", false, c_crimson(), .SplitSelectedClip)
                 draw_pill(mut v, "pl_dupc", "Dup", false, c_emerald(), .DuplicateSelectedClip)
+                draw_pill(mut v, "pl_glue", "Glue", s.pl_selected_clips.len() > 1u64, c_amber(), .ConsolidateSelectedClips)
             }
             v.row("pl_hdr_r", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
                 draw_pill(mut v, "pl_sec", "+Sec", !s.core.project.section_markers.is_empty(), c_emerald(), .AddSectionMarker)
@@ -148,6 +149,11 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
                     let vis_x = std.f32.max(cx, 0.0)
                     let vis_w = std.f32.min(cx + cw, view_w) - vis_x
                     let is_sel_clip = if s.selected_clip_id is .Some(sc) { sc == cl.id } else { false }
+                    if !is_sel_clip {
+                        for sc in s.pl_selected_clips {
+                            if sc.0 == ti && sc.1 == cl.id { is_sel_clip = true; break }
+                        }
+                    }
                     let _ = v.paint_rect(ui.PaintRect {
                         at: ui.Rect { x: vis_x, y: ly + 2.0, w: vis_w, h: lane_h - 4.0 },
                         fill: clip_fill,
@@ -205,6 +211,11 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
                     let vis_x = std.f32.max(cx, 0.0)
                     let vis_w = std.f32.min(cx + cw, view_w) - vis_x
                     let is_sel_ac = s.selected_clip_id is .Some(sc) && sc == ac.id
+                    if !is_sel_ac {
+                        for sc in s.pl_selected_clips {
+                            if sc.0 == ti && sc.1 == ac.id { is_sel_ac = true; break }
+                        }
+                    }
                     let _ = v.paint_rect(ui.PaintRect {
                         at: ui.Rect { x: vis_x, y: ly + 2.0, w: vis_w, h: lane_h - 4.0 },
                         fill: ui.Color.srgb(24u8, 66u8, 58u8, if tr.mute { 0.35 } else if is_sel_ac { 0.96 } else { 0.85 }),
@@ -225,6 +236,27 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
                             fill: ui.Color.srgb(96u8, 232u8, 178u8, 0.85),
                         })
                     }
+                    // Comp-region seam markers when Multi-Take Swipe Comping is active!
+                    let take_badge = ""
+                    if tr.find_take_lane(ac.id) is .Some(tli) {
+                        let tl = tr.audio_take_lanes[tli]
+                        if tl.take_sample_idxs.len() > 1u64 {
+                            take_badge = if !tl.comp_regions.is_empty() {
+                                " [COMP:${tl.take_sample_idxs.len()}T]"
+                            } else {
+                                " [T${tl.active_take + 1u64}/${tl.take_sample_idxs.len()}]"
+                            }
+                            for cr in tl.comp_regions {
+                                let sx_c = cx + cr.start_frac * cw
+                                if sx_c > vis_x + 2.0 && sx_c < vis_x + vis_w - 2.0 {
+                                    let _ = v.paint_rect(ui.PaintRect {
+                                        at: ui.Rect { x: sx_c, y: ly + 2.0, w: 1.5, h: lane_h - 4.0 },
+                                        fill: c_amber(),
+                                    })
+                                }
+                            }
+                        }
+                    }
                     // Visual right-edge trim handle on selected AudioClip (only when true right edge is visible on screen!)
                     if is_sel_ac && vis_w >= 14.0 && (cx + cw) <= view_w + 1.0 {
                         let _ = v.paint_rect(ui.PaintRect {
@@ -242,11 +274,28 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
                         let sy_tag = if ac.source_bpm > 20.0 { " [SYNC]" } else { "" }
                         let wp_tag = if ac.stretch_mode { " [WARP]" } else { "" }
                         let pt_tag = if std.f32.abs(ac.pitch_semitones) > 0.05 { " [${fmt_f1(ac.pitch_semitones)}st]" } else { "" }
-                        let _ = v.paint_text("${aname}${rev_tag}${lp_tag}${sy_tag}${wp_tag}${pt_tag}", ui.PaintText {
+                        let _ = v.paint_text("${aname}${take_badge}${rev_tag}${lp_tag}${sy_tag}${wp_tag}${pt_tag}", ui.PaintText {
                             at: ui.Rect { x: vis_x + 5.0, y: ly + 4.0, w: vis_w - 10.0, h: 13.0 },
                             color: c_text_pri(),
                             font: f_micro(),
                         })
+                    }
+                }
+
+                // Inline Playlist Automation Clip curve overlay when pinned on this track!
+                if tr.show_auto_in_playlist && tr.auto_lane.enabled {
+                    let a_segs: u64 = 72u64
+                    let a_step = view_w / a_segs.to_f32()
+                    for si in 0..a_segs {
+                        let sx = si.to_f32() * a_step
+                        let b = std.f64.max(((sx + scroll) / std.f32.max(zoom, 1.0)).to_f64(), 0.0)
+                        if tr.auto_lane.eval(b) is .Some(av) {
+                            let sy = ly + (1.0 - av) * (lane_h - 4.0) + 2.0
+                            let _ = v.paint_rect(ui.PaintRect {
+                                at: ui.Rect { x: sx, y: sy, w: a_step + 0.5, h: 1.8 },
+                                fill: c_amber(),
+                            })
+                        }
                     }
                 }
             }
@@ -391,7 +440,7 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
                                     }
                                 }
                             }
-                            .Send(.PlaylistClick { track_idx: ti, beat, right_click: button == .Right, trim_right: trim_r })
+                            .Send(.PlaylistClick { track_idx: ti, beat, right_click: button == .Right, trim_right: trim_r, shift: ev.mods.shift })
                         }
                     }
                     .Up { .. } => .Send(.PlaylistDragEnd)
@@ -425,15 +474,31 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
         v.col("auto_panel", ui.Box { w: .Fill, h: .Fixed { pt: auto_h + 24.0 }, style: ab_st }) { mut v =>
             let ah_st = v.style(ui.Style { bg: .Some(c_panel()), pad: ui.Insets { left: 10.0, top: 2.0, right: 10.0, bottom: 2.0 } })
             v.row("auto_hdr", ui.Box { h: .Fixed { pt: 24.0 }, align: .Center, justify: .SpaceBetween, style: ah_st }) { mut v =>
-                v.row("ah_l", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                v.row("ah_l", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
                     let active_cnt = tr.active_auto_lane_count()
-                    let cnt_tag = if active_cnt > 1u64 { "  [${active_cnt} lanes active]" } else { "" }
-                    v.text("ah_t", "AUTOMATION  -  ${tr.name}${cnt_tag}", hdr_st)
+                    let cnt_tag = if active_cnt > 1u64 { " [${active_cnt}]" } else { "" }
+                    v.text("ah_t", "AUTO - ${tr.name}${cnt_tag}", hdr_st)
                     draw_pill(mut v, "au_en", if lane.enabled { "ON" } else { "OFF" }, lane.enabled, c_emerald(), .ToggleTrackAuto)
                     draw_pill(mut v, "au_tgt", lane.target.label(), false, c_crimson(), .CycleAutoTarget)
+                    let is_step = !lane.points.is_empty() && lane.points[0u64].step_hold
+                    let cur_crv: f32 = if !lane.points.is_empty() { lane.points[0u64].curve } else { 0.0 }
+                    draw_pill(mut v, "au_stp", if is_step { "Step:ON" } else { "Step" }, is_step, c_amber(), .ToggleAutoStepHold)
+                    draw_pill(mut v, "au_cm", "Crv-", cur_crv < -0.05, c_crimson(), .AdjustAutoCurve { delta: -0.25 })
+                    draw_pill(mut v, "au_cp", "Crv+", cur_crv > 0.05, c_crimson(), .AdjustAutoCurve { delta: 0.25 })
+                    let lfo_lbl = if lane.lfo_rate > 0.005 { "LFO:${fmt_f2(lane.lfo_rate)}" } else { "LFO:OFF" }
+                    draw_pill(mut v, "au_lfo", lfo_lbl, lane.lfo_rate > 0.005, c_emerald(), .CycleAutoLfoRate)
+                    if lane.lfo_rate > 0.005 {
+                        draw_pill(mut v, "au_sh", requiem_core.auto_lfo_shape_label(lane.lfo_shape), true, c_amber(), .CycleAutoLfoShape)
+                        draw_h_slider(mut v, "au_dp", 52.0, lane.lfo_depth, c_emerald()) { vn => .SetAutoLfoDepth { norm: vn } }
+                    }
+                    draw_pill(mut v, "au_sl", "<<", false, c_crimson(), .ShiftAutoClip { delta_beats: -4.0 })
+                    draw_pill(mut v, "au_sr", ">>", false, c_crimson(), .ShiftAutoClip { delta_beats: 4.0 })
+                    draw_pill(mut v, "au_pin", "Pin", tr.show_auto_in_playlist, c_amber(), .TogglePlaylistAutoClip)
                     draw_pill(mut v, "au_clr", "Clear", false, c_crimson(), .ClearAutoLane)
                 }
-                v.text("ah_hint", "Multi-lane: Cycle target keeps curves | REC records live MIDI CC/Bend", dim_st)
+                if lane.lfo_rate <= 0.005 {
+                    v.text("ah_hint", "Curve/Step/LFO | << >> shift", dim_st)
+                }
             }
             let as_st = v.style(ui.Style { bg: .Some(c_well()), clip_children: true })
             v.row("auto_surf", ui.Box { w: .Fill, h: .Fixed { pt: auto_h }, style: as_st }) { mut v =>
@@ -442,9 +507,9 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
                 let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: auto_h * 0.25, w: view_w, h: 1.0 }, fill: ui.Color.srgb(24u8, 27u8, 36u8, 1.0) })
                 let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: auto_h * 0.75, w: view_w, h: 1.0 }, fill: ui.Color.srgb(24u8, 27u8, 36u8, 1.0) })
 
-                // Draw sampled automation curve fill & top stroke + control nodes
-                if lane.enabled && !lane.points.is_empty() {
-                    let segs: u64 = 120u64
+                // Draw sampled automation curve (Bezier tension + Step/Hold + live LFO ripples!) + control nodes
+                if lane.enabled && (!lane.points.is_empty() || (lane.lfo_rate > 0.005 && lane.lfo_depth > 0.005)) {
+                    let segs: u64 = 160u64
                     let step_px = view_w / segs.to_f32()
                     for si in 0..segs {
                         let sx = si.to_f32() * step_px
@@ -569,6 +634,53 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                 draw_pill(mut v, "pr_slock", "Lock", s.snap_to_scale, c_emerald(), .ToggleSnapToScale)
             }
             v.row("pr_tb_r", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                // Live Chord Detector Badge (from selected notes or notes sounding at playhead!)
+                let chord_ps: Vec<u8> = []
+                if !is_drum_kit {
+                    if s.active_pattern_index() is .Some(pix) {
+                        if s.selected_notes.len() >= 2u64 {
+                            for n in s.core.project.patterns[pix].notes {
+                                if !n.slide && s.selected_notes.contains(n.id) { chord_ps.push(n.pitch) }
+                            }
+                        } else {
+                            let pb = s.core.playhead_beat
+                            let pat_len = std.f64.max(s.core.project.patterns[pix].length_beats, 0.25)
+                            let local_opt: Option<f64> = if s.core.pattern_mode {
+                                .Some(pb - std.f64.floor(pb / pat_len) * pat_len)
+                            } else if s.selected_track < s.core.project.tracks.len() {
+                                let pid_cur = s.core.project.patterns[pix].id
+                                let found_lb: Option<f64> = .None
+                                for cl in s.core.project.tracks[s.selected_track].clips {
+                                    if cl.pattern_id == pid_cur && pb >= cl.start_beat - 0.01 && pb < cl.start_beat + cl.length_beats {
+                                        let rel_c = std.f64.max(pb - cl.start_beat, 0.0)
+                                        found_lb = .Some(rel_c - std.f64.floor(rel_c / pat_len) * pat_len)
+                                        break
+                                    }
+                                }
+                                found_lb
+                            } else { .None }
+                            if local_opt is .Some(local_b) {
+                                for n in s.core.project.patterns[pix].notes {
+                                    if !n.slide && local_b >= n.start_beat - 0.01 && local_b < n.start_beat + n.duration_beats {
+                                        chord_ps.push(n.pitch)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let chord_lbl = if !chord_ps.is_empty() { requiem_core.detect_chord_name(chord_ps.view_of()) } else { "" }
+                let chd_st = v.style(ui.Style {
+                    bg: .Some(c_well()),
+                    border: .Some(if chord_lbl.is_empty() { c_border() } else { c_emerald() }),
+                    border_w: 1.0,
+                    radius: 4.0,
+                    pad: ui.Insets { left: 6.0, top: 2.0, right: 6.0, bottom: 2.0 },
+                })
+                let chd_txt = v.style(ui.Style { color: .Some(if chord_lbl.is_empty() { c_text_dim() } else { c_emerald() }), font: f_micro_mono() })
+                v.row("pr_chord_box", ui.Box { w: .Fixed { pt: 96.0 }, align: .Center, justify: .Center, style: chd_st }) { mut v =>
+                    v.text("chd_v", if chord_lbl.is_empty() { "Chord: --" } else { chord_lbl }, chd_txt)
+                }
                 draw_pill(mut v, "pr_zout", "-", false, c_crimson(), .PrZoomX { factor: 0.80 })
                 draw_pill(mut v, "pr_zin", "+", false, c_crimson(), .PrZoomX { factor: 1.25 })
             }
@@ -901,12 +1013,13 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                             continue
                         }
                         let is_sel = s.selected_notes.contains(n.id)
+                        let base_alpha = if n.probability < 0.99 { 0.45 + n.probability * 0.48 } else { 0.92 }
                         let n_fill = if is_sel {
                             c_crimson_hi()
                         } else if n.slide {
                             ui.Color.srgb(242u8, 178u8, 72u8, 0.94)
                         } else {
-                            note_fill
+                            rgb_color(active_col, base_alpha)
                         }
                         let n_border = if is_sel {
                             note_sel_border
@@ -925,9 +1038,21 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                             at: ui.Rect { x: nx, y: ny + 1.0, w: nw, h: row_h - 2.0 },
                             fill: n_fill,
                             radius: 2.5,
-                            border_w: if is_sel || n.slide || n.articulation != 0u8 { 1.5 } else { 1.0 },
+                            border_w: if is_sel || n.slide || n.articulation != 0u8 || n.ratchet > 1u8 { 1.5 } else { 1.0 },
                             border_color: n_border,
                         })
+                        if n.ratchet > 1u8 && nw >= 12.0 {
+                            // Subtle vertical ratchet subdivision ticks inside stutter/roll notes!
+                            let r_cnt = std.num.clamp(n.ratchet.to_u64(), 2u64, 8u64)
+                            let r_dx = nw / r_cnt.to_f32()
+                            for ri in 1..r_cnt {
+                                let rx = nx + ri.to_f32() * r_dx
+                                let _ = v.paint_rect(ui.PaintRect {
+                                    at: ui.Rect { x: rx, y: ny + 2.0, w: 1.0, h: row_h - 4.0 },
+                                    fill: ui.Color.srgb(12u8, 14u8, 20u8, 0.72),
+                                })
+                            }
+                        }
                         if n.slide {
                             // FL-Studio-style Slide Note corner ramp badge on right edge!
                             let bx = nx + nw - 9.0
@@ -948,7 +1073,9 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                                 3u8 => " H"
                                 _ => ""
                             }
-                            let lbl = if n.slide { "${base_lbl} /" } else { "${base_lbl}${art_tag}" }
+                            let rat_tag = if n.ratchet > 1u8 { " x${n.ratchet}" } else { "" }
+                            let prob_tag = if n.probability < 0.99 { " ${(n.probability * 100.0).to_u64()}%" } else { "" }
+                            let lbl = if n.slide { "${base_lbl} /" } else { "${base_lbl}${art_tag}${rat_tag}${prob_tag}" }
                             let _ = v.paint_text(lbl, ui.PaintText {
                                 at: ui.Rect { x: nx + 3.0, y: ny + 1.5, w: nw - 10.0, h: row_h - 2.0 },
                                 color: ui.Color.srgb(14u8, 16u8, 22u8, 1.0),
