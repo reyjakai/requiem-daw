@@ -294,3 +294,39 @@ test "section markers, playlist clip split, and vst fx insert round-trip cleanly
     assert(dec.tracks[0u64].vst_fx_name == "TestFX.vst3")
     assert(dec.tracks[0u64].vst_fx_path is .Some(_))
 }
+
+test "8-bit and 16-bit retro suites and cyberspace retro edition load cleanly" {
+    provide { std.sys.Host } {
+        let kits_8 = [
+            "assets/suites/8bit/8bit_nes_pulse12.prismkit",
+            "assets/suites/8bit/8bit_nes_pulse25.prismkit",
+            "assets/suites/8bit/8bit_nes_square50.prismkit",
+            "assets/suites/8bit/8bit_nes_triangle_bass.prismkit",
+            "assets/suites/8bit/8bit_gb_wavetable.prismkit",
+            "assets/suites/8bit/8bit_drum_sfx_kit.prismkit",
+        ]
+        for kp in kits_8 {
+            let ko: Option<RequiemKit> = try load_kit_file(kp)
+            assert(ko is .Some(k) && !k.name.is_empty() && k.regions.len() >= 4u64 && k.left.len() > 1000u64)
+        }
+        let kits_16 = [
+            "assets/suites/16bit/16bit_ym2612_fm_lead.prismkit",
+            "assets/suites/16bit/16bit_ym2612_slap_bass.prismkit",
+            "assets/suites/16bit/16bit_ym2612_brass.prismkit",
+            "assets/suites/16bit/16bit_ym2612_organ.prismkit",
+            "assets/suites/16bit/16bit_snes_strings.prismkit",
+            "assets/suites/16bit/16bit_snes_choir.prismkit",
+            "assets/suites/16bit/16bit_arcade_drum_kit.prismkit",
+        ]
+        for kp in kits_16 {
+            let ko: Option<RequiemKit> = try load_kit_file(kp)
+            assert(ko is .Some(k) && !k.name.is_empty() && k.regions.len() >= 4u64 && k.left.len() > 1000u64)
+        }
+        let txt = std.sys.Fs.read_text("assets/cyberspace_retro_suite.requiem.json") catch { _ => "" }
+        assert(txt.len() > 1000u64)
+        let proj = decode_project_json(txt) catch { _ => Project.new_empty() }
+        assert(proj.name == "Cyberspace (8-Bit & 16-Bit Suite)")
+        assert(proj.tracks.len() == 6u64)
+        assert(proj.section_markers.len() == 4u64)
+    }
+}

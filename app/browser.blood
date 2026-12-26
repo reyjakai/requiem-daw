@@ -17,7 +17,10 @@ priv fn filter_match(text: str, query: str) -> bool {
     ls.contains(qs)
 }
 
-/// FL-Studio-inspired Left Browser Sidebar (Example Songs, 20 Metal/VGM Drums & SFX, 14 Synth Presets, Portable Kits, FL Projects).
+/// FL-Studio-inspired Left Browser Sidebar:
+/// - Example Songs & FL Projects require DOUBLE-CLICK or RIGHT-CLICK -> Load (never accidental single-click switch!)
+/// - Bundled 8-Bit Chiptune Suite (NES/GB) & 16-Bit Console Suite (Genesis YM2612 / SNES)
+/// - Dedicated Right-Click Context Action Bar pinned at bottom of Browser
 pub fn draw_browser(s: DawState, mut v: ui.View<Msg>) {
     let panel_st = v.style(ui.Style {
         bg: .Some(c_base()),
@@ -45,6 +48,16 @@ pub fn draw_browser(s: DawState, mut v: ui.View<Msg>) {
         pad: ui.Insets { left: 8.0, top: 3.5, right: 6.0, bottom: 3.5 },
         radius: 3.0,
     })
+    let sel_item_st = v.style(ui.Style {
+        bg: .Some(c_card_sel()),
+        hover_bg: .Some(c_crimson_bg()),
+        border: .Some(c_crimson()),
+        border_w: 1.0,
+        color: .Some(c_text_pri()),
+        font: f_small(),
+        pad: ui.Insets { left: 8.0, top: 3.5, right: 6.0, bottom: 3.5 },
+        radius: 3.0,
+    })
     let add_st = v.style(ui.Style {
         bg: .Some(c_panel()),
         hover_bg: .Some(c_crimson_bg()),
@@ -65,6 +78,7 @@ pub fn draw_browser(s: DawState, mut v: ui.View<Msg>) {
         font: f_small(),
         pad: ui.Insets { left: 7.0, top: 4.0, right: 7.0, bottom: 4.0 },
     })
+    let hint_st = v.style(ui.Style { color: .Some(c_text_dim()), font: f_micro() })
 
     v.col("browser", ui.Box { w: .Fixed { pt: 224.0 }, h: .Fill, gap: 6.0, style: panel_st }) { mut v =>
         v.row("br_top", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
@@ -79,52 +93,91 @@ pub fn draw_browser(s: DawState, mut v: ui.View<Msg>) {
         }
 
         v.scroll("br_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
-            // 1. Example Songs (right-click or '...' for Load menu)
-            let ex_lbl = if s.sec_examples { "v  Example Songs (3)" } else { ">  Example Songs (3)" }
+            // 1. Example Songs (Double-Click or Right-Click -> Load; single click only selects!)
+            let ex_lbl = if s.sec_examples { "v  Example Songs (4)" } else { ">  Example Songs (4)" }
             v.button_styled("sec_ex", ex_lbl, sec_st, .ToggleBrowserSec { sec: 0u8 })
             if s.sec_examples {
-                if filter_match("Crimson Citadel Boss (180 BPM)", s.browser_filter) {
-                    let already_hov = if s.hovered_browser is .Some(hb) { hb.kind == 3u8 } else { false }
-                    v.row("ex_boss_r", ui.Box { align: .Center, justify: .SpaceBetween, gap: 3.0 }) { mut v =>
-                        v.button_box("ex_boss", "Crimson Citadel", .Fill, .Hug, item_st, .LoadBossMetal)
-                        v.button_styled("ex_boss_m", "...", add_st, .OpenBrowserCtx { kind: 3u8, name: "Crimson Citadel Boss (180 BPM)", path: "" })
-                    }
-                    v.on_input { move ev =>
-                        match ev.kind {
-                            .Move if !already_hov => .Send(.HoverBrowserItem { kind: 3u8, name: "Crimson Citadel Boss (180 BPM)", path: "" })
-                            _ => .Pass
+                v.text("ex_hint", "Dbl-click or R-click -> Load", hint_st)
+                let ex_items: [(u8, str, str)] = [
+                    (3u8, "Crimson Citadel", "Crimson Citadel Boss (180 BPM)"),
+                    (0u8, "Cyberspace (DP3Softworks)", "Cyberspace (DP3Softworks)"),
+                    (5u8, "Cyberspace (8/16-Bit Suite)", "Cyberspace (8-Bit & 16-Bit Suite)"),
+                    (1u8, "Nocturne Starter Beat", "Nocturne Starter Beat"),
+                ]
+                for ei in 0..ex_items.len() {
+                    let ekind = ex_items[ei].0
+                    let elbl = ex_items[ei].1
+                    let efull = ex_items[ei].2
+                    if filter_match(efull, s.browser_filter) {
+                        let ekey = "${ekind}:${efull}:"
+                        let is_sel = s.selected_browser_key == ekey
+                        let already_hov = if s.hovered_browser is .Some(hb) { hb.kind == ekind && hb.name == efull } else { false }
+                        v.row("ex_r_${ei}", ui.Box { align: .Center, justify: .SpaceBetween, gap: 3.0 }) { mut v =>
+                            v.button_box("ex_b_${ei}", elbl, .Fill, .Hug, if is_sel { sel_item_st } else { item_st }, .BrowserClickSong { kind: ekind, name: efull.clone(), path: "" })
+                            v.button_styled("ex_m_${ei}", "...", add_st, .OpenBrowserCtx { kind: ekind, name: efull.clone(), path: "" })
                         }
-                    }
-                }
-                if filter_match("Cyberspace (DP3Softworks)", s.browser_filter) {
-                    let already_hov = if s.hovered_browser is .Some(hb) { hb.kind == 0u8 } else { false }
-                    v.row("ex_cyber_r", ui.Box { align: .Center, justify: .SpaceBetween, gap: 3.0 }) { mut v =>
-                        v.button_box("ex_cyber", "Cyberspace (DP3Softworks)", .Fill, .Hug, item_st, .LoadCyberspace)
-                        v.button_styled("ex_cyber_m", "...", add_st, .OpenBrowserCtx { kind: 0u8, name: "Cyberspace (DP3Softworks)", path: "" })
-                    }
-                    v.on_input { move ev =>
-                        match ev.kind {
-                            .Move if !already_hov => .Send(.HoverBrowserItem { kind: 0u8, name: "Cyberspace (DP3Softworks)", path: "" })
-                            _ => .Pass
-                        }
-                    }
-                }
-                if filter_match("Nocturne Starter Beat", s.browser_filter) {
-                    let already_hov = if s.hovered_browser is .Some(hb) { hb.kind == 1u8 } else { false }
-                    v.row("ex_noct_r", ui.Box { align: .Center, justify: .SpaceBetween, gap: 3.0 }) { mut v =>
-                        v.button_box("ex_noct", "Nocturne Starter Beat", .Fill, .Hug, item_st, .LoadStarterBeat)
-                        v.button_styled("ex_noct_m", "...", add_st, .OpenBrowserCtx { kind: 1u8, name: "Nocturne Starter Beat", path: "" })
-                    }
-                    v.on_input { move ev =>
-                        match ev.kind {
-                            .Move if !already_hov => .Send(.HoverBrowserItem { kind: 1u8, name: "Nocturne Starter Beat", path: "" })
-                            _ => .Pass
+                        v.on_input { move ev =>
+                            match ev.kind {
+                                .Down { button: .Right, .. } => .Send(.OpenBrowserCtx { kind: ekind, name: efull.clone(), path: "" })
+                                .Move if !already_hov => .Send(.HoverBrowserItem { kind: ekind, name: efull.clone(), path: "" })
+                                _ => .Pass
+                            }
                         }
                     }
                 }
             }
 
-            // 1b. User Custom Data Sources (+ Folder)
+            // 1b. Bundled 8-Bit Chiptune Suite (NES 2A03 + Game Boy DMG)
+            if !s.suite_8bit.is_empty() {
+                let s8_lbl = if s.sec_8bit { "v  8-Bit Suite (${s.suite_8bit.len()})" } else { ">  8-Bit Suite (${s.suite_8bit.len()})" }
+                v.button_styled("sec_8b", s8_lbl, sec_st, .ToggleBrowserSec { sec: 7u8 })
+                if s.sec_8bit {
+                    for si in 0..s.suite_8bit.len() {
+                        let item = s.suite_8bit[si]
+                        if filter_match(item.name, s.browser_filter) {
+                            let already_hov = if s.hovered_browser is .Some(hb) { hb.path == item.path } else { false }
+                            v.row_ix(900u64 + si, ui.Box { align: .Center, justify: .SpaceBetween, gap: 3.0 }) { mut v =>
+                                v.button_box("s8_use", item.name, .Fill, .Hug, item_st, .LoadKitPath { path: item.path.clone() })
+                                v.button_styled("s8_add", "+", add_st, .AddKitTrackPath { path: item.path.clone() })
+                            }
+                            v.on_input { move ev =>
+                                match ev.kind {
+                                    .Down { button: .Right, .. } => .Send(.OpenBrowserCtx { kind: 4u8, name: item.name.clone(), path: item.path.clone() })
+                                    .Move if !already_hov => .Send(.HoverBrowserItem { kind: 4u8, name: item.name.clone(), path: item.path.clone() })
+                                    _ => .Pass
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 1c. Bundled 16-Bit Console Suite (Sega Genesis YM2612 + SNES S-DSP)
+            if !s.suite_16bit.is_empty() {
+                let s16_lbl = if s.sec_16bit { "v  16-Bit Suite (${s.suite_16bit.len()})" } else { ">  16-Bit Suite (${s.suite_16bit.len()})" }
+                v.button_styled("sec_16b", s16_lbl, sec_st, .ToggleBrowserSec { sec: 8u8 })
+                if s.sec_16bit {
+                    for si in 0..s.suite_16bit.len() {
+                        let item = s.suite_16bit[si]
+                        if filter_match(item.name, s.browser_filter) {
+                            let already_hov = if s.hovered_browser is .Some(hb) { hb.path == item.path } else { false }
+                            v.row_ix(950u64 + si, ui.Box { align: .Center, justify: .SpaceBetween, gap: 3.0 }) { mut v =>
+                                v.button_box("s16_use", item.name, .Fill, .Hug, item_st, .LoadKitPath { path: item.path.clone() })
+                                v.button_styled("s16_add", "+", add_st, .AddKitTrackPath { path: item.path.clone() })
+                            }
+                            v.on_input { move ev =>
+                                match ev.kind {
+                                    .Down { button: .Right, .. } => .Send(.OpenBrowserCtx { kind: 4u8, name: item.name.clone(), path: item.path.clone() })
+                                    .Move if !already_hov => .Send(.HoverBrowserItem { kind: 4u8, name: item.name.clone(), path: item.path.clone() })
+                                    _ => .Pass
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 1d. User Custom Data Sources (+ Folder)
             if !s.custom_folders.is_empty() {
                 let cs_lbl = if s.sec_custom { "v  Custom Folders (${s.custom_files.len()})" } else { ">  Custom Folders (${s.custom_files.len()})" }
                 v.button_styled("sec_cs", cs_lbl, sec_st, .ToggleBrowserSec { sec: 6u8 })
@@ -142,7 +195,8 @@ pub fn draw_browser(s: DawState, mut v: ui.View<Msg>) {
                         if filter_match(cf.name, s.browser_filter) {
                             let is_wav = cf.name.ends_with(".wav") || cf.name.ends_with(".WAV")
                             let is_fst = cf.name.ends_with(".fst") || cf.name.ends_with(".FST")
-                            let is_kit = cf.name.ends_with(".prismkit") || cf.name.ends_with(".requiemkit")
+                            let is_kit = cf.name.ends_with(".prismkit") || cf.name.ends_with(".requiemkit") || cf.name.ends_with(".sfz") || cf.name.ends_with(".SFZ")
+                            let already_hov = if s.hovered_browser is .Some(hb) { hb.path == cf.path } else { false }
                             v.row_ix(800u64 + ci, ui.Box { align: .Center, justify: .SpaceBetween, gap: 3.0 }) { mut v =>
                                 if is_wav {
                                     v.button_box("cf_w", cf.name, .Fill, .Hug, item_st, .PreviewWavPath { path: cf.path.clone() })
@@ -153,8 +207,22 @@ pub fn draw_browser(s: DawState, mut v: ui.View<Msg>) {
                                     v.button_styled("cf_fa", "+", add_st, .AddHarmorFstTrack { path: cf.path.clone() })
                                 } else if is_kit {
                                     v.button_box("cf_k", cf.name, .Fill, .Hug, item_st, .LoadKitPath { path: cf.path.clone() })
+                                    v.button_styled("cf_ka", "+", add_st, .AddKitTrackPath { path: cf.path.clone() })
                                 } else {
-                                    v.button_box("cf_p", cf.name, .Fill, .Hug, item_st, .LoadBrowserFlp { path: cf.path.clone() })
+                                    let ckey = "2:${cf.name}:${cf.path}"
+                                    let is_sel = s.selected_browser_key == ckey
+                                    v.button_box("cf_p", cf.name, .Fill, .Hug, if is_sel { sel_item_st } else { item_st }, .BrowserClickSong { kind: 2u8, name: cf.name.clone(), path: cf.path.clone() })
+                                    v.button_styled("cf_pm", "...", add_st, .OpenBrowserCtx { kind: 2u8, name: cf.name.clone(), path: cf.path.clone() })
+                                }
+                            }
+                            if !is_wav && !is_fst {
+                                let ckind: u8 = if is_kit { 4u8 } else { 2u8 }
+                                v.on_input { move ev =>
+                                    match ev.kind {
+                                        .Down { button: .Right, .. } => .Send(.OpenBrowserCtx { kind: ckind, name: cf.name.clone(), path: cf.path.clone() })
+                                        .Move if !already_hov => .Send(.HoverBrowserItem { kind: ckind, name: cf.name.clone(), path: cf.path.clone() })
+                                        _ => .Pass
+                                    }
                                 }
                             }
                         }
@@ -199,7 +267,7 @@ pub fn draw_browser(s: DawState, mut v: ui.View<Msg>) {
                 }
             }
 
-            // 3. Synth Presets (16 Metal & VGM factory + user saved)
+            // 4. Synth Presets (16 Metal & VGM factory + user saved)
             let presets = requiem_core.SynthParams.presets()
             let pr_cnt = presets.len() + s.user_presets.len()
             let pr_lbl = if s.sec_presets { "v  Synth Presets (${pr_cnt})" } else { ">  Synth Presets (${pr_cnt})" }
@@ -224,9 +292,9 @@ pub fn draw_browser(s: DawState, mut v: ui.View<Msg>) {
                 }
             }
 
-            // 5. Captured Portable Kits (.prismkit)
+            // 5. Captured Portable Kits & Installed SFZ Packs
             if !s.portable_kits.is_empty() {
-                let kt_lbl = if s.sec_kits { "v  Captured Kits (${s.portable_kits.len()})" } else { ">  Captured Kits (${s.portable_kits.len()})" }
+                let kt_lbl = if s.sec_kits { "v  Kits & SFZ Packs (${s.portable_kits.len()})" } else { ">  Kits & SFZ Packs (${s.portable_kits.len()})" }
                 v.button_styled("sec_kt", kt_lbl, sec_st, .ToggleBrowserSec { sec: 4u8 })
                 if s.sec_kits {
                     for ki in 0..s.portable_kits.len() {
@@ -235,10 +303,12 @@ pub fn draw_browser(s: DawState, mut v: ui.View<Msg>) {
                             let already_hov = if s.hovered_browser is .Some(hb) { hb.path == kit.path } else { false }
                             v.row_ix(300u64 + ki, ui.Box { align: .Center, justify: .SpaceBetween, gap: 3.0 }) { mut v =>
                                 v.button_box("kt_ld", kit.name, .Fill, .Hug, item_st, .LoadKitPath { path: kit.path.clone() })
+                                v.button_styled("kt_add", "+", add_st, .AddKitTrackPath { path: kit.path.clone() })
                                 v.button_styled("kt_m", "...", add_st, .OpenBrowserCtx { kind: 4u8, name: kit.name.clone(), path: kit.path.clone() })
                             }
                             v.on_input { move ev =>
                                 match ev.kind {
+                                    .Down { button: .Right, .. } => .Send(.OpenBrowserCtx { kind: 4u8, name: kit.name.clone(), path: kit.path.clone() })
                                     .Move if !already_hov => .Send(.HoverBrowserItem { kind: 4u8, name: kit.name.clone(), path: kit.path.clone() })
                                     _ => .Pass
                                 }
@@ -248,7 +318,7 @@ pub fn draw_browser(s: DawState, mut v: ui.View<Msg>) {
                 }
             }
 
-            // 5. FL Studio Projects (.flp)
+            // 6. FL Studio Projects (.flp — Double-Click or Right-Click -> Load only!)
             let fl_lbl = if s.sec_projects { "v  FL Studio Projects (${s.flp_projects.len()})" } else { ">  FL Studio Projects (${s.flp_projects.len()})" }
             v.button_styled("sec_fl", fl_lbl, sec_st, .ToggleBrowserSec { sec: 3u8 })
             if s.sec_projects {
@@ -259,13 +329,16 @@ pub fn draw_browser(s: DawState, mut v: ui.View<Msg>) {
                     for fi in 0..s.flp_projects.len() {
                         let item = s.flp_projects[fi]
                         if filter_match(item.name, s.browser_filter) {
+                            let fkey = "2:${item.name}:${item.path}"
+                            let is_sel = s.selected_browser_key == fkey
                             let already_hov = if s.hovered_browser is .Some(hb) { hb.path == item.path } else { false }
                             v.row_ix(400u64 + fi, ui.Box { align: .Center, justify: .SpaceBetween, gap: 3.0 }) { mut v =>
-                                v.button_box("fl_open", item.name, .Fill, .Hug, item_st, .LoadBrowserFlp { path: item.path.clone() })
+                                v.button_box("fl_open", item.name, .Fill, .Hug, if is_sel { sel_item_st } else { item_st }, .BrowserClickSong { kind: 2u8, name: item.name.clone(), path: item.path.clone() })
                                 v.button_styled("fl_ctx", "...", add_st, .OpenBrowserCtx { kind: 2u8, name: item.name.clone(), path: item.path.clone() })
                             }
                             v.on_input { move ev =>
                                 match ev.kind {
+                                    .Down { button: .Right, .. } => .Send(.OpenBrowserCtx { kind: 2u8, name: item.name.clone(), path: item.path.clone() })
                                     .Move if !already_hov => .Send(.HoverBrowserItem { kind: 2u8, name: item.name.clone(), path: item.path.clone() })
                                     _ => .Pass
                                 }
@@ -276,33 +349,42 @@ pub fn draw_browser(s: DawState, mut v: ui.View<Msg>) {
             }
         }
 
-        // Right-Click / '...' Context Action Drawer pinned cleanly at bottom of Browser
+        // Right-Click / '...' Context Action Bar pinned cleanly at bottom of Browser!
         if s.ctx_menu is .Some(ctx) {
             let ctx_st = v.style(ui.Style {
                 bg: .Some(c_card_sel()),
                 border: .Some(c_crimson()),
-                border_w: 1.0,
+                border_w: 1.5,
                 radius: 5.0,
                 pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 6.0 },
             })
-            let ctx_ttl = v.style(ui.Style { color: .Some(c_text_pri()), font: f_micro() })
+            let ctx_lbl = v.style(ui.Style { color: .Some(c_crimson_hi()), font: f_micro_mono() })
+            let ctx_ttl = v.style(ui.Style { color: .Some(c_text_pri()), font: f_small() })
             v.col("br_ctx_box", ui.Box { gap: 5.0, style: ctx_st }) { mut v =>
+                v.row("ctx_top", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("ctx_tag", "ACTIONS", ctx_lbl)
+                    draw_pill(mut v, "ctx_x", "x", false, c_crimson(), .CloseBrowserCtx)
+                }
                 v.text("ctx_nm", ctx.name, ctx_ttl)
                 v.row("ctx_btns", ui.Box { gap: 4.0 }) { mut v =>
                     if ctx.kind == 0u8 {
-                        draw_pill(mut v, "ctx_ld", "Load", true, c_crimson(), .LoadCyberspace)
+                        draw_pill(mut v, "ctx_ld", "Load Song", true, c_emerald(), .LoadCyberspace)
                     } else if ctx.kind == 1u8 {
-                        draw_pill(mut v, "ctx_ld", "Load", true, c_crimson(), .LoadStarterBeat)
+                        draw_pill(mut v, "ctx_ld", "Load Song", true, c_emerald(), .LoadStarterBeat)
                     } else if ctx.kind == 3u8 {
-                        draw_pill(mut v, "ctx_ld", "Load", true, c_crimson(), .LoadBossMetal)
+                        draw_pill(mut v, "ctx_ld", "Load Song", true, c_emerald(), .LoadBossMetal)
+                    } else if ctx.kind == 5u8 {
+                        draw_pill(mut v, "ctx_ld", "Load Song", true, c_emerald(), .LoadCyberspaceRetro)
                     } else if ctx.kind == 4u8 {
-                        draw_pill(mut v, "ctx_ld", "Assign Kit", true, c_crimson(), .LoadKitPath { path: ctx.path.clone() })
-                        draw_pill(mut v, "ctx_rev", "Folder", false, c_crimson(), .RevealInExplorer { path: ctx.path.clone() })
+                        draw_pill(mut v, "ctx_ld", "Use", true, c_emerald(), .LoadKitPath { path: ctx.path.clone() })
+                        draw_pill(mut v, "ctx_add", "+Track", false, c_crimson(), .AddKitTrackPath { path: ctx.path.clone() })
+                        if !ctx.path.is_empty() {
+                            draw_pill(mut v, "ctx_rev", "Folder", false, c_amber(), .RevealInExplorer { path: ctx.path.clone() })
+                        }
                     } else {
-                        draw_pill(mut v, "ctx_ld", "Load", true, c_crimson(), .LoadBrowserFlp { path: ctx.path.clone() })
-                        draw_pill(mut v, "ctx_rev", "Folder", false, c_crimson(), .RevealInExplorer { path: ctx.path.clone() })
+                        draw_pill(mut v, "ctx_ld", "Load Song", true, c_emerald(), .LoadBrowserFlp { path: ctx.path.clone() })
+                        draw_pill(mut v, "ctx_rev", "Folder", false, c_amber(), .RevealInExplorer { path: ctx.path.clone() })
                     }
-                    draw_pill(mut v, "ctx_x", "x", false, c_crimson(), .CloseBrowserCtx)
                 }
             }
         }

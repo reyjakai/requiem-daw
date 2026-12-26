@@ -92,6 +92,7 @@ fn draw_studio(s: DawState, mut v: ui.View<Msg>) {
         draw_note_props_overlay(s, mut v)
         draw_export_modal_overlay(s, mut v)
         draw_packs_modal_overlay(s, mut v)
+        draw_unsaved_modal_overlay(s, mut v)
     }
 }
 
@@ -104,6 +105,26 @@ pub fn main() -> u8 {
                 let proj = load_cyberspace_project()
                 let _ = requiem_dsp.render_project_to_wav(proj, 44100u32, 12.0, out_path) catch { _ => return 1u8 }
                 let _ = std.sys.Stdio.write_out(std.bytes.of_str("Rendered WAV: ${out_path}\n").view_of()) catch { _ => () }
+                return 0u8
+            }
+            if args[i] == "--render-retro-cyberspace" && i + 1u64 < args.len() {
+                let out_path = args[i + 1u64]
+                let proj = load_cyberspace_retro_project()
+                let core = requiem_dsp.RenderCore.new(44100.0, move proj)
+                for ti in 0..core.project.tracks.len() {
+                    let tid = core.project.tracks[ti].id
+                    if core.project.tracks[ti].instrument is .Vst { params } {
+                        if params.kit_path is .Some(kp) {
+                            if load_kit_resolved(kp) is .Some(kit) {
+                                core.set_track_kit(tid, .Some(move kit))
+                            }
+                        }
+                    }
+                }
+                let rendered = core.render_offline_stereo(22.0, false)
+                let wav = requiem_dsp.encode_wav_pcm16(rendered.0.view_of(), rendered.1.view_of(), 44100u32)
+                let _ = std.sys.Fs.write(out_path, wav) catch { _ => return 1u8 }
+                let _ = std.sys.Stdio.write_out(std.bytes.of_str("Rendered Cyberspace 8/16-Bit Suite WAV: ${out_path}\n").view_of()) catch { _ => () }
                 return 0u8
             }
             if args[i] == "--render-boss" && i + 1u64 < args.len() {
