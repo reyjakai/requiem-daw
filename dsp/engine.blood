@@ -77,6 +77,8 @@ pub struct RenderCore {
     pub master_fft_bands: Vec<f32>
     pub track_peaks_l: Vec<f32>
     pub track_peaks_r: Vec<f32>
+    pub bus_peaks_l: Vec<f32>
+    pub bus_peaks_r: Vec<f32>
     pub ref_name: str = ""
     // Live Chromatic Guitar / Instrument Tuner (updated from hardware audio input)
     pub tuner_hz: f32 = 0.0
@@ -156,6 +158,8 @@ pub fn RenderCore.new(sr_in: f32, move project: requiem_core.Project) -> RenderC
         master_fft_bands: Vec.filled(32u64, 0.0f32),
         track_peaks_l: Vec.filled(MAX_METER_TRACKS, 0.0f32),
         track_peaks_r: Vec.filled(MAX_METER_TRACKS, 0.0f32),
+        bus_peaks_l: Vec.filled(3u64, 0.0f32),
+        bus_peaks_r: Vec.filled(3u64, 0.0f32),
         tuner_ring: Vec.filled(2048u64, 0.0f32),
         fft_ring: Vec.filled(256u64, 0.0f32),
         lim_buf_l: Vec.filled(buf_len, 0.0f32),
@@ -281,7 +285,8 @@ pub fn RenderCore.clear_slots_for_project(mut c: RenderCore) needs { requiem_cor
     c.lim_dq_head = 0u64; c.lim_dq_tail = 0u64; c.lim_sample_ctr = 0u64
     for x in mut c.lim_ma { x = 1.0 }
     c.lim_buf_idx = 0u64; c.lim_idx = 0u64; c.lim_gain = 1.0; c.lim_g_sum = c.lim_ma.len().to_f32()
-    c.bus_drum_glue.env = 0.0; c.bus_gtr_glue.env = 0.0; c.bus_vgm_glue.env = 0.0
+    c.bus_drum_glue.reset(); c.bus_gtr_glue.reset(); c.bus_vgm_glue.reset()
+    for bi in 0..c.bus_peaks_l.len() { c.bus_peaks_l[bi] = 0.0; c.bus_peaks_r[bi] = 0.0 }
     c.lufs_energy_sq = 0.0
     c.sync_slots()
 }
@@ -799,6 +804,111 @@ pub fn detect_pitch_hz(samples: [f32], sr: f32) -> f32 {
     sr / refined_lag
 }
 
+/// One-Click Audio-to-MIDI Monophonic Melody & Guitar Riff Transcriber!
+/// Runs our YIN autocorrelation pitch detector (`detect_pitch_hz`) across 20 ms hops with 3-frame
+/// median pitch smoothing + RMS onset/silence segmentation to emit editable Piano Roll MIDI notes!
+pub fn transcribe_audio_to_midi(
+    smp: LoadedSample,
+    bpm: f64,
+    min_note_sec: f64,
+) -> Vec<requiem_core.Note> {
+    let n = std.num.min(smp.left.len(), smp.right.len())
+    let sr = std.f32.clamp(smp.sample_rate, 8000.0, 384000.0)
+    let safe_bpm = std.f64.clamp(bpm, 20.0, 400.0)
+    let win = std.num.clamp((sr * 0.046).to_u64(), 1024u64, 4096u64)
+    let hop = std.num.max((sr * 0.020).to_u64(), 256u64)
+    if n < win { return [] }
+
+    let frames_n = ((n - win) / hop) + 1u64
+    let raw_midi = Vec.filled(frames_n, -1i32)
+    let frame_rms = Vec.filled(frames_n, 0.0f32)
+    let mono_win = Vec.filled(win, 0.0f32)
+    let max_rms: f32 = 0.0001
+
+    for fi in 0..frames_n {
+        let s0 = fi * hop
+        let sq_m: f32 = 0.0; let sq_l: f32 = 0.0; let sq_r: f32 = 0.0
+        for k in 0..win {
+            let lv = smp.left[s0 + k]; let rv = smp.right[s0 + k]
+            let m = 0.5 * (lv + rv)
+            mono_win[k] = m
+            sq_m += m * m; sq_l += lv * lv; sq_r += rv * rv
+        }
+        // Stereo-safe fallback if wide/anti-phase stereo cancels mono sum!
+        let best_ch_sq = std.f32.max(sq_l, sq_r)
+        if sq_m < best_ch_sq * 0.25 {
+            let use_l = sq_l >= sq_r
+            for k in 0..win { mono_win[k] = if use_l { smp.left[s0 + k] } else { smp.right[s0 + k] } }
+            sq_m = best_ch_sq
+        }
+        let rv = std.f32.sqrt(sq_m / win.to_f32())
+        frame_rms[fi] = rv
+        if rv > max_rms { max_rms = rv }
+        let hz = detect_pitch_hz(mono_win.view_of(), sr)
+        if hz >= 45.0 && hz <= 1250.0 {
+            let mf = 69.0 + 12.0 * std.f32.log2(hz / 440.0)
+            raw_midi[fi] = std.num.clamp(std.f32.round(mf).to_i32(), 24, 96)
+        }
+    }
+
+    // 3-frame median pitch smoothing + single-frame fret-buzz dropout bridging!
+    let smooth_midi = Vec.filled(frames_n, -1i32)
+    for fi in 0..frames_n {
+        let p0 = if fi > 0u64 { raw_midi[fi - 1u64] } else { raw_midi[fi] }
+        let p1 = raw_midi[fi]
+        let p2 = if fi + 1u64 < frames_n { raw_midi[fi + 1u64] } else { raw_midi[fi] }
+        if p0 >= 0 && p1 >= 0 && p2 >= 0 {
+            let lo = std.num.min(p0, std.num.min(p1, p2))
+            let hi = std.num.max(p0, std.num.max(p1, p2))
+            smooth_midi[fi] = (p0 + p1 + p2) - lo - hi
+        } else if p1 < 0 && p0 >= 0 && p0 == p2 {
+            smooth_midi[fi] = p0
+        } else {
+            smooth_midi[fi] = p1
+        }
+    }
+
+    let out: Vec<requiem_core.Note> = []
+    let min_frames = std.num.max(std.f64.round(std.f64.max(min_note_sec, 0.04) / (hop.to_f64() / sr.to_f64())).to_u64(), 2u64)
+    let sil_th = max_rms * 0.08
+    let cur_pitch: i32 = -1
+    let cur_start: u64 = 0u64
+    let cur_peak_rms: f32 = 0.0
+    let nid_ctr: u64 = 1u64
+
+    for fi in 0..(frames_n + 1u64) {
+        let p_now = if fi < frames_n && frame_rms[fi] >= sil_th { smooth_midi[fi] } else { -1 }
+        let r_now = if fi < frames_n { frame_rms[fi] } else { 0.0 }
+        let r_prev = if fi > 0u64 && fi < frames_n { frame_rms[fi - 1u64] } else { 0.0 }
+        // Re-articulate repeated same-pitch notes on crisp pick attack (RMS jump > 1.8x)!
+        let re_attack = cur_pitch >= 0 && p_now == cur_pitch && (fi - cur_start) >= min_frames && r_now > r_prev * 1.85 && r_now > max_rms * 0.20
+
+        if p_now != cur_pitch || re_attack {
+            if cur_pitch >= 0 && fi > cur_start && (fi - cur_start) >= min_frames {
+                let st_sec = (cur_start * hop).to_f64() / sr.to_f64()
+                let dur_sec = ((fi - cur_start) * hop).to_f64() / sr.to_f64()
+                let st_beat = st_sec * (safe_bpm / 60.0)
+                let dur_beat = std.f64.max(dur_sec * (safe_bpm / 60.0), 0.125)
+                let vel = std.f32.clamp((cur_peak_rms / max_rms) * 0.80 + 0.20, 0.25, 1.0)
+                out.push(requiem_core.Note {
+                    id: nid_ctr,
+                    pitch: cur_pitch.to_u8(),
+                    start_beat: st_beat,
+                    duration_beats: dur_beat,
+                    velocity: vel,
+                })
+                nid_ctr += 1u64
+            }
+            cur_pitch = p_now
+            cur_start = fi
+            cur_peak_rms = r_now
+        } else if r_now > cur_peak_rms {
+            cur_peak_rms = r_now
+        }
+    }
+    out
+}
+
 pub fn RenderCore.feed_live_input(mut c: RenderCore, left: [f32], right: [f32]) {
     let n = std.num.min(std.num.min(left.len(), right.len()), c.live_in_l.len())
     for i in 0..n {
@@ -1014,7 +1124,8 @@ pub fn RenderCore.panic(mut c: RenderCore) needs { requiem_core.VstHost, requiem
     c.lim_dq_head = 0u64; c.lim_dq_tail = 0u64; c.lim_sample_ctr = 0u64
     for x in mut c.lim_ma { x = 1.0 }
     c.lim_buf_idx = 0u64; c.lim_idx = 0u64; c.lim_gain = 1.0; c.lim_g_sum = c.lim_ma.len().to_f32()
-    c.bus_drum_glue.env = 0.0; c.bus_gtr_glue.env = 0.0; c.bus_vgm_glue.env = 0.0
+    c.bus_drum_glue.reset(); c.bus_gtr_glue.reset(); c.bus_vgm_glue.reset()
+    for bi in 0..c.bus_peaks_l.len() { c.bus_peaks_l[bi] = 0.0; c.bus_peaks_r[bi] = 0.0 }
     c.lufs_energy_sq = 0.0
 }
 
@@ -1412,6 +1523,8 @@ priv fn RenderCore.render_subblock(
     let any_bus_gtr = false
     let any_bus_vgm = false
     let any_aux = false
+    let mfx_pre = c.project.master_fx
+    let any_bus_solo = !c.bypass_master_for_freeze && (mfx_pre.drum_bus_solo || mfx_pre.guitar_bus_solo || mfx_pre.synth_bus_solo)
     for fi in 0..frames {
         c.bus_drum_l[fi] = 0.0; c.bus_drum_r[fi] = 0.0
         c.bus_gtr_l[fi] = 0.0; c.bus_gtr_r[fi] = 0.0
@@ -1609,35 +1722,113 @@ priv fn RenderCore.render_subblock(
                         }
                         let base_t = sec_b0 - sec_ac_start
                         let b_per_frame = (bpm / 60.0) / sr_f
+                        let use_warp = ac.stretch_mode && (ac.source_bpm > 20.0 || std.f32.abs(ac.pitch_semitones) > 0.05)
+                        let grain_len: f64 = 0.036
+                        let grain_hop: f64 = 0.018
+                        let zc_win = std.num.max((sr_scale * 0.004).to_u64(), 16u64)
+
+                        // Precompute up to 3 distinct active grains' (center_t, zc_shift) ONCE per subblock (~170x faster & zero mid-grain jitter!)
+                        let gk_base = std.num.max(std.f64.floor(std.f64.max(base_t, 0.0) / grain_hop).to_i64() - 1, 0)
+                        let g_center_t = [0.0f64, 0.0f64, 0.0f64]
+                        let g_zc_shift = [0.0f64, 0.0f64, 0.0f64]
+                        if use_warp {
+                            for gs in 0..3u64 {
+                                let gk = gk_base + gs.to_i64()
+                                let g_center_rel = gk.to_f64() * grain_hop + grain_hop
+                                let ct = if ac.source_bpm > 20.0 {
+                                    let cb = c.project.seconds_to_beat(sec_ac_start + g_center_rel)
+                                    std.f64.max(cb - ac.start_beat, 0.0) * (60.0 / ac.source_bpm)
+                                } else {
+                                    g_center_rel
+                                }
+                                let ct_wrapped = if ac.loop_clip && loop_span > 0.05 {
+                                    ct - std.f64.floor(ct / loop_span) * loop_span
+                                } else { ct }
+                                g_center_t[gs] = ct_wrapped
+                                let c_src = if ac.reversed { rev_anchor - ct_wrapped } else { ct_wrapped + ac.offset_sec }
+                                if c_src > 0.005 && c_src < sample_dur - 0.005 {
+                                    let cf = std.num.clamp((c_src * sr_scale).to_u64(), 2u64, slen - 3u64)
+                                    let lo_z = if cf > zc_win { cf - zc_win } else { 1u64 }
+                                    let hi_z = std.num.min(cf + zc_win, slen - 2u64)
+                                    let best_z = cf
+                                    let best_d: u64 = 999999u64
+                                    let zi = lo_z
+                                    while zi < hi_z {
+                                        if smp.left[zi - 1u64] <= 0.0 && smp.left[zi] > 0.0 {
+                                            let d = if zi >= cf { zi - cf } else { cf - zi }
+                                            if d < best_d { best_d = d; best_z = zi }
+                                        }
+                                        zi += 2u64
+                                    }
+                                    g_zc_shift[gs] = (best_z.to_i64() - cf.to_i64()).to_f64() / sr_scale
+                                }
+                            }
+                        }
+
                         for fi in 0..frames {
                             let rel_sec = base_t + (fi.to_f64() / sr_f)
                             if rel_sec < 0.0 || rel_sec >= clip_dur_sec { continue }
-                            // Beat-space integration when tempo-synced -> 100% glitch-free across mid-song tempo markers!
-                            let scaled_t = if ac.source_bpm > 20.0 {
-                                let rel_beats = (b0 - ac.start_beat) + fi.to_f64() * b_per_frame
-                                std.f64.max(rel_beats, 0.0) * (60.0 / ac.source_bpm) * pitch_r
-                            } else {
-                                rel_sec * pitch_r
-                            }
+                            let l: f32 = 0.0
+                            let r: f32 = 0.0
                             let loop_env: f32 = 1.0
-                            if ac.loop_clip && loop_span > 0.05 {
-                                let cyc = std.f64.floor(scaled_t / loop_span)
-                                scaled_t -= cyc * loop_span
-                                // Smooth 6 ms de-click seam envelope when wrapping across loop boundaries!
-                                if cyc > 0.0 && scaled_t < seam_xf { loop_env *= (scaled_t / seam_xf).to_f32() }
-                                if loop_span - scaled_t < seam_xf { loop_env *= ((loop_span - scaled_t) / seam_xf).to_f32() }
-                            }
-                            let src_sec = if ac.reversed {
-                                rev_anchor - scaled_t
+                            if use_warp {
+                                // Real-Time Pitch-Locked Phase-Aligned Dual-Grain Hann OLA Time-Stretcher (O(1) per sample!)
+                                let w_sum: f32 = 0.0
+                                for gs in 0..3u64 {
+                                    let gk = gk_base + gs.to_i64()
+                                    let u = (rel_sec - gk.to_f64() * grain_hop) / grain_len
+                                    if u < 0.0 || u >= 1.0 { continue }
+                                    let w = (0.5 - 0.5 * std.f64.cos(std.f64.TAU * u)).to_f32()
+                                    let g_local_t = g_center_t[gs] + (u - 0.5) * grain_len * pitch_r + g_zc_shift[gs]
+                                    let g_env: f32 = 1.0
+                                    if ac.loop_clip && loop_span > 0.05 {
+                                        let cyc = std.f64.floor(g_local_t / loop_span)
+                                        g_local_t -= cyc * loop_span
+                                        if g_local_t < seam_xf { g_env *= (g_local_t / seam_xf).to_f32() }
+                                        if loop_span - g_local_t < seam_xf { g_env *= ((loop_span - g_local_t) / seam_xf).to_f32() }
+                                    }
+                                    let g_src_sec = if ac.reversed { rev_anchor - g_local_t } else { g_local_t + ac.offset_sec }
+                                    if g_src_sec < 0.0 || g_src_sec > sample_dur { continue }
+                                    let pos_f = std.f64.min(g_src_sec * sr_scale, (slen - 1u64).to_f64() - 0.0001)
+                                    let i0 = std.num.min(pos_f.to_u64(), slen - 2u64)
+                                    let frac = std.f32.clamp((pos_f - i0.to_f64()).to_f32(), 0.0, 1.0)
+                                    let gl_s = smp.left[i0] + (smp.left[i0 + 1u64] - smp.left[i0]) * frac
+                                    let gr_s = smp.right[i0] + (smp.right[i0 + 1u64] - smp.right[i0]) * frac
+                                    l += gl_s * w * g_env
+                                    r += gr_s * w * g_env
+                                    w_sum += w
+                                }
+                                if w_sum <= 0.001 { continue }
+                                // Normalize by active Hann weight sum so clip opening 18ms transient stays at exact unity gain!
+                                l /= w_sum
+                                r /= w_sum
                             } else {
-                                scaled_t + ac.offset_sec
+                                // Beat-space integration when tempo-synced -> 100% glitch-free across mid-song tempo markers!
+                                let scaled_t = if ac.source_bpm > 20.0 {
+                                    let rel_beats = (b0 - ac.start_beat) + fi.to_f64() * b_per_frame
+                                    std.f64.max(rel_beats, 0.0) * (60.0 / ac.source_bpm) * pitch_r
+                                } else {
+                                    rel_sec * pitch_r
+                                }
+                                if ac.loop_clip && loop_span > 0.05 {
+                                    let cyc = std.f64.floor(scaled_t / loop_span)
+                                    scaled_t -= cyc * loop_span
+                                    // Smooth 6 ms de-click seam envelope when wrapping across loop boundaries!
+                                    if cyc > 0.0 && scaled_t < seam_xf { loop_env *= (scaled_t / seam_xf).to_f32() }
+                                    if loop_span - scaled_t < seam_xf { loop_env *= ((loop_span - scaled_t) / seam_xf).to_f32() }
+                                }
+                                let src_sec = if ac.reversed {
+                                    rev_anchor - scaled_t
+                                } else {
+                                    scaled_t + ac.offset_sec
+                                }
+                                if src_sec < 0.0 || src_sec > sample_dur { continue }
+                                let pos_f = std.f64.min(src_sec * sr_scale, (slen - 1u64).to_f64() - 0.0001)
+                                let i0 = std.num.min(pos_f.to_u64(), slen - 2u64)
+                                let frac = std.f32.clamp((pos_f - i0.to_f64()).to_f32(), 0.0, 1.0)
+                                l = smp.left[i0] + (smp.left[i0 + 1u64] - smp.left[i0]) * frac
+                                r = smp.right[i0] + (smp.right[i0 + 1u64] - smp.right[i0]) * frac
                             }
-                            if src_sec < 0.0 || src_sec > sample_dur { continue }
-                            let pos_f = std.f64.min(src_sec * sr_scale, (slen - 1u64).to_f64() - 0.0001)
-                            let i0 = std.num.min(pos_f.to_u64(), slen - 2u64)
-                            let frac = std.f32.clamp((pos_f - i0.to_f64()).to_f32(), 0.0, 1.0)
-                            let l = smp.left[i0] + (smp.left[i0 + 1u64] - smp.left[i0]) * frac
-                            let r = smp.right[i0] + (smp.right[i0 + 1u64] - smp.right[i0]) * frac
                             // Smooth proportional fade-in and fade-out envelope (never collapses when fin + fout > clip_dur!)
                             let env: f32 = loop_env
                             if rel_sec < fin { env *= (rel_sec / fin).to_f32() }
@@ -1738,8 +1929,15 @@ priv fn RenderCore.render_subblock(
         }
 
         let tr_bus = c.project.tracks[ti].bus
-        let s_rev = if tr_mute { 0.0 } else { std.f32.clamp(c.project.tracks[ti].send_reverb, 0.0, 1.0) }
-        let s_dly = if tr_mute { 0.0 } else { std.f32.clamp(c.project.tracks[ti].send_delay, 0.0, 1.0) }
+        let bus_aud = c.bypass_master_for_freeze || match tr_bus {
+            1u8 => !mfx_pre.drum_bus_mute && (!any_bus_solo || mfx_pre.drum_bus_solo)
+            2u8 => !mfx_pre.guitar_bus_mute && (!any_bus_solo || mfx_pre.guitar_bus_solo)
+            3u8 => !mfx_pre.synth_bus_mute && (!any_bus_solo || mfx_pre.synth_bus_solo)
+            _ => !any_bus_solo
+        }
+        // Gate Aux sends on Sub-Bus Mute/Solo so muted/non-soloed buses NEVER leak wet Reverb/Delay!
+        let s_rev = if tr_mute || !bus_aud { 0.0 } else { std.f32.clamp(c.project.tracks[ti].send_reverb, 0.0, 1.0) }
+        let s_dly = if tr_mute || !bus_aud { 0.0 } else { std.f32.clamp(c.project.tracks[ti].send_delay, 0.0, 1.0) }
         if s_rev > 0.005 || s_dly > 0.005 { any_aux = true }
         if tr_bus == 1u8 { any_bus_drum = true }
         else if tr_bus == 2u8 { any_bus_gtr = true }
@@ -1797,19 +1995,38 @@ priv fn RenderCore.render_subblock(
         c.live_in_read += take
     }
 
-    // Sum Sub-Mix Buses (Drum Bus, Guitar Bus, VGM/Synth Bus) with dedicated Bus Glue!
+    // Sum Sub-Mix Buses (Drum Bus, Guitar Bus, VGM/Synth Bus) with Bus Mute/Solo, 2-Band EQ, Tape Sat, Glue & Live Meters!
     let mfx = c.project.master_fx
-    if any_bus_drum {
-        c.bus_drum_glue.process_block(mfx.drum_bus_glue, mfx.drum_bus_vol, mut c.bus_drum_l.items.slice_mut(0u64, frames), mut c.bus_drum_r.items.slice_mut(0u64, frames))
+    if any_bus_solo && !c.bypass_master_for_freeze {
+        // Mute direct-to-master tracks when auditioning a soloed Sub-Bus!
+        for fi in 0..frames { out_l[fi] = 0.0; out_r[fi] = 0.0 }
+    }
+    let drm_on = any_bus_drum && !mfx.drum_bus_mute && (!any_bus_solo || mfx.drum_bus_solo)
+    let gtr_on = any_bus_gtr && !mfx.guitar_bus_mute && (!any_bus_solo || mfx.guitar_bus_solo)
+    let vgm_on = any_bus_vgm && !mfx.synth_bus_mute && (!any_bus_solo || mfx.synth_bus_solo)
+    if drm_on {
+        let bp = c.bus_drum_glue.process_block_full(c.sample_rate, mfx.drum_bus_glue, mfx.drum_bus_vol, mfx.drum_bus_low_db, mfx.drum_bus_high_db, mfx.drum_bus_sat, mut c.bus_drum_l.items.slice_mut(0u64, frames), mut c.bus_drum_r.items.slice_mut(0u64, frames))
+        c.bus_peaks_l[0u64] = std.f32.max(bp.0, c.bus_peaks_l[0u64] * peak_decay)
+        c.bus_peaks_r[0u64] = std.f32.max(bp.1, c.bus_peaks_r[0u64] * peak_decay)
         for fi in 0..frames { out_l[fi] += c.bus_drum_l[fi]; out_r[fi] += c.bus_drum_r[fi] }
+    } else {
+        c.bus_peaks_l[0u64] *= peak_decay; c.bus_peaks_r[0u64] *= peak_decay
     }
-    if any_bus_gtr {
-        c.bus_gtr_glue.process_block(mfx.guitar_bus_glue, mfx.guitar_bus_vol, mut c.bus_gtr_l.items.slice_mut(0u64, frames), mut c.bus_gtr_r.items.slice_mut(0u64, frames))
+    if gtr_on {
+        let bp = c.bus_gtr_glue.process_block_full(c.sample_rate, mfx.guitar_bus_glue, mfx.guitar_bus_vol, mfx.guitar_bus_low_db, mfx.guitar_bus_high_db, mfx.guitar_bus_sat, mut c.bus_gtr_l.items.slice_mut(0u64, frames), mut c.bus_gtr_r.items.slice_mut(0u64, frames))
+        c.bus_peaks_l[1u64] = std.f32.max(bp.0, c.bus_peaks_l[1u64] * peak_decay)
+        c.bus_peaks_r[1u64] = std.f32.max(bp.1, c.bus_peaks_r[1u64] * peak_decay)
         for fi in 0..frames { out_l[fi] += c.bus_gtr_l[fi]; out_r[fi] += c.bus_gtr_r[fi] }
+    } else {
+        c.bus_peaks_l[1u64] *= peak_decay; c.bus_peaks_r[1u64] *= peak_decay
     }
-    if any_bus_vgm {
-        c.bus_vgm_glue.process_block(mfx.synth_bus_glue, mfx.synth_bus_vol, mut c.bus_vgm_l.items.slice_mut(0u64, frames), mut c.bus_vgm_r.items.slice_mut(0u64, frames))
+    if vgm_on {
+        let bp = c.bus_vgm_glue.process_block_full(c.sample_rate, mfx.synth_bus_glue, mfx.synth_bus_vol, mfx.synth_bus_low_db, mfx.synth_bus_high_db, mfx.synth_bus_sat, mut c.bus_vgm_l.items.slice_mut(0u64, frames), mut c.bus_vgm_r.items.slice_mut(0u64, frames))
+        c.bus_peaks_l[2u64] = std.f32.max(bp.0, c.bus_peaks_l[2u64] * peak_decay)
+        c.bus_peaks_r[2u64] = std.f32.max(bp.1, c.bus_peaks_r[2u64] * peak_decay)
         for fi in 0..frames { out_l[fi] += c.bus_vgm_l[fi]; out_r[fi] += c.bus_vgm_r[fi] }
+    } else {
+        c.bus_peaks_l[2u64] *= peak_decay; c.bus_peaks_r[2u64] *= peak_decay
     }
     // Sum Shared Scoring-Stage Hall Reverb & Tempo-Synced Ping-Pong Delay Aux Returns (with 3.0s sample-rate-independent tail!)
     if any_aux {
@@ -2444,6 +2661,9 @@ pub fn export_project_stems(
     for ti in 0..project.tracks.len() {
         if project.tracks[ti].mute { continue }
         let solo_proj = project.clone()
+        solo_proj.master_fx.drum_bus_solo = false
+        solo_proj.master_fx.guitar_bus_solo = false
+        solo_proj.master_fx.synth_bus_solo = false
         for j in 0..solo_proj.tracks.len() {
             solo_proj.tracks[j].mute = j != ti
             solo_proj.tracks[j].solo = false

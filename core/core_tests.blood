@@ -652,3 +652,80 @@ test "Cycle 7: Multi-meter Bar-Map (7/8 -> 5/4 -> 4/4) & Pattern-preserving FLP 
     let sec_10 = p.beat_to_seconds(10.0)
     assert(std.f64.abs(p.seconds_to_beat(sec_10) - 10.0) < 0.0001)
 }
+
+test "Cycle 8: Guitar Tunings + Pure-Blood GP5 Importer + AudioClip Warp & Sub-Bus Console JSON" {
+    // 1. Multi-tuning guitar fret assignment (6/7/8-string drop tunings!)
+    assert(assign_guitar_fret(36u8, .DropC6) is .Some(p0) && p0.0 == 5u64 && p0.1 == 0u8)  // Drop C low C2 open!
+    assert(assign_guitar_fret(31u8, .DropG7) is .Some(p1) && p1.0 == 6u64 && p1.1 == 0u8)  // 7-Str Drop G low G1 open!
+    assert(assign_guitar_fret(30u8, .FSharp8) is .Some(p2) && p2.0 == 7u64 && p2.1 == 0u8) // 8-Str F#1 open!
+    assert(assign_guitar_fret(45u8, .EStd6) is .Some(p3) && p3.0 == 4u64 && p3.1 == 0u8)   // Open A string!
+
+    // 2. Construct a valid GP5 v5.00 binary in-memory (1 bar of 7/8, 152 BPM, 1 Drop-C Guitar track with Fret 5 on string 6!)
+    let g = std.bytes.Bytes.with_capacity(2048u64)
+    let ver = "FICHIER GUITAR PRO v5.00"
+    g.push_byte(ver.len().to_u8()); g.push_str(ver)
+    for _ in ver.len()..30u64 { g.push_byte(0u8) }
+    // Title = "Djent Tab", plus 8 empty info strings
+    g.push_u32_le(10u32); g.push_byte(9u8); g.push_str("Djent Tab")
+    for _ in 0..8u64 { g.push_u32_le(1u32); g.push_byte(0u8) }
+    g.push_u32_le(0u32) // 0 notice lines
+    // Lyrics (track + 5 empty lines)
+    g.push_u32_le(0u32)
+    for _ in 0..5u64 { g.push_u32_le(0u32); g.push_u32_le(0u32) }
+    // Page setup (30 bytes + 10 empty strings for v5.00)
+    for _ in 0..30u64 { g.push_byte(0u8) }
+    for _ in 0..10u64 { g.push_u32_le(1u32); g.push_byte(0u8) }
+    // Tempo name + tempo 152 + key 0 + octave 0
+    g.push_u32_le(1u32); g.push_byte(0u8)
+    g.push_u32_le(152u32)
+    g.push_u32_le(0u32); g.push_byte(0u8)
+    // 64 MIDI channels (ch 1 = program 30 distortion guitar)
+    for ci in 0..64u64 {
+        g.push_u32_le(if ci == 0u64 { 30u32 } else { 0u32 })
+        for _ in 0..8u64 { g.push_byte(0u8) }
+    }
+    // Musical directions (38 bytes) + reverb (4 bytes)
+    for _ in 0..42u64 { g.push_byte(0u8) }
+    // 1 measure, 1 track
+    g.push_u32_le(1u32); g.push_u32_le(1u32)
+    // Measure 0 header: flags=0x03 (num=7, den=8), beams(4), pad(1), triplet(1)
+    g.push_byte(0x03u8); g.push_byte(7u8); g.push_byte(8u8)
+    for _ in 0..6u64 { g.push_byte(0u8) }
+    // Track 0 header: pad(1), flags(0), name(40), 6 strings, Drop C tuning, port/ch/eff/frets/capo/rgb + 44 tail
+    g.push_byte(0u8); g.push_byte(0u8)
+    let tnm = "Rhythm Gtr"
+    g.push_byte(tnm.len().to_u8()); g.push_str(tnm)
+    for _ in tnm.len()..40u64 { g.push_byte(0u8) }
+    g.push_u32_le(6u32)
+    let drop_c: [u32] = [62u32, 57u32, 53u32, 48u32, 43u32, 36u32, 36u32]
+    for sv in drop_c { g.push_u32_le(sv) }
+    g.push_u32_le(1u32); g.push_u32_le(1u32); g.push_u32_le(2u32); g.push_u32_le(24u32); g.push_u32_le(0u32)
+    g.push_byte(210u8); g.push_byte(44u8); g.push_byte(64u8); g.push_byte(0u8)
+    for _ in 0..44u64 { g.push_byte(0u8) }
+    g.push_byte(0u8); g.push_byte(0u8) // v5.00 tail before measures
+    // Measure 0, Track 0, Voice 1: 1 beat (quarter note, string 6 = bit 1 (0x02), fret 5 -> 36 + 5 = 41 = F2!)
+    g.push_u32_le(1u32) // 1 beat
+    g.push_byte(0u8); g.push_byte(0u8) // bflags=0, dur=0 (quarter)
+    g.push_byte(0x02u8) // bit 1 -> sidx = 6 - 1 = 5 (lowest string = 36!)
+    g.push_byte(0x30u8); g.push_byte(1u8); g.push_byte(7u8); g.push_byte(5u8); g.push_byte(0u8) // normal note, dyn 7, fret 5, flags2=0
+    g.push_byte(0u8); g.push_byte(0u8) // beat flags2
+    // Voice 2: 0 beats + linebreak byte
+    g.push_u32_le(0u32); g.push_byte(0u8)
+    let gp_bytes = std.bytes.Bytes.into_vec(move g)
+    let gp = import_gp5_bytes(gp_bytes.view_of(), "Fallback") catch { _ => Project.new_empty() }
+    assert(gp.name == "Djent Tab")
+    assert(std.f64.abs(gp.bpm - 152.0) < 0.1 && gp.time_sig_num == 7u8 && gp.time_sig_den == 8u8)
+    assert(gp.tracks.len() == 1u64 && gp.tracks[0u64].bus == 2u8 && gp.tracks[0u64].fx.amp_enabled)
+    assert(gp.patterns[0u64].notes.len() == 1u64 && gp.patterns[0u64].notes[0u64].pitch == 41u8)
+
+    // 3. AudioClip stretch_mode + Full Sub-Bus Console EQ/Sat/Mute/Solo JSON round-trip!
+    gp.master_fx.drum_bus_mute = true
+    gp.master_fx.guitar_bus_solo = true
+    gp.master_fx.guitar_bus_sat = 0.65
+    gp.master_fx.synth_bus_high_db = 3.5
+    gp.tracks[0u64].audio_clips.push(AudioClip { id: 910u64, sample_idx: 0u64, start_beat: 0.0, length_beats: 4.0, source_bpm: 152.0, stretch_mode: true })
+    let dec = decode_project_json(encode_project_json(gp)) catch { _ => Project.new_empty() }
+    assert(dec.master_fx.drum_bus_mute && dec.master_fx.guitar_bus_solo)
+    assert(std.f32.abs(dec.master_fx.guitar_bus_sat - 0.65) < 0.01 && std.f32.abs(dec.master_fx.synth_bus_high_db - 3.5) < 0.01)
+    assert(dec.tracks[0u64].audio_clips[0u64].stretch_mode)
+}

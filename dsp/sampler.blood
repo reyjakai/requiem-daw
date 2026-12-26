@@ -1231,3 +1231,210 @@ pub fn slice_audio_to_kit(
     }
     (move kit, move times_sec)
 }
+
+/// Pure-Blood Stereo WSOLA (Waveform Similarity Overlap-Add) Pitch-Locked Time-Stretcher!
+/// `speed_ratio > 1.0` speeds audio up (shorter duration, identical pitch); `speed_ratio < 1.0` slows down!
+/// Uses 24 ms Hann windows (50% overlap -> exact unity gain sum) with normalized cross-correlation
+/// search across +-6 ms so guitar DIs, vocals, and drum loops preserve both pitch AND crisp transients!
+pub fn wsola_time_stretch(smp: LoadedSample, speed_ratio: f64) -> LoadedSample {
+    let n_in = std.num.min(smp.left.len(), smp.right.len())
+    let sr = std.f32.clamp(smp.sample_rate, 8000.0, 384000.0)
+    let ratio = std.f64.clamp(speed_ratio, 0.35, 3.0)
+    if n_in < 2048u64 || std.f64.abs(ratio - 1.0) < 0.002 {
+        return smp.clone()
+    }
+    let win = std.num.clamp((sr * 0.024).to_u64() & 0xFFFFFFFEu64, 512u64, 2048u64)
+    let hop_out = win / 2u64
+    let search = std.num.clamp(win / 4u64, 64u64, 256u64)
+    let n_out = std.num.max(std.f64.round(n_in.to_f64() / ratio).to_u64(), win)
+
+    let out_l = Vec.filled(n_out, 0.0f32)
+    let out_r = Vec.filled(n_out, 0.0f32)
+    let w_sum = Vec.filled(n_out, 0.0f32)
+    let hann = Vec.filled(win, 0.0f32)
+    let win_f = win.to_f32()
+    for i in 0..win {
+        hann[i] = 0.5 - 0.5 * std.f32.cos(std.f32.TAU * i.to_f32() / win_f)
+    }
+
+    // Seed first frame directly from sample 0 (unity-normalized at the end via w_sum so opening attack never drops!)
+    for k in 0..win {
+        if k < n_out && k < n_in {
+            let w = hann[k]
+            out_l[k] += smp.left[k] * w
+            out_r[k] += smp.right[k] * w
+            w_sum[k] += w
+        }
+    }
+
+    let prev_src_start: u64 = 0u64
+    let out_pos: u64 = hop_out
+    while out_pos < n_out {
+        let ideal_in = std.num.min(std.f64.round(out_pos.to_f64() * ratio).to_u64(), n_in - win)
+        // Natural continuation target from previous grain's second half!
+        let nat_start = std.num.min(prev_src_start + hop_out, n_in - win)
+        let lo = if ideal_in > search { ideal_in - search } else { 0u64 }
+        let hi = std.num.min(ideal_in + search, n_in - win)
+
+        // Stereo-aware stride-4 normalized cross-correlation (dot_l + dot_r: never cancels wide guitars!)
+        let best_in = ideal_in
+        let best_score: f32 = -999999.0
+        let cand = lo
+        while cand <= hi {
+            let dot: f32 = 0.0
+            let e_a: f32 = 0.000001
+            let e_b: f32 = 0.000001
+            let k: u64 = 0u64
+            while k < hop_out {
+                let al = smp.left[nat_start + k]; let ar = smp.right[nat_start + k]
+                let bl = smp.left[cand + k]; let br = smp.right[cand + k]
+                dot += al * bl + ar * br
+                e_a += al * al + ar * ar
+                e_b += bl * bl + br * br
+                k += 4u64
+            }
+            let score = dot / std.f32.sqrt(e_a * e_b)
+            if score > best_score {
+                best_score = score
+                best_in = cand
+            }
+            cand += 4u64
+        }
+
+        let k_lim = std.num.min(win, n_out - out_pos)
+        for k in 0..k_lim {
+            let w = hann[k]
+            out_l[out_pos + k] += smp.left[best_in + k] * w
+            out_r[out_pos + k] += smp.right[best_in + k] * w
+            w_sum[out_pos + k] += w
+        }
+        prev_src_start = best_in
+        out_pos += hop_out
+    }
+
+    // Normalize by accumulated Hann weight sum -> exact unity gain at opening transient, interior & tail!
+    for i in 0..n_out {
+        if w_sum[i] > 0.01 {
+            out_l[i] = std.f32.clamp(out_l[i] / w_sum[i], -1.0, 1.0)
+            out_r[i] = std.f32.clamp(out_r[i] / w_sum[i], -1.0, 1.0)
+        }
+    }
+
+    LoadedSample {
+        path: smp.path.clone(),
+        sample_rate: sr,
+        left: move out_l,
+        right: move out_r,
+    }
+}
+
+/// One-Click Audio -> Metal Drum Trigger Replacer!
+/// Detects stereo transient hits, classifies each hit's 3-band spectral energy (Sub/Low <220Hz -> Kick 36,
+/// Mid body -> Snare 38, High metallic -> Closed Hat 42), and returns velocity-accurate GM drum notes!
+pub fn extract_drum_triggers_to_midi(
+    smp: LoadedSample,
+    bpm: f64,
+    sensitivity: f32,
+) -> Vec<requiem_core.Note> {
+    let n = std.num.min(smp.left.len(), smp.right.len())
+    let sr = std.f32.clamp(smp.sample_rate, 8000.0, 384000.0)
+    let safe_bpm = std.f64.clamp(bpm, 20.0, 400.0)
+    if n < 256u64 { return [] }
+
+    let hop = std.num.max((sr * 0.008).to_u64(), 64u64)
+    let num_hops = std.num.max(n / hop, 1u64)
+    let rms = Vec.filled(num_hops, 0.0f32)
+    let peak_rms: f32 = 0.0001
+    for h in 0..num_hops {
+        let s0 = h * hop
+        let s1 = std.num.min(s0 + hop, n)
+        let sq: f32 = 0.0
+        for i in s0..s1 {
+            let lv = smp.left[i]; let rv = smp.right[i]
+            sq += 0.5 * (lv * lv + rv * rv)
+        }
+        let rv = std.f32.sqrt(sq / std.f32.max((s1 - s0).to_f32(), 1.0))
+        rms[h] = rv
+        if rv > peak_rms { peak_rms = rv }
+    }
+
+    let sens = std.f32.clamp(sensitivity, 0.1, 1.0)
+    let ratio_th = 2.4 - sens * 1.15
+    let noise_fl = peak_rms * (0.14 - sens * 0.08)
+    let min_gap: u64 = 5u64 // ~40 ms -> catches 16th-note double-kick blasts past 300 BPM!
+
+    let lp_lo_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 220.0 / sr), 0.004, 0.45)
+    let lp_hi_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 2800.0 / sr), 0.05, 0.85)
+
+    let out: Vec<requiem_core.Note> = []
+    let last_h: i64 = -100
+    let nid_ctr: u64 = 1u64
+    for h in 0..num_hops {
+        let cur = rms[h]
+        let prev = if h > 0u64 { rms[h - 1u64] } else { 0.0 }
+        let is_hit = if h == 0u64 {
+            cur > noise_fl
+        } else {
+            cur > noise_fl && (cur > prev * ratio_th || (cur - prev) > peak_rms * (0.26 - sens * 0.12))
+        }
+        if is_hit && (h.to_i64() - last_h) >= min_gap.to_i64() {
+            last_h = h.to_i64()
+            let hs0 = h * hop
+            let hs1 = std.num.min(hs0 + (sr * 0.032).to_u64(), n)
+            // Backtrack exact sample start inside hop `h`
+            let hpk: f32 = 0.0001
+            let hlim = std.num.min(hs0 + hop, n)
+            for k in hs0..hlim {
+                let a = std.f32.max(std.f32.abs(smp.left[k]), std.f32.abs(smp.right[k]))
+                if a > hpk { hpk = a }
+            }
+            let onset_f = hs0
+            for k in hs0..hlim {
+                if std.f32.max(std.f32.abs(smp.left[k]), std.f32.abs(smp.right[k])) >= hpk * 0.14 {
+                    onset_f = k
+                    break
+                }
+            }
+            // 3-Band spectral energy classification right over the 32 ms transient (with DC mean removal!)
+            let dc_mean: f32 = 0.0
+            let w_cnt = std.num.max(hs1 - onset_f, 1u64)
+            for k in onset_f..hs1 { dc_mean += 0.5 * (smp.left[k] + smp.right[k]) }
+            dc_mean /= w_cnt.to_f32()
+            let lp1: f32 = 0.0; let lp2: f32 = 0.0
+            let e_low: f32 = 0.0; let e_mid: f32 = 0.0; let e_hi: f32 = 0.0
+            let max_pk: f32 = 0.0
+            for k in onset_f..hs1 {
+                let x = 0.5 * (smp.left[k] + smp.right[k]) - dc_mean
+                let ax = std.f32.max(std.f32.abs(smp.left[k]), std.f32.abs(smp.right[k]))
+                if ax > max_pk { max_pk = ax }
+                lp1 += (x - lp1) * lp_lo_c
+                lp2 += (x - lp2) * lp_hi_c
+                let low = lp1
+                let mid = lp2 - lp1
+                let hi = x - lp2
+                e_low += low * low
+                e_mid += mid * mid
+                e_hi += hi * hi
+            }
+            let e_tot = e_low + e_mid + e_hi + 0.000001
+            let pitch: u8 = if (e_low / e_tot) >= 0.42 {
+                36u8 // Kick!
+            } else if (e_hi / e_tot) >= 0.45 {
+                42u8 // Closed Hat / Cymbal!
+            } else {
+                38u8 // Snare!
+            }
+            let vel = std.f32.clamp(std.f32.max(max_pk, cur / peak_rms) * 0.85 + 0.15, 0.25, 1.0)
+            let beat = (onset_f.to_f64() / sr.to_f64()) * (safe_bpm / 60.0)
+            out.push(requiem_core.Note {
+                id: nid_ctr,
+                pitch,
+                start_beat: beat,
+                duration_beats: 0.25,
+                velocity: vel,
+            })
+            nid_ctr += 1u64
+        }
+    }
+    out
+}

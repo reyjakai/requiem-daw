@@ -1064,3 +1064,64 @@ test "Cycle 7: AudioClip Transient Beat Slicer -> KitPlayer & Sample-Exact Tempo
         assert(std.f64.abs(cm.playhead_beat - 3.0) < 0.02)
     }
 }
+
+test "Cycle 8: WSOLA Pitch-Locked Stretch, Audio->MIDI Transcriber, Drum Trigger & Sub-Bus Solo" {
+    provide { requiem_core.VstHost.Null, requiem_core.NamHost.Null } {
+        // 1. WSOLA Time-Stretcher: speed up a 220 Hz sine by 1.5x -> duration shrinks 33% while pitch stays ~220 Hz!
+        let sr: f32 = 44100.0
+        let n1: u64 = 33075u64 // 0.75s
+        let sl = Vec.filled(n1, 0.0f32); let sr_b = Vec.filled(n1, 0.0f32)
+        for i in 0..n1 {
+            let v = std.f32.sin(std.f32.TAU * 220.0 * i.to_f32() / sr) * 0.75
+            sl[i] = v; sr_b[i] = v
+        }
+        let orig = LoadedSample { path: "a3.wav", sample_rate: sr, left: move sl, right: move sr_b }
+        let stretched = wsola_time_stretch(orig, 1.5)
+        assert(stretched.left.len() < 24000u64 && stretched.left.len() > 20000u64)
+        let det_hz = detect_pitch_hz(stretched.left.view_of()[4096..6144], sr)
+        assert(det_hz > 210.0 && det_hz < 230.0) // Pitch stayed locked at 220 Hz (NOT 330 Hz varispeed!)
+
+        // 2. Audio-to-MIDI Riff Transcriber: 0.4s A3 (220 Hz = MIDI 57) -> 0.4s E4 (329.63 Hz = MIDI 64)!
+        let n2: u64 = 35280u64
+        let rl = Vec.filled(n2, 0.0f32); let rr = Vec.filled(n2, 0.0f32)
+        for i in 0..n2 {
+            let hz: f32 = if i < 17640u64 { 220.0 } else { 329.6276 }
+            let v = std.f32.sin(std.f32.TAU * hz * i.to_f32() / sr) * 0.70
+            rl[i] = v; rr[i] = v
+        }
+        let riff = LoadedSample { path: "riff.wav", sample_rate: sr, left: move rl, right: move rr }
+        let mnotes = transcribe_audio_to_midi(riff, 120.0, 0.06)
+        assert(mnotes.len() >= 2u64)
+        assert(mnotes[0u64].pitch == 57u8 && mnotes[1u64].pitch == 64u8)
+
+        // 3. Drum Trigger Replacer: Sub Kick (65 Hz) at 0.05s + Metallic Hi-Hat (alternating +/-) at 0.45s!
+        let nd: u64 = 35280u64
+        let dl = Vec.filled(nd, 0.0f32); let dr = Vec.filled(nd, 0.0f32)
+        for k in 0..4410u64 {
+            let env = std.f32.exp(-k.to_f32() / 1200.0)
+            let kv = std.f32.sin(std.f32.TAU * 65.0 * k.to_f32() / sr) * env * 0.90
+            dl[2205u64 + k] += kv; dr[2205u64 + k] += kv
+            let hv: f32 = (if k % 2u64 == 0u64 { 0.85 } else { -0.85 }) * std.f32.exp(-k.to_f32() / 600.0)
+            dl[19845u64 + k] += hv; dr[19845u64 + k] += hv
+        }
+        let d_smp = LoadedSample { path: "drums.wav", sample_rate: sr, left: move dl, right: move dr }
+        let triggers = extract_drum_triggers_to_midi(d_smp, 120.0, 0.60)
+        assert(triggers.len() >= 2u64)
+        assert(triggers[0u64].pitch == 36u8 && triggers[1u64].pitch == 42u8)
+
+        // 4. Full Sub-Bus Mix Console: Soloing Drum Bus isolates DRM Bus + drives live bus_peaks_l[0]!
+        let pb = requiem_core.Project.new_empty()
+        pb.bpm = 120.0; pb.loop_end_beat = 4.0
+        pb.tracks[0u64].bus = 1u8
+        pb.tracks[0u64].instrument = .Sampler { params: requiem_core.SamplerParams.drum_kit() }
+        pb.patterns[0u64].notes.push(requiem_core.Note { id: pb.alloc_id(), pitch: 36u8, start_beat: 0.0, duration_beats: 0.5, velocity: 1.0 })
+        pb.master_fx.drum_bus_solo = true
+        pb.master_fx.drum_bus_sat = 0.5
+        pb.master_fx.drum_bus_low_db = 3.0
+        let cb = RenderCore.new(44100.0, move pb)
+        cb.playing = true
+        let bl = Vec.filled(2048u64, 0.0f32); let br = Vec.filled(2048u64, 0.0f32)
+        cb.render_block(mut bl.items.slice_mut(0u64, 2048u64), mut br.items.slice_mut(0u64, 2048u64))
+        assert(cb.bus_peaks_l[0u64] > 0.05 && cb.bus_peaks_l[1u64] < 0.001)
+    }
+}

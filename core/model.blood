@@ -101,6 +101,7 @@ pub struct AudioClip {
     pub pitch_semitones: f32 = 0.0
     pub source_bpm: f64 = 0.0        // 0 = free 1:1 playback; >0 = tempo-sync rate (project_bpm / source_bpm)
     pub loop_clip: bool = false
+    pub stretch_mode: bool = false   // Pitch-locked WSOLA / phase-aligned grain time-stretching!
 }
 
 @derive(Copy)
@@ -2465,10 +2466,25 @@ pub struct MasterFxParams {
     // Mix Sub-Buses (1=Drum Bus, 2=Guitar Bus, 3=VGM/Synth Bus)
     pub drum_bus_glue: f32 = 0.35
     pub drum_bus_vol: f32 = 1.0
+    pub drum_bus_mute: bool = false
+    pub drum_bus_solo: bool = false
+    pub drum_bus_low_db: f32 = 0.0
+    pub drum_bus_high_db: f32 = 0.0
+    pub drum_bus_sat: f32 = 0.0
     pub guitar_bus_glue: f32 = 0.30
     pub guitar_bus_vol: f32 = 1.0
+    pub guitar_bus_mute: bool = false
+    pub guitar_bus_solo: bool = false
+    pub guitar_bus_low_db: f32 = 0.0
+    pub guitar_bus_high_db: f32 = 0.0
+    pub guitar_bus_sat: f32 = 0.0
     pub synth_bus_glue: f32 = 0.20
     pub synth_bus_vol: f32 = 1.0
+    pub synth_bus_mute: bool = false
+    pub synth_bus_solo: bool = false
+    pub synth_bus_low_db: f32 = 0.0
+    pub synth_bus_high_db: f32 = 0.0
+    pub synth_bus_sat: f32 = 0.0
     // Shared Aux Sends Return Processing (Scoring Stage Hall + Ping-Pong Delay)
     pub aux_reverb_size: f32 = 0.80
     pub aux_delay_div: u8 = 1u8
@@ -3071,10 +3087,11 @@ pub fn Project.split_audio_clip_at(mut p: Project, track_idx: u64, clip_id: u64,
             if split_beat <= st + 0.5 || split_beat >= en - 0.5 { return .None }
             let left_dur_sec = std.f64.max(p.beat_to_seconds(split_beat) - p.beat_to_seconds(st), 0.0)
             let pitch_r = std.f64.exp2(std.f32.clamp(ac.pitch_semitones, -12.0, 12.0).to_f64() / 12.0)
+            let rate_r = if ac.stretch_mode { 1.0 } else { pitch_r }
             let consumed_src = if ac.source_bpm > 20.0 {
-                (split_beat - st) * (60.0 / ac.source_bpm) * pitch_r
+                (split_beat - st) * (60.0 / ac.source_bpm) * rate_r
             } else {
-                left_dur_sec * pitch_r
+                left_dur_sec * rate_r
             }
             let right_off = ac.offset_sec + consumed_src
             if ac.loop_clip && sample_dur > 0.05 {
@@ -3098,6 +3115,7 @@ pub fn Project.split_audio_clip_at(mut p: Project, track_idx: u64, clip_id: u64,
                 pitch_semitones: ac.pitch_semitones,
                 source_bpm: ac.source_bpm,
                 loop_clip: ac.loop_clip,
+                stretch_mode: ac.stretch_mode,
             }
             p.tracks[track_idx].audio_clips[ci].length_beats = split_beat - st
             p.tracks[track_idx].audio_clips[ci].fade_out_sec = 0.008
@@ -3169,6 +3187,80 @@ pub fn note_name(pitch: u8) -> str {
 pub fn is_black_key(pitch: u8) -> bool {
     let pc = pitch % 12u8
     pc == 1u8 || pc == 3u8 || pc == 6u8 || pc == 8u8 || pc == 10u8
+}
+
+/// 6/7/8-String Metal & VGM Guitar Tunings for the synchronized Guitar Tablature / Fretboard view!
+@derive(Copy, Eq)
+pub enum GuitarTuning {
+    EStd6
+    DropD6
+    DropC6
+    BStd7
+    DropG7
+    FSharp8
+}
+
+pub fn GuitarTuning.label(t: GuitarTuning) -> str {
+    match t {
+        .EStd6 => "6-Str E Std"
+        .DropD6 => "6-Str Drop D"
+        .DropC6 => "6-Str Drop C"
+        .BStd7 => "7-Str B Std"
+        .DropG7 => "7-Str Drop G"
+        .FSharp8 => "8-Str F#"
+    }
+}
+
+pub fn GuitarTuning.next(t: GuitarTuning) -> GuitarTuning {
+    match t {
+        .EStd6 => .DropD6
+        .DropD6 => .DropC6
+        .DropC6 => .BStd7
+        .BStd7 => .DropG7
+        .DropG7 => .FSharp8
+        .FSharp8 => .EStd6
+    }
+}
+
+/// Open string MIDI pitches ordered HIGH-to-LOW (matching standard tablature top-to-bottom!).
+pub fn GuitarTuning.string_pitches(t: GuitarTuning) -> Vec<u8> {
+    match t {
+        .EStd6 => [64u8, 59u8, 55u8, 50u8, 45u8, 40u8]
+        .DropD6 => [64u8, 59u8, 55u8, 50u8, 45u8, 38u8]
+        .DropC6 => [62u8, 57u8, 53u8, 48u8, 43u8, 36u8]
+        .BStd7 => [64u8, 59u8, 55u8, 50u8, 45u8, 40u8, 35u8]
+        .DropG7 => [62u8, 57u8, 53u8, 48u8, 43u8, 38u8, 31u8]
+        .FSharp8 => [64u8, 59u8, 55u8, 50u8, 45u8, 40u8, 35u8, 30u8]
+    }
+}
+
+pub fn GuitarTuning.string_names(t: GuitarTuning) -> Vec<str> {
+    match t {
+        .EStd6 => ["e", "B", "G", "D", "A", "E"]
+        .DropD6 => ["e", "B", "G", "D", "A", "D"]
+        .DropC6 => ["d", "A", "F", "C", "G", "C"]
+        .BStd7 => ["e", "B", "G", "D", "A", "E", "B"]
+        .DropG7 => ["d", "A", "F", "C", "G", "D", "G"]
+        .FSharp8 => ["e", "B", "G", "D", "A", "E", "B", "F#"]
+    }
+}
+
+/// Assign a MIDI pitch to the lowest ergonomic `(string_idx_high_to_low, fret_0_to_24)` in `tuning`.
+pub fn assign_guitar_fret(pitch: u8, tuning: GuitarTuning) -> Option<(u64, u8)> {
+    let strings = tuning.string_pitches()
+    let best: Option<(u64, u8)> = .None
+    let best_fret: u8 = 255u8
+    for si in 0..strings.len() {
+        let open_p = strings[si]
+        if pitch >= open_p {
+            let fret = pitch - open_p
+            if fret <= 24u8 && fret < best_fret {
+                best_fret = fret
+                best = .Some((si, fret))
+            }
+        }
+    }
+    best
 }
 
 @derive(Copy, Eq)
@@ -4291,10 +4383,25 @@ pub fn encode_project_json(p: Project) -> str {
     w.field_f32("ceiling_db", p.master_fx.ceiling_db)
     w.field_f32("drum_bus_glue", p.master_fx.drum_bus_glue)
     w.field_f32("drum_bus_vol", p.master_fx.drum_bus_vol)
+    if p.master_fx.drum_bus_mute { w.field_bool("drum_bus_mute", true) }
+    if p.master_fx.drum_bus_solo { w.field_bool("drum_bus_solo", true) }
+    if std.f32.abs(p.master_fx.drum_bus_low_db) > 0.05 { w.field_f32("drum_bus_low_db", p.master_fx.drum_bus_low_db) }
+    if std.f32.abs(p.master_fx.drum_bus_high_db) > 0.05 { w.field_f32("drum_bus_high_db", p.master_fx.drum_bus_high_db) }
+    if p.master_fx.drum_bus_sat > 0.005 { w.field_f32("drum_bus_sat", p.master_fx.drum_bus_sat) }
     w.field_f32("guitar_bus_glue", p.master_fx.guitar_bus_glue)
     w.field_f32("guitar_bus_vol", p.master_fx.guitar_bus_vol)
+    if p.master_fx.guitar_bus_mute { w.field_bool("guitar_bus_mute", true) }
+    if p.master_fx.guitar_bus_solo { w.field_bool("guitar_bus_solo", true) }
+    if std.f32.abs(p.master_fx.guitar_bus_low_db) > 0.05 { w.field_f32("guitar_bus_low_db", p.master_fx.guitar_bus_low_db) }
+    if std.f32.abs(p.master_fx.guitar_bus_high_db) > 0.05 { w.field_f32("guitar_bus_high_db", p.master_fx.guitar_bus_high_db) }
+    if p.master_fx.guitar_bus_sat > 0.005 { w.field_f32("guitar_bus_sat", p.master_fx.guitar_bus_sat) }
     w.field_f32("synth_bus_glue", p.master_fx.synth_bus_glue)
     w.field_f32("synth_bus_vol", p.master_fx.synth_bus_vol)
+    if p.master_fx.synth_bus_mute { w.field_bool("synth_bus_mute", true) }
+    if p.master_fx.synth_bus_solo { w.field_bool("synth_bus_solo", true) }
+    if std.f32.abs(p.master_fx.synth_bus_low_db) > 0.05 { w.field_f32("synth_bus_low_db", p.master_fx.synth_bus_low_db) }
+    if std.f32.abs(p.master_fx.synth_bus_high_db) > 0.05 { w.field_f32("synth_bus_high_db", p.master_fx.synth_bus_high_db) }
+    if p.master_fx.synth_bus_sat > 0.005 { w.field_f32("synth_bus_sat", p.master_fx.synth_bus_sat) }
     w.field_f32("aux_reverb_size", p.master_fx.aux_reverb_size)
     w.field_u64("aux_delay_div", p.master_fx.aux_delay_div.to_u64())
     w.field_f32("aux_delay_fb", p.master_fx.aux_delay_fb)
@@ -4475,6 +4582,7 @@ pub fn encode_project_json(p: Project) -> str {
                 if std.f32.abs(ac.pitch_semitones) > 0.01 { w.field_f32("pitch_semitones", ac.pitch_semitones) }
                 if ac.source_bpm > 1.0 { w.field_f64("source_bpm", ac.source_bpm) }
                 if ac.loop_clip { w.field_bool("loop_clip", true) }
+                if ac.stretch_mode { w.field_bool("stretch_mode", true) }
                 w.end_object()
             }
             w.end_array()
@@ -4734,10 +4842,25 @@ pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
                 ceiling_db: j_f32(mfv, "ceiling_db", -0.3),
                 drum_bus_glue: j_f32(mfv, "drum_bus_glue", 0.35),
                 drum_bus_vol: j_f32(mfv, "drum_bus_vol", 1.0),
+                drum_bus_mute: j_bool(mfv, "drum_bus_mute", false),
+                drum_bus_solo: j_bool(mfv, "drum_bus_solo", false),
+                drum_bus_low_db: std.f32.clamp(j_f32(mfv, "drum_bus_low_db", 0.0), -9.0, 9.0),
+                drum_bus_high_db: std.f32.clamp(j_f32(mfv, "drum_bus_high_db", 0.0), -9.0, 9.0),
+                drum_bus_sat: std.f32.clamp(j_f32(mfv, "drum_bus_sat", 0.0), 0.0, 1.0),
                 guitar_bus_glue: j_f32(mfv, "guitar_bus_glue", 0.30),
                 guitar_bus_vol: j_f32(mfv, "guitar_bus_vol", 1.0),
+                guitar_bus_mute: j_bool(mfv, "guitar_bus_mute", false),
+                guitar_bus_solo: j_bool(mfv, "guitar_bus_solo", false),
+                guitar_bus_low_db: std.f32.clamp(j_f32(mfv, "guitar_bus_low_db", 0.0), -9.0, 9.0),
+                guitar_bus_high_db: std.f32.clamp(j_f32(mfv, "guitar_bus_high_db", 0.0), -9.0, 9.0),
+                guitar_bus_sat: std.f32.clamp(j_f32(mfv, "guitar_bus_sat", 0.0), 0.0, 1.0),
                 synth_bus_glue: j_f32(mfv, "synth_bus_glue", 0.20),
                 synth_bus_vol: j_f32(mfv, "synth_bus_vol", 1.0),
+                synth_bus_mute: j_bool(mfv, "synth_bus_mute", false),
+                synth_bus_solo: j_bool(mfv, "synth_bus_solo", false),
+                synth_bus_low_db: std.f32.clamp(j_f32(mfv, "synth_bus_low_db", 0.0), -9.0, 9.0),
+                synth_bus_high_db: std.f32.clamp(j_f32(mfv, "synth_bus_high_db", 0.0), -9.0, 9.0),
+                synth_bus_sat: std.f32.clamp(j_f32(mfv, "synth_bus_sat", 0.0), 0.0, 1.0),
                 aux_reverb_size: j_f32(mfv, "aux_reverb_size", 0.80),
                 aux_delay_div: std.num.clamp(j_u64(mfv, "aux_delay_div", 1u64), 0u64, 3u64).to_u8(),
                 aux_delay_fb: j_f32(mfv, "aux_delay_fb", 0.40),
@@ -4915,6 +5038,7 @@ pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
                                 pitch_semitones: std.f32.clamp(j_f32(cv, "pitch_semitones", 0.0), -12.0, 12.0),
                                 source_bpm: std.f64.clamp(j_f64(cv, "source_bpm", 0.0), 0.0, 400.0),
                                 loop_clip: j_bool(cv, "loop_clip", false),
+                                stretch_mode: j_bool(cv, "stretch_mode", false),
                             })
                         }
                     }

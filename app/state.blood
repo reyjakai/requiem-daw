@@ -103,10 +103,19 @@ pub enum MasterParamId {
     CeilingDb
     DrumBusGlue
     DrumBusVol
+    DrumBusLowDb
+    DrumBusHighDb
+    DrumBusSat
     GuitarBusGlue
     GuitarBusVol
+    GuitarBusLowDb
+    GuitarBusHighDb
+    GuitarBusSat
     SynthBusGlue
     SynthBusVol
+    SynthBusLowDb
+    SynthBusHighDb
+    SynthBusSat
     AuxRevSize
     AuxDlyFb
     RefGainDb
@@ -411,10 +420,18 @@ pub enum Msg {
     ToggleAudioClipReverse { clip_idx: u64 }
     ToggleAudioClipLoop { clip_idx: u64 }
     ToggleAudioClipTempoSync { clip_idx: u64 }
+    ToggleAudioClipStretch { clip_idx: u64 }
     NormalizeAudioClip { clip_idx: u64 }
     SliceAudioClipToKit { clip_idx: u64 }
+    TranscribeAudioClipToMidi { clip_idx: u64 }
+    ExtractDrumTriggersToTrack { clip_idx: u64 }
     ToggleMixerBuses
+    ToggleBusMute { bus: u8 }
+    ToggleBusSolo { bus: u8 }
     CycleTrackBusIdx { idx: u64 }
+    ToggleGuitarTab
+    CycleGuitarTuning
+    TabClickNote { beat: f64, pitch: u8 }
 
     // Homemade FX Rack & Master Bus editing
     ToggleFx { which: FxToggleId }
@@ -660,6 +677,8 @@ pub struct DawState {
     pub vel_ramp_orig: Vec<(u64, f32)> = []
     pub show_ghost: bool = true
     pub show_vel: bool = true
+    pub show_guitar_tab: bool = false
+    pub guitar_tuning: requiem_core.GuitarTuning = requiem_core.GuitarTuning.DropC6
     pub scale_root: u8 = 4u8        // E (classic Metal / VGM root!)
     pub scale_kind: requiem_core.ScaleKind = requiem_core.ScaleKind.NaturalMinor
     pub pr_zoom_x: f32 = 64.0
@@ -883,6 +902,7 @@ pub fn scan_custom_folder(dir: str, depth: u64, max_items: u64, mut out: Vec<Bro
         let n = e.name
         let ok = n.ends_with(".wav") || n.ends_with(".WAV") ||
                  n.ends_with(".flp") || n.ends_with(".FLP") ||
+                 n.ends_with(".gp5") || n.ends_with(".GP5") ||
                  n.ends_with(".mid") || n.ends_with(".midi") ||
                  n.ends_with(".fst") || n.ends_with(".FST") ||
                  n.ends_with(".prismkit") || n.ends_with(".requiemkit") ||
@@ -2406,9 +2426,69 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 }
             }
         }
+        .ToggleAudioClipStretch { clip_idx } => {
+            if s.selected_track < s.core.project.tracks.len() && clip_idx < s.core.project.tracks[s.selected_track].audio_clips.len() {
+                s.push_undo()
+                let cur = s.core.project.tracks[s.selected_track].audio_clips[clip_idx].stretch_mode
+                s.core.project.tracks[s.selected_track].audio_clips[clip_idx].stretch_mode = !cur
+                if !cur && s.core.project.tracks[s.selected_track].audio_clips[clip_idx].source_bpm < 20.0 {
+                    let b = s.core.project.bpm_at(s.core.project.tracks[s.selected_track].audio_clips[clip_idx].start_beat)
+                    s.core.project.tracks[s.selected_track].audio_clips[clip_idx].source_bpm = b
+                }
+                s.status_msg = if !cur {
+                    "Pitch-Locked Warp (OLA): ON — tempo changes preserve exact musical pitch!"
+                } else {
+                    "Pitch-Locked Warp: OFF (classic tape varispeed)"
+                }
+            }
+        }
         .ToggleMixerBuses => {
             s.show_mixer_buses = !s.show_mixer_buses
             s.status_msg = if s.show_mixer_buses { "Mixer Sub-Bus Dock ON (Drum / Guitar / VGM Buses)" } else { "Mixer Sub-Bus Dock hidden" }
+        }
+        .ToggleBusMute { bus } => {
+            s.push_undo()
+            if bus == 1u8 { s.core.project.master_fx.drum_bus_mute = !s.core.project.master_fx.drum_bus_mute }
+            else if bus == 2u8 { s.core.project.master_fx.guitar_bus_mute = !s.core.project.master_fx.guitar_bus_mute }
+            else if bus == 3u8 { s.core.project.master_fx.synth_bus_mute = !s.core.project.master_fx.synth_bus_mute }
+            s.status_msg = "Toggled ${requiem_core.mix_bus_label(bus)} Mute"
+        }
+        .ToggleBusSolo { bus } => {
+            s.push_undo()
+            if bus == 1u8 { s.core.project.master_fx.drum_bus_solo = !s.core.project.master_fx.drum_bus_solo }
+            else if bus == 2u8 { s.core.project.master_fx.guitar_bus_solo = !s.core.project.master_fx.guitar_bus_solo }
+            else if bus == 3u8 { s.core.project.master_fx.synth_bus_solo = !s.core.project.master_fx.synth_bus_solo }
+            s.status_msg = "Toggled ${requiem_core.mix_bus_label(bus)} Solo"
+        }
+        .ToggleGuitarTab => {
+            s.show_guitar_tab = !s.show_guitar_tab
+            s.status_msg = if s.show_guitar_tab { "Guitar Tablature Strip: ON (${s.guitar_tuning.label()})" } else { "Guitar Tablature Strip: OFF" }
+        }
+        .CycleGuitarTuning => {
+            s.guitar_tuning = s.guitar_tuning.next()
+            s.status_msg = "Guitar Tab Tuning: ${s.guitar_tuning.label()}"
+        }
+        .TabClickNote { beat, pitch } => {
+            if s.active_pattern_index() is .Some(pix) && s.selected_track < s.core.project.tracks.len() {
+                s.push_undo()
+                let step = 4.0 / std.num.max(s.snap_div, 1u64).to_f64()
+                let sb = std.f64.floor(beat / step) * step
+                let nid = s.core.project.alloc_id()
+                s.core.project.patterns[pix].notes.push(requiem_core.Note {
+                    id: nid,
+                    pitch,
+                    start_beat: sb,
+                    duration_beats: std.f64.max(step, 0.25),
+                    velocity: 0.90,
+                })
+                let tid = s.core.project.tracks[s.selected_track].id
+                if s.audition_pitch is .Some(old_p) {
+                    s.core.preview_note_off(tid, old_p)
+                }
+                s.audition_pitch = .Some(pitch)
+                s.core.preview_note_on(tid, pitch, 0.88)
+                s.status_msg = "Placed open string ${requiem_core.note_name(pitch)} on Tab @ beat ${fmt_f1(sb.to_f32())}"
+            }
         }
         .CycleTrackBusIdx { idx } => {
             if idx < s.core.project.tracks.len() {
@@ -2451,146 +2531,222 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                     s.core.project.tracks[src_idx].name.clone()
                 }
                 if s.core.get_track_audio_sample(tid, ac.sample_idx) is .Some(raw_smp) {
-                    // Resample the EXACT heard clip window (respecting pitch_semitones, source_bpm tempo-sync,
-                    // loop_clip tiling, reverse, offset_sec, gain & norm_gain at session sample rate!)
-                    let slen = std.num.min(raw_smp.left.len(), raw_smp.right.len())
-                    if slen < 2u64 {
-                        s.status_msg = "Could not slice Audio Clip (sample empty)"
-                    } else {
-                    let out_sr = std.f64.clamp(s.core.sample_rate.to_f64(), 8000.0, 384000.0)
-                    let src_sr = std.f64.clamp(raw_smp.sample_rate.to_f64(), 8000.0, 384000.0)
                     let sec_ac_start = s.core.project.beat_to_seconds(ac.start_beat)
-                    let sec_ac_end = s.core.project.beat_to_seconds(ac.start_beat + ac.length_beats)
-                    let clip_sec = std.f64.max(sec_ac_end - sec_ac_start, 0.1)
-                    let win_f = std.num.clamp(std.f64.round(clip_sec * out_sr).to_u64(), 128u64, 44100u64 * 120u64)
-                    let sample_dur = (slen - 1u64).to_f64() / src_sr
-                    let rev_anchor = std.f64.max(sample_dur - std.f64.clamp(ac.offset_sec, 0.0, sample_dur), 0.0)
-                    let pitch_r = std.f64.exp2(std.f32.clamp(ac.pitch_semitones, -12.0, 12.0).to_f64() / 12.0)
-                    let loop_span = std.f64.max(if ac.reversed { rev_anchor } else { sample_dur - std.f64.clamp(ac.offset_sec, 0.0, sample_dur) }, 0.05)
-                    let seam_xf = std.f64.min(0.006, loop_span * 0.15)
-                    let g_tot = std.f32.clamp(ac.gain * ac.norm_gain, 0.05, 4.0)
-                    let wl: Vec<f32> = Vec.with_capacity(win_f)
-                    let wr: Vec<f32> = Vec.with_capacity(win_f)
-                    for k in 0..win_f {
-                        let rel_sec = k.to_f64() / out_sr
-                        let scaled_t = if ac.source_bpm > 20.0 {
-                            let cur_b = s.core.project.seconds_to_beat(sec_ac_start + rel_sec)
-                            std.f64.max(cur_b - ac.start_beat, 0.0) * (60.0 / ac.source_bpm) * pitch_r
-                        } else {
-                            rel_sec * pitch_r
-                        }
-                        let loop_env: f32 = 1.0
-                        if ac.loop_clip && loop_span > 0.05 {
-                            let cyc = std.f64.floor(scaled_t / loop_span)
-                            scaled_t -= cyc * loop_span
-                            if cyc > 0.0 && scaled_t < seam_xf { loop_env *= (scaled_t / seam_xf).to_f32() }
-                            if loop_span - scaled_t < seam_xf { loop_env *= ((loop_span - scaled_t) / seam_xf).to_f32() }
-                        }
-                        let src_sec = if ac.reversed { rev_anchor - scaled_t } else { scaled_t + ac.offset_sec }
-                        if src_sec >= 0.0 && src_sec <= sample_dur {
-                            let pos_f = std.f64.min(src_sec * src_sr, (slen - 1u64).to_f64() - 0.0001)
-                            let i0 = std.num.min(pos_f.to_u64(), slen - 2u64)
-                            let frac = std.f32.clamp((pos_f - i0.to_f64()).to_f32(), 0.0, 1.0)
-                            let lv = raw_smp.left[i0] + (raw_smp.left[i0 + 1u64] - raw_smp.left[i0]) * frac
-                            let rv = raw_smp.right[i0] + (raw_smp.right[i0 + 1u64] - raw_smp.right[i0]) * frac
-                            wl.push(std.f32.clamp(lv * g_tot * loop_env, -1.0, 1.0))
-                            wr.push(std.f32.clamp(rv * g_tot * loop_env, -1.0, 1.0))
-                        } else {
-                            wl.push(0.0)
-                            wr.push(0.0)
-                        }
-                    }
-                    let win_smp = requiem_dsp.LoadedSample {
-                        path: raw_smp.path.clone(),
-                        sample_rate: out_sr.to_f32(),
-                        left: move wl,
-                        right: move wr,
-                    }
-                    let sliced = requiem_dsp.slice_audio_to_kit(win_smp, "${nm} Slices", 16u64, 0.58)
-                    let kit = move sliced.0
-                    let slice_times = move sliced.1
-                    if !kit.regions.is_empty() {
-                        // Persist sliced kit to `.prismkit` on disk so Undo/Redo, Save/Reload & DuplicateTrack NEVER lose it!
-                        let clean = requiem_core.sanitize_filename_stem(nm)
-                        let stamp = requiem_native.monotonic_ms()
-                        let kdir = if requiem_native.env_appdata() is .Some(ad) {
-                            std.path.join(ad, "RequiemDAW/kits")
-                        } else {
-                            "kits"
-                        }
-                        let _ = std.sys.Fs.make_dir_all(kdir) catch { _ => () }
-                        let kpath = std.path.join(kdir, "sliced_${clean}_${stamp}.prismkit")
-                        let kbytes = requiem_core.encode_kit_bytes(kit)
-                        let wrote_kit = try { std.sys.Fs.write(kpath, kbytes)?; true } catch { _ => false }
-                        let saved_kpath: Option<str> = if wrote_kit { .Some(kpath.clone()) } else { .None }
-
-                        s.push_undo()
-                        s.core.project.tracks[src_idx].mute = true
-                        let new_tid = s.core.project.alloc_id()
-                        let pat_id = s.core.project.alloc_id()
-                        let cid = s.core.project.alloc_id()
-                        let notes: Vec<requiem_core.Note> = []
-                        let num_s = slice_times.len()
-                        for k in 0..num_s {
-                            // Exact tempo-mapped beat conversion across any mid-clip tempo markers!
-                            let sb = std.f64.max(s.core.project.seconds_to_beat(sec_ac_start + slice_times[k]) - ac.start_beat, 0.0)
-                            let eb = if k + 1u64 < num_s {
-                                std.f64.max(s.core.project.seconds_to_beat(sec_ac_start + slice_times[k + 1u64]) - ac.start_beat, sb + 0.125)
+                    if s.render_audio_clip_window(ac, raw_smp) is .Some(win_smp) {
+                        let sliced = requiem_dsp.slice_audio_to_kit(win_smp, "${nm} Slices", 16u64, 0.58)
+                        let kit = move sliced.0
+                        let slice_times = move sliced.1
+                        if !kit.regions.is_empty() {
+                            // Persist sliced kit to `.prismkit` on disk so Undo/Redo, Save/Reload & DuplicateTrack NEVER lose it!
+                            let clean = requiem_core.sanitize_filename_stem(nm)
+                            let stamp = requiem_native.monotonic_ms()
+                            let kdir = if requiem_native.env_appdata() is .Some(ad) {
+                                std.path.join(ad, "RequiemDAW/kits")
                             } else {
-                                ac.length_beats
+                                "kits"
                             }
-                            let dur = std.f64.max(eb - sb, 0.125)
-                            let nid = s.core.project.alloc_id()
-                            notes.push(requiem_core.Note {
-                                id: nid,
-                                pitch: (36u64 + k).to_u8(),
-                                start_beat: sb,
-                                duration_beats: dur,
-                                velocity: 0.92,
-                            })
-                        }
-                        let plen = std.f64.max(ac.length_beats, 1.0)
-                        s.core.project.patterns.push(requiem_core.Pattern {
-                            id: pat_id,
-                            name: "${nm} Chopped",
-                            length_beats: plen,
-                            notes: move notes,
-                        })
-                        let new_tr = requiem_core.Track {
-                            id: new_tid,
-                            name: "${nm} (Sliced Kit)",
-                            color: requiem_core.track_palette(s.core.project.tracks.len()),
-                            instrument: .Vst {
-                                params: requiem_core.VstPluginParams {
-                                    plugin_name: "${nm} Slices",
-                                    plugin_path: "",
-                                    kit_path: move saved_kpath,
-                                    backend_mode: .PortableKit,
-                                    is_drum_kit: true,
-                                },
-                            },
-                            volume: 0.92,
-                            bus: 1u8,
-                            clips: [requiem_core.PlaylistClip {
-                                id: cid,
-                                pattern_id: pat_id,
-                                start_beat: ac.start_beat,
+                            let _ = std.sys.Fs.make_dir_all(kdir) catch { _ => () }
+                            let kpath = std.path.join(kdir, "sliced_${clean}_${stamp}.prismkit")
+                            let kbytes = requiem_core.encode_kit_bytes(kit)
+                            let wrote_kit = try { std.sys.Fs.write(kpath, kbytes)?; true } catch { _ => false }
+                            let saved_kpath: Option<str> = if wrote_kit { .Some(kpath.clone()) } else { .None }
+
+                            s.push_undo()
+                            s.core.project.tracks[src_idx].mute = true
+                            let new_tid = s.core.project.alloc_id()
+                            let pat_id = s.core.project.alloc_id()
+                            let cid = s.core.project.alloc_id()
+                            let notes: Vec<requiem_core.Note> = []
+                            let num_s = slice_times.len()
+                            for k in 0..num_s {
+                                // Exact tempo-mapped beat conversion across any mid-clip tempo markers!
+                                let sb = std.f64.max(s.core.project.seconds_to_beat(sec_ac_start + slice_times[k]) - ac.start_beat, 0.0)
+                                let eb = if k + 1u64 < num_s {
+                                    std.f64.max(s.core.project.seconds_to_beat(sec_ac_start + slice_times[k + 1u64]) - ac.start_beat, sb + 0.125)
+                                } else {
+                                    ac.length_beats
+                                }
+                                let dur = std.f64.max(eb - sb, 0.125)
+                                let nid = s.core.project.alloc_id()
+                                notes.push(requiem_core.Note {
+                                    id: nid,
+                                    pitch: (36u64 + k).to_u8(),
+                                    start_beat: sb,
+                                    duration_beats: dur,
+                                    velocity: 0.92,
+                                })
+                            }
+                            let plen = std.f64.max(ac.length_beats, 1.0)
+                            s.core.project.patterns.push(requiem_core.Pattern {
+                                id: pat_id,
+                                name: "${nm} Chopped",
                                 length_beats: plen,
-                            }],
+                                notes: move notes,
+                            })
+                            let new_tr = requiem_core.Track {
+                                id: new_tid,
+                                name: "${nm} (Sliced Kit)",
+                                color: requiem_core.track_palette(s.core.project.tracks.len()),
+                                instrument: .Vst {
+                                    params: requiem_core.VstPluginParams {
+                                        plugin_name: "${nm} Slices",
+                                        plugin_path: "",
+                                        kit_path: move saved_kpath,
+                                        backend_mode: .PortableKit,
+                                        is_drum_kit: true,
+                                    },
+                                },
+                                volume: 0.92,
+                                bus: 1u8,
+                                clips: [requiem_core.PlaylistClip {
+                                    id: cid,
+                                    pattern_id: pat_id,
+                                    start_beat: ac.start_beat,
+                                    length_beats: plen,
+                                }],
+                            }
+                            s.core.project.tracks.push(move new_tr)
+                            s.core.sync_slots()
+                            s.core.set_track_kit(new_tid, .Some(move kit))
+                            s.track_states.push(.Ready)
+                            s.selected_track = s.core.project.tracks.len() - 1u64
+                            s.selected_pattern_id = pat_id
+                            s.selected_clip_id = .Some(cid)
+                            s.sync_selection_and_track_states()
+                            s.auto_focus_roll_pitch()
+                            s.status_msg = "Sliced '${nm}' -> ${num_s} GM pads (.prismkit saved) + auto-stamped groove (source muted)!"
+                        } else {
+                            s.status_msg = "Could not slice Audio Clip (clip too short)"
                         }
-                        s.core.project.tracks.push(move new_tr)
-                        s.core.sync_slots()
-                        s.core.set_track_kit(new_tid, .Some(move kit))
-                        s.track_states.push(.Ready)
-                        s.selected_track = s.core.project.tracks.len() - 1u64
-                        s.selected_pattern_id = pat_id
-                        s.selected_clip_id = .Some(cid)
-                        s.sync_selection_and_track_states()
-                        s.auto_focus_roll_pitch()
-                        s.status_msg = "Sliced '${nm}' -> ${num_s} GM pads (.prismkit saved) + auto-stamped groove (source muted)!"
                     } else {
-                        s.status_msg = "Could not slice Audio Clip (clip too short)"
+                        s.status_msg = "Could not slice Audio Clip (sample empty)"
                     }
+                } else {
+                    s.status_msg = "Audio Clip sample buffer not loaded"
+                }
+            }
+        }
+        .TranscribeAudioClipToMidi { clip_idx } => {
+            if s.selected_track < s.core.project.tracks.len() && clip_idx < s.core.project.tracks[s.selected_track].audio_clips.len() {
+                let src_idx = s.selected_track
+                let tid = s.core.project.tracks[src_idx].id
+                let ac = s.core.project.tracks[src_idx].audio_clips[clip_idx]
+                let nm = if ac.sample_idx < s.core.project.tracks[src_idx].audio_clip_paths.len() {
+                    requiem_core.file_basename(s.core.project.tracks[src_idx].audio_clip_paths[ac.sample_idx])
+                } else {
+                    s.core.project.tracks[src_idx].name.clone()
+                }
+                if s.core.get_track_audio_sample(tid, ac.sample_idx) is .Some(raw_smp) {
+                    let sec_ac_start = s.core.project.beat_to_seconds(ac.start_beat)
+                    if s.render_audio_clip_window(ac, raw_smp) is .Some(win_smp) {
+                        // Transcribe at 60 BPM (1 beat == 1.0 sec) so we can map exact wall-clock seconds via `seconds_to_beat`!
+                        let notes = requiem_dsp.transcribe_audio_to_midi(win_smp, 60.0, 0.05)
+                        if !notes.is_empty() {
+                            s.push_undo()
+                            let new_tid = s.core.project.alloc_id()
+                            let pat_id = s.core.project.alloc_id()
+                            let cid = s.core.project.alloc_id()
+                            let fixed_notes: Vec<requiem_core.Note> = []
+                            let max_end = std.f64.max(ac.length_beats, 4.0)
+                            for n in notes {
+                                let sb = std.f64.max(s.core.project.seconds_to_beat(sec_ac_start + n.start_beat) - ac.start_beat, 0.0)
+                                let eb = std.f64.max(s.core.project.seconds_to_beat(sec_ac_start + n.start_beat + n.duration_beats) - ac.start_beat, sb + 0.125)
+                                let nid = s.core.project.alloc_id()
+                                if eb > max_end { max_end = eb }
+                                fixed_notes.push(requiem_core.Note {
+                                    id: nid, pitch: n.pitch, start_beat: sb,
+                                    duration_beats: eb - sb, velocity: n.velocity,
+                                })
+                            }
+                            let ncnt = fixed_notes.len()
+                            s.core.project.patterns.push(requiem_core.Pattern {
+                                id: pat_id, name: "${nm} MIDI", length_beats: max_end, notes: move fixed_notes,
+                            })
+                            s.core.project.tracks.push(requiem_core.Track {
+                                id: new_tid,
+                                name: "${nm} (Transcribed)",
+                                color: requiem_core.track_palette(s.core.project.tracks.len()),
+                                instrument: .Synth { params: requiem_core.SynthParams.preset_sovereign_16bit_lead() },
+                                volume: 0.85,
+                                bus: 3u8,
+                                clips: [requiem_core.PlaylistClip { id: cid, pattern_id: pat_id, start_beat: ac.start_beat, length_beats: max_end }],
+                            })
+                            s.core.sync_slots()
+                            s.track_states.push(.Ready)
+                            s.selected_track = s.core.project.tracks.len() - 1u64
+                            s.selected_pattern_id = pat_id
+                            s.selected_clip_id = .Some(cid)
+                            s.sync_selection_and_track_states()
+                            s.auto_focus_roll_pitch()
+                            s.status_msg = "Transcribed '${nm}' -> ${ncnt} MIDI notes on new Synth track!"
+                        } else {
+                            s.status_msg = "No clear monophonic pitches detected in '${nm}'"
+                        }
+                    } else {
+                        s.status_msg = "Audio Clip sample is empty"
+                    }
+                } else {
+                    s.status_msg = "Audio Clip sample buffer not loaded"
+                }
+            }
+        }
+        .ExtractDrumTriggersToTrack { clip_idx } => {
+            if s.selected_track < s.core.project.tracks.len() && clip_idx < s.core.project.tracks[s.selected_track].audio_clips.len() {
+                let src_idx = s.selected_track
+                let tid = s.core.project.tracks[src_idx].id
+                let ac = s.core.project.tracks[src_idx].audio_clips[clip_idx]
+                let nm = if ac.sample_idx < s.core.project.tracks[src_idx].audio_clip_paths.len() {
+                    requiem_core.file_basename(s.core.project.tracks[src_idx].audio_clip_paths[ac.sample_idx])
+                } else {
+                    s.core.project.tracks[src_idx].name.clone()
+                }
+                if s.core.get_track_audio_sample(tid, ac.sample_idx) is .Some(raw_smp) {
+                    let sec_ac_start = s.core.project.beat_to_seconds(ac.start_beat)
+                    if s.render_audio_clip_window(ac, raw_smp) is .Some(win_smp) {
+                        let notes = requiem_dsp.extract_drum_triggers_to_midi(win_smp, 60.0, 0.62)
+                        if !notes.is_empty() {
+                            s.push_undo()
+                            let new_tid = s.core.project.alloc_id()
+                            let pat_id = s.core.project.alloc_id()
+                            let cid = s.core.project.alloc_id()
+                            let fixed_notes: Vec<requiem_core.Note> = []
+                            let max_end = std.f64.max(ac.length_beats, 4.0)
+                            for n in notes {
+                                let sb = std.f64.max(s.core.project.seconds_to_beat(sec_ac_start + n.start_beat) - ac.start_beat, 0.0)
+                                let nid = s.core.project.alloc_id()
+                                if sb + 0.25 > max_end { max_end = sb + 0.25 }
+                                fixed_notes.push(requiem_core.Note {
+                                    id: nid, pitch: n.pitch, start_beat: sb,
+                                    duration_beats: 0.25, velocity: n.velocity,
+                                })
+                            }
+                            let ncnt = fixed_notes.len()
+                            s.core.project.patterns.push(requiem_core.Pattern {
+                                id: pat_id, name: "${nm} Triggers", length_beats: max_end, notes: move fixed_notes,
+                            })
+                            s.core.project.tracks.push(requiem_core.Track {
+                                id: new_tid,
+                                name: "${nm} (Drum Trig)",
+                                color: requiem_core.track_palette(s.core.project.tracks.len()),
+                                instrument: .Sampler { params: requiem_core.SamplerParams.drum_kit() },
+                                volume: 0.90,
+                                bus: 1u8,
+                                fx: requiem_core.TrackFxParams { drum_fx_enabled: true, drum_punch: 0.50, drum_smash: 0.35 },
+                                clips: [requiem_core.PlaylistClip { id: cid, pattern_id: pat_id, start_beat: ac.start_beat, length_beats: max_end }],
+                            })
+                            s.core.sync_slots()
+                            s.track_states.push(.Ready)
+                            s.selected_track = s.core.project.tracks.len() - 1u64
+                            s.selected_pattern_id = pat_id
+                            s.selected_clip_id = .Some(cid)
+                            s.sync_selection_and_track_states()
+                            s.auto_focus_roll_pitch()
+                            s.status_msg = "Extracted ${ncnt} Kick/Snare/Hat triggers -> Metal Drum Kit track!"
+                        } else {
+                            s.status_msg = "No percussive drum transients detected in '${nm}'"
+                        }
+                    } else {
+                        s.status_msg = "Audio Clip sample is empty"
                     }
                 } else {
                     s.status_msg = "Audio Clip sample buffer not loaded"
@@ -3150,10 +3306,19 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 .CeilingDb => s.core.project.master_fx.ceiling_db = -3.0 + v * 2.9
                 .DrumBusGlue => s.core.project.master_fx.drum_bus_glue = v
                 .DrumBusVol => s.core.project.master_fx.drum_bus_vol = v * 1.5
+                .DrumBusLowDb => s.core.project.master_fx.drum_bus_low_db = v * 12.0 - 6.0
+                .DrumBusHighDb => s.core.project.master_fx.drum_bus_high_db = v * 12.0 - 6.0
+                .DrumBusSat => s.core.project.master_fx.drum_bus_sat = v
                 .GuitarBusGlue => s.core.project.master_fx.guitar_bus_glue = v
                 .GuitarBusVol => s.core.project.master_fx.guitar_bus_vol = v * 1.5
+                .GuitarBusLowDb => s.core.project.master_fx.guitar_bus_low_db = v * 12.0 - 6.0
+                .GuitarBusHighDb => s.core.project.master_fx.guitar_bus_high_db = v * 12.0 - 6.0
+                .GuitarBusSat => s.core.project.master_fx.guitar_bus_sat = v
                 .SynthBusGlue => s.core.project.master_fx.synth_bus_glue = v
                 .SynthBusVol => s.core.project.master_fx.synth_bus_vol = v * 1.5
+                .SynthBusLowDb => s.core.project.master_fx.synth_bus_low_db = v * 12.0 - 6.0
+                .SynthBusHighDb => s.core.project.master_fx.synth_bus_high_db = v * 12.0 - 6.0
+                .SynthBusSat => s.core.project.master_fx.synth_bus_sat = v
                 .AuxRevSize => s.core.project.master_fx.aux_reverb_size = 0.2 + v * 0.8
                 .AuxDlyFb => s.core.project.master_fx.aux_delay_fb = v * 0.84
                 .RefGainDb => s.core.project.master_fx.ref_gain_db = -18.0 + v * 24.0
@@ -3162,13 +3327,31 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             s.autosave_dirty = true
         }
         .ApplyMasterPreset { kind } => {
-            let prev = s.core.project.master_fx
-            s.core.project.master_fx = match kind {
-                .MetalMaster => requiem_core.MasterFxParams { glue_comp: 0.55, low_db: 1.8, high_db: 1.5, stereo_width: 1.18, mono_bass_hz: prev.mono_bass_hz, ceiling_db: -0.2, drum_bus_glue: prev.drum_bus_glue, drum_bus_vol: prev.drum_bus_vol, guitar_bus_glue: prev.guitar_bus_glue, guitar_bus_vol: prev.guitar_bus_vol, synth_bus_glue: prev.synth_bus_glue, synth_bus_vol: prev.synth_bus_vol, aux_reverb_size: prev.aux_reverb_size, aux_delay_div: prev.aux_delay_div, aux_delay_fb: prev.aux_delay_fb, ref_active: prev.ref_active, ref_gain_db: prev.ref_gain_db }
-                .VgmArcade => requiem_core.MasterFxParams { glue_comp: 0.38, low_db: 1.2, high_db: 2.2, stereo_width: 1.25, mono_bass_hz: prev.mono_bass_hz, ceiling_db: -0.3, drum_bus_glue: prev.drum_bus_glue, drum_bus_vol: prev.drum_bus_vol, guitar_bus_glue: prev.guitar_bus_glue, guitar_bus_vol: prev.guitar_bus_vol, synth_bus_glue: prev.synth_bus_glue, synth_bus_vol: prev.synth_bus_vol, aux_reverb_size: prev.aux_reverb_size, aux_delay_div: prev.aux_delay_div, aux_delay_fb: prev.aux_delay_fb, ref_active: prev.ref_active, ref_gain_db: prev.ref_gain_db }
-                .CleanFlat => requiem_core.MasterFxParams { glue_comp: 0.0, low_db: 0.0, high_db: 0.0, stereo_width: 1.0, mono_bass_hz: prev.mono_bass_hz, ceiling_db: -0.3, drum_bus_glue: prev.drum_bus_glue, drum_bus_vol: prev.drum_bus_vol, guitar_bus_glue: prev.guitar_bus_glue, guitar_bus_vol: prev.guitar_bus_vol, synth_bus_glue: prev.synth_bus_glue, synth_bus_vol: prev.synth_bus_vol, aux_reverb_size: prev.aux_reverb_size, aux_delay_div: prev.aux_delay_div, aux_delay_fb: prev.aux_delay_fb, ref_active: prev.ref_active, ref_gain_db: prev.ref_gain_db }
+            s.push_undo()
+            match kind {
+                .MetalMaster => {
+                    s.core.project.master_fx.glue_comp = 0.55
+                    s.core.project.master_fx.low_db = 1.8
+                    s.core.project.master_fx.high_db = 1.5
+                    s.core.project.master_fx.stereo_width = 1.18
+                    s.core.project.master_fx.ceiling_db = -0.2
+                }
+                .VgmArcade => {
+                    s.core.project.master_fx.glue_comp = 0.38
+                    s.core.project.master_fx.low_db = 1.2
+                    s.core.project.master_fx.high_db = 2.2
+                    s.core.project.master_fx.stereo_width = 1.25
+                    s.core.project.master_fx.ceiling_db = -0.3
+                }
+                .CleanFlat => {
+                    s.core.project.master_fx.glue_comp = 0.0
+                    s.core.project.master_fx.low_db = 0.0
+                    s.core.project.master_fx.high_db = 0.0
+                    s.core.project.master_fx.stereo_width = 1.0
+                    s.core.project.master_fx.ceiling_db = -0.3
+                }
             }
-            s.status_msg = "Applied Master Bus mastering preset"
+            s.status_msg = "Applied Master Bus mastering preset (Sub-Bus settings preserved)"
         }
         .CycleMasterMonoBass => {
             let cur = s.core.project.master_fx.mono_bass_hz
@@ -4144,6 +4327,7 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                         pitch_semitones: ac.pitch_semitones,
                         source_bpm: ac.source_bpm,
                         loop_clip: ac.loop_clip,
+                        stretch_mode: ac.stretch_mode,
                     })
                     if n_st + ac.length_beats > s.core.project.loop_end_beat {
                         s.core.project.loop_end_beat = n_st + ac.length_beats
@@ -5053,13 +5237,19 @@ pub fn DawState.export_stems_formatted(mut s: DawState, out_dir: str) -> u64 nee
     let count: u64 = 0u64
     if s.export_master_to_path(std.path.join(out_dir, "00_Master.${ext}")) { count += 1u64 }
 
-    // Save mute/solo state so live VSTs & samples stay intact while rendering each isolated stem!
+    // Save mute/solo state (including Sub-Bus solos!) so live VSTs & samples stay intact while rendering each isolated stem!
     let saved_mutes: Vec<bool> = []
     let saved_solos: Vec<bool> = []
     for tr in s.core.project.tracks {
         saved_mutes.push(tr.mute)
         saved_solos.push(tr.solo)
     }
+    let sv_bs_drm = s.core.project.master_fx.drum_bus_solo
+    let sv_bs_gtr = s.core.project.master_fx.guitar_bus_solo
+    let sv_bs_vgm = s.core.project.master_fx.synth_bus_solo
+    s.core.project.master_fx.drum_bus_solo = false
+    s.core.project.master_fx.guitar_bus_solo = false
+    s.core.project.master_fx.synth_bus_solo = false
 
     for ti in 0..s.core.project.tracks.len() {
         if saved_mutes[ti] { continue }
@@ -5076,7 +5266,96 @@ pub fn DawState.export_stems_formatted(mut s: DawState, out_dir: str) -> u64 nee
         s.core.project.tracks[j].mute = saved_mutes[j]
         s.core.project.tracks[j].solo = saved_solos[j]
     }
+    s.core.project.master_fx.drum_bus_solo = sv_bs_drm
+    s.core.project.master_fx.guitar_bus_solo = sv_bs_gtr
+    s.core.project.master_fx.synth_bus_solo = sv_bs_vgm
     count
+}
+
+/// Render the exact heard AudioClip window (respecting offset_sec, reverse, loop_clip, source_bpm, pitch_semitones,
+/// WSOLA pitch-locked stretch_mode, gain & norm_gain!) for Slicer, Audio->MIDI Transcriber & Drum Trigger!
+priv fn DawState.render_audio_clip_window(
+    s: DawState,
+    ac: requiem_core.AudioClip,
+    raw_smp: requiem_dsp.LoadedSample,
+) -> Option<requiem_dsp.LoadedSample> {
+    let slen = std.num.min(raw_smp.left.len(), raw_smp.right.len())
+    if slen < 2u64 { return .None }
+    let out_sr = std.f64.clamp(s.core.sample_rate.to_f64(), 8000.0, 384000.0)
+    let src_sr = std.f64.clamp(raw_smp.sample_rate.to_f64(), 8000.0, 384000.0)
+    let sec_ac_start = s.core.project.beat_to_seconds(ac.start_beat)
+    let sec_ac_end = s.core.project.beat_to_seconds(ac.start_beat + ac.length_beats)
+    let clip_sec = std.f64.max(sec_ac_end - sec_ac_start, 0.1)
+    let win_f = std.num.clamp(std.f64.round(clip_sec * out_sr).to_u64(), 128u64, 44100u64 * 120u64)
+    let sample_dur = (slen - 1u64).to_f64() / src_sr
+    let rev_anchor = std.f64.max(sample_dur - std.f64.clamp(ac.offset_sec, 0.0, sample_dur), 0.0)
+    let pitch_r = std.f64.exp2(std.f32.clamp(ac.pitch_semitones, -12.0, 12.0).to_f64() / 12.0)
+    let loop_span = std.f64.max(if ac.reversed { rev_anchor } else { sample_dur - std.f64.clamp(ac.offset_sec, 0.0, sample_dur) }, 0.05)
+    let seam_xf = std.f64.min(0.006, loop_span * 0.15)
+    let g_tot = std.f32.clamp(ac.gain * ac.norm_gain, 0.05, 4.0)
+
+    // If WSOLA pitch-locked stretch_mode is enabled with tempo-sync, pre-stretch via WSOLA!
+    if ac.stretch_mode && ac.source_bpm > 20.0 {
+        let proj_bpm = std.f64.max(s.core.project.bpm_at(ac.start_beat), 20.0)
+        let speed_r = std.f64.clamp(proj_bpm / ac.source_bpm, 0.35, 3.0)
+        let stretched = requiem_dsp.wsola_time_stretch(raw_smp, speed_r)
+        let st_len = std.num.min(stretched.left.len(), stretched.right.len())
+        if st_len >= 2u64 {
+            let st_sr = std.f64.clamp(stretched.sample_rate.to_f64(), 8000.0, 384000.0)
+            let st_dur = (st_len - 1u64).to_f64() / st_sr
+            let st_off = std.f64.clamp(ac.offset_sec / speed_r, 0.0, st_dur)
+            let st_rev = std.f64.max(st_dur - st_off, 0.0)
+            let st_span = std.f64.max(if ac.reversed { st_rev } else { st_dur - st_off }, 0.05)
+            let wl: Vec<f32> = Vec.with_capacity(win_f)
+            let wr: Vec<f32> = Vec.with_capacity(win_f)
+            for k in 0..win_f {
+                let t = k.to_f64() / out_sr
+                let lt = if ac.loop_clip && st_span > 0.05 { t - std.f64.floor(t / st_span) * st_span } else { t }
+                let ssec = if ac.reversed { st_rev - lt } else { lt + st_off }
+                if ssec >= 0.0 && ssec <= st_dur {
+                    let pf = std.f64.min(ssec * st_sr, (st_len - 1u64).to_f64() - 0.0001)
+                    let i0 = std.num.min(pf.to_u64(), st_len - 2u64)
+                    let fr = std.f32.clamp((pf - i0.to_f64()).to_f32(), 0.0, 1.0)
+                    wl.push(std.f32.clamp((stretched.left[i0] + (stretched.left[i0 + 1u64] - stretched.left[i0]) * fr) * g_tot, -1.0, 1.0))
+                    wr.push(std.f32.clamp((stretched.right[i0] + (stretched.right[i0 + 1u64] - stretched.right[i0]) * fr) * g_tot, -1.0, 1.0))
+                } else { wl.push(0.0); wr.push(0.0) }
+            }
+            return .Some(requiem_dsp.LoadedSample { path: raw_smp.path.clone(), sample_rate: out_sr.to_f32(), left: move wl, right: move wr })
+        }
+    }
+
+    let wl: Vec<f32> = Vec.with_capacity(win_f)
+    let wr: Vec<f32> = Vec.with_capacity(win_f)
+    for k in 0..win_f {
+        let rel_sec = k.to_f64() / out_sr
+        let scaled_t = if ac.source_bpm > 20.0 {
+            let cur_b = s.core.project.seconds_to_beat(sec_ac_start + rel_sec)
+            std.f64.max(cur_b - ac.start_beat, 0.0) * (60.0 / ac.source_bpm) * pitch_r
+        } else {
+            rel_sec * pitch_r
+        }
+        let loop_env: f32 = 1.0
+        if ac.loop_clip && loop_span > 0.05 {
+            let cyc = std.f64.floor(scaled_t / loop_span)
+            scaled_t -= cyc * loop_span
+            if cyc > 0.0 && scaled_t < seam_xf { loop_env *= (scaled_t / seam_xf).to_f32() }
+            if loop_span - scaled_t < seam_xf { loop_env *= ((loop_span - scaled_t) / seam_xf).to_f32() }
+        }
+        let src_sec = if ac.reversed { rev_anchor - scaled_t } else { scaled_t + ac.offset_sec }
+        if src_sec >= 0.0 && src_sec <= sample_dur {
+            let pos_f = std.f64.min(src_sec * src_sr, (slen - 1u64).to_f64() - 0.0001)
+            let i0 = std.num.min(pos_f.to_u64(), slen - 2u64)
+            let frac = std.f32.clamp((pos_f - i0.to_f64()).to_f32(), 0.0, 1.0)
+            let lv = raw_smp.left[i0] + (raw_smp.left[i0 + 1u64] - raw_smp.left[i0]) * frac
+            let rv = raw_smp.right[i0] + (raw_smp.right[i0 + 1u64] - raw_smp.right[i0]) * frac
+            wl.push(std.f32.clamp(lv * g_tot * loop_env, -1.0, 1.0))
+            wr.push(std.f32.clamp(rv * g_tot * loop_env, -1.0, 1.0))
+        } else {
+            wl.push(0.0)
+            wr.push(0.0)
+        }
+    }
+    .Some(requiem_dsp.LoadedSample { path: raw_smp.path.clone(), sample_rate: out_sr.to_f32(), left: move wl, right: move wr })
 }
 
 priv fn DawState.request_song_action(mut s: DawState, move action: PendingSongAction) needs { std.sys.Fs, requiem_native.NativeSys, requiem_core.VstHost, requiem_core.NamHost } {
@@ -5360,6 +5639,22 @@ priv fn DawState.load_any_path(mut s: DawState, path: str) needs { std.sys.Fs, r
             s.status_msg = "Imported FL Studio project: ${nm}"
         } else {
             s.status_msg = "Failed to parse FLP file"
+        }
+    } else if path.ends_with(".gp5") || path.ends_with(".GP5") {
+        let gp_opt: Option<requiem_core.Project> = try requiem_core.import_gp5_file(path)
+        if move gp_opt is .Some(proj) {
+            let nm = proj.name.clone()
+            s.core.playing = false
+            s.core.panic()
+            s.core.set_project(move proj)
+            s.queue_track_loads()
+            s.core.seek_beat(0.0)
+            s.selected_track = 0u64
+            s.show_guitar_tab = true
+            s.reset_view_for_project()
+            s.status_msg = "Imported Guitar Pro 5 Tab: ${nm} (Tablature view enabled!)"
+        } else {
+            s.status_msg = "Failed to parse Guitar Pro (.gp5) file"
         }
     } else if path.ends_with(".mid") || path.ends_with(".midi") {
         let mid_opt: Option<requiem_core.Project> = try requiem_core.import_midi_file(path)

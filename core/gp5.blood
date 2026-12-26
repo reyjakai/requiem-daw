@@ -1,0 +1,544 @@
+namespace requiem_core
+
+@derive(Copy, Eq)
+pub enum Gp5Error {
+    NotAGp5
+    UnexpectedEof
+    NoTracks
+}
+
+priv struct Gp5Reader {
+    data: Vec<u8>
+    pos: u64 = 0u64
+}
+
+priv fn Gp5Reader.rem(r: Gp5Reader) -> u64 {
+    if r.pos >= r.data.len() { 0u64 } else { r.data.len() - r.pos }
+}
+
+priv fn Gp5Reader.skip(mut r: Gp5Reader, n: u64) fails { Gp5Error } {
+    if n > r.rem() { fail .UnexpectedEof }
+    r.pos += n
+}
+
+priv fn Gp5Reader.u8(mut r: Gp5Reader) -> u8 fails { Gp5Error } {
+    if r.pos >= r.data.len() { fail .UnexpectedEof }
+    let v = r.data[r.pos]
+    r.pos += 1u64
+    v
+}
+
+priv fn Gp5Reader.i8(mut r: Gp5Reader) -> i8 fails { Gp5Error } {
+    r.u8()?.to_i8()
+}
+
+priv fn Gp5Reader.i16_le(mut r: Gp5Reader) -> i16 fails { Gp5Error } {
+    if r.pos + 2u64 > r.data.len() { fail .UnexpectedEof }
+    let lo = r.data[r.pos].to_u16()
+    let hi = r.data[r.pos + 1u64].to_u16()
+    r.pos += 2u64
+    (lo | (hi << 8u16)).to_i16()
+}
+
+priv fn Gp5Reader.i32_le(mut r: Gp5Reader) -> i32 fails { Gp5Error } {
+    if r.pos + 4u64 > r.data.len() { fail .UnexpectedEof }
+    let b0 = r.data[r.pos].to_u32()
+    let b1 = r.data[r.pos + 1u64].to_u32()
+    let b2 = r.data[r.pos + 2u64].to_u32()
+    let b3 = r.data[r.pos + 3u64].to_u32()
+    r.pos += 4u64
+    (b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)).to_i32()
+}
+
+priv fn Gp5Reader.read_ascii(mut r: Gp5Reader, n: u64) -> str fails { Gp5Error } {
+    if r.pos + n > r.data.len() { fail .UnexpectedEof }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        let ch = r.data[r.pos + i]
+        if ch >= 32u8 && ch < 127u8 { out.push(ch) }
+    }
+    r.pos += n
+    std.text.from_utf8_slice(out.view_of()) catch { _ => "" }
+}
+
+priv fn Gp5Reader.byte_size_str(mut r: Gp5Reader, fixed_len: u64) -> str fails { Gp5Error } {
+    let real_len = r.u8()?.to_u64()
+    if r.pos + fixed_len > r.data.len() { fail .UnexpectedEof }
+    let take = std.num.min(real_len, fixed_len)
+    let s = r.read_ascii(take)?
+    if fixed_len > take { r.skip(fixed_len - take)? }
+    s
+}
+
+priv fn Gp5Reader.int_byte_size_str(mut r: Gp5Reader) -> str fails { Gp5Error } {
+    let total = r.i32_le()?
+    if total <= 0 { return "" }
+    let tot_u = total.to_u64()
+    if tot_u > r.rem() { fail .UnexpectedEof }
+    let slen = r.u8()?.to_u64()
+    let payload = if tot_u > 0u64 { tot_u - 1u64 } else { 0u64 }
+    let take = std.num.min(slen, payload)
+    let s = r.read_ascii(take)?
+    if payload > take { r.skip(payload - take)? }
+    s
+}
+
+priv fn Gp5Reader.int_size_str(mut r: Gp5Reader) -> str fails { Gp5Error } {
+    let len = r.i32_le()?
+    if len <= 0 { return "" }
+    let lu = len.to_u64()
+    if lu > r.rem() { fail .UnexpectedEof }
+    r.read_ascii(lu)?
+}
+
+priv fn Gp5Reader.skip_bend(mut r: Gp5Reader) fails { Gp5Error } {
+    r.skip(5u64)? // type(1) + value(4)
+    let npts = r.i32_le()?
+    if npts < 0 || npts > 256 { fail .UnexpectedEof }
+    r.skip(npts.to_u64() * 9u64)? // pos(4) + val(4) + vib(1)
+}
+
+priv fn Gp5Reader.skip_chord(mut r: Gp5Reader) fails { Gp5Error } {
+    let header = r.u8()?
+    if header == 0u8 {
+        let _ = r.int_byte_size_str()?
+        let first_fret = r.i32_le()?
+        if first_fret != 0 { r.skip(24u64)? }
+    } else {
+        // GP5 extended chord diagram (fixed 77 bytes + optional tuning/barres)
+        r.skip(16u64)?
+        let _ = r.byte_size_str(21u64)?
+        r.skip(4u64)?
+        let _ = r.i32_le()?
+        r.skip(28u64)? // 7 * i32 frets
+        let _ = r.u8()? // num barres
+        r.skip(15u64)?  // 5+5+5 barre frets/starts/ends
+        r.skip(8u64)?   // 7 omissions + 1 blank byte
+        r.skip(7u64)?   // fingerings
+        r.skip(1u64)?   // show fingering
+    }
+}
+
+priv fn Gp5Reader.skip_beat_effects(mut r: Gp5Reader) fails { Gp5Error } {
+    let f1 = r.u8()?
+    let f2 = r.u8()?
+    if (f1 & 0x20u8) != 0u8 { let _ = r.u8()? } // tapping/slap/pop
+    if (f2 & 0x04u8) != 0u8 { r.skip_bend()? }  // tremolo bar
+    if (f1 & 0x40u8) != 0u8 { r.skip(2u64)? }   // stroke down/up
+    if (f2 & 0x02u8) != 0u8 { let _ = r.u8()? } // pickstroke
+}
+
+priv fn Gp5Reader.read_mix_table(mut r: Gp5Reader, is_510: bool) -> Option<f64> fails { Gp5Error } {
+    let _ = r.i8()? // instrument
+    r.skip(if is_510 { 16u64 } else { 15u64 })?  // RSE instrument (15B in GP5.00, 16B in GP5.10!)
+    let vol = r.i8()?
+    let pan = r.i8()?
+    let cho = r.i8()?
+    let rev = r.i8()?
+    let pha = r.i8()?
+    let tre = r.i8()?
+    let _ = r.int_byte_size_str()? // tempo name
+    let tempo = r.i32_le()?
+    if vol >= 0 { let _ = r.u8()? }
+    if pan >= 0 { let _ = r.u8()? }
+    if cho >= 0 { let _ = r.u8()? }
+    if rev >= 0 { let _ = r.u8()? }
+    if pha >= 0 { let _ = r.u8()? }
+    if tre >= 0 { let _ = r.u8()? }
+    if tempo >= 0 {
+        let _ = r.u8()? // duration
+        if is_510 { let _ = r.u8()? } // hide tempo
+    }
+    let _ = r.u8()? // all tracks flags
+    if is_510 {
+        let _ = r.u8()? // wah (GP5.10 only!)
+        let _ = r.int_byte_size_str()?
+        let _ = r.int_byte_size_str()?
+    }
+    if tempo >= 20 && tempo <= 400 { .Some(tempo.to_f64()) } else { .None }
+}
+
+priv fn Gp5Reader.skip_note_effects(mut r: Gp5Reader) -> (bool, bool) fails { Gp5Error } {
+    let f1 = r.u8()?
+    let f2 = r.u8()?
+    let is_slide = false
+    let is_pm = (f2 & 0x02u8) != 0u8
+    if (f1 & 0x01u8) != 0u8 { r.skip_bend()? }
+    if (f1 & 0x10u8) != 0u8 { r.skip(5u64)? } // grace note (fret, dyn, trans, dur, flags)
+    if (f2 & 0x04u8) != 0u8 { let _ = r.u8()? } // tremolo picking
+    if (f2 & 0x08u8) != 0u8 { let _ = r.u8()?; is_slide = true } // slide flags
+    if (f2 & 0x10u8) != 0u8 {
+        let htype = r.u8()?
+        if htype == 2u8 { r.skip(3u64)? }
+        else if htype == 3u8 { let _ = r.u8()? }
+    }
+    if (f2 & 0x20u8) != 0u8 { r.skip(2u64)? } // trill
+    (is_slide, is_pm)
+}
+
+@derive(Copy)
+priv struct Gp5MeasureHdr {
+    sig_num: u8
+    sig_den: u8
+    start_beat: f64
+    len_beats: f64
+}
+
+priv struct Gp5TrackMeta {
+    name: str
+    is_drums: bool
+    gm_prog: i32
+    string_count: u64
+    tuning: Vec<i32>
+    capo: i32
+    color: Rgb
+}
+
+priv fn gp5_dur_to_beats(dur_i8: i8, dotted: bool, tuplet: i32) -> f64 {
+    let base: f64 = match dur_i8 {
+        -2 => 4.0
+        -1 => 2.0
+        0 => 1.0
+        1 => 0.5
+        2 => 0.25
+        3 => 0.125
+        4 => 0.0625
+        _ => 1.0
+    }
+    let d = if dotted { base * 1.5 } else { base }
+    match tuplet {
+        3 => d * 2.0 / 3.0
+        5 => d * 4.0 / 5.0
+        6 => d * 4.0 / 6.0
+        7 => d * 4.0 / 7.0
+        9 => d * 8.0 / 9.0
+        10 => d * 8.0 / 10.0
+        11 => d * 8.0 / 11.0
+        12 => d * 8.0 / 12.0
+        13 => d * 8.0 / 13.0
+        _ => d
+    }
+}
+
+priv fn gp5_dyn_to_vel(dyn_i8: i8) -> f32 {
+    match dyn_i8 {
+        1 => 0.25
+        2 => 0.38
+        3 => 0.50
+        4 => 0.62
+        5 => 0.74
+        6 => 0.84
+        7 => 0.92
+        8 => 0.99
+        _ => 0.85
+    }
+}
+
+/// Pure-Blood Guitar Pro 5 (`.gp5`) Binary Importer!
+/// Extracts multi-track guitar/bass/drum tablature, odd-meter measure headers, tempo changes,
+/// section markers, slides, palm-mutes, and open-string drop tunings into a playable RequiemDAW Project!
+pub fn import_gp5_bytes(data: [u8], fallback_name: str) -> Project fails { Gp5Error } {
+    if data.len() < 64u64 { fail .NotAGp5 }
+    let copy: Vec<u8> = Vec.with_capacity(data.len())
+    for b in data { copy.push(b) }
+    let r = Gp5Reader { data: move copy }
+
+    let ver = r.byte_size_str(30u64)?
+    if !ver.starts_with("FICHIER GUITAR PRO v5") {
+        fail .NotAGp5
+    }
+    let is_510 = ver.contains("5.10") || ver.contains("5.1")
+
+    // Song info strings
+    let title = r.int_byte_size_str()?
+    let _ = r.int_byte_size_str()? // subtitle
+    let _ = r.int_byte_size_str()? // artist
+    let _ = r.int_byte_size_str()? // album
+    let _ = r.int_byte_size_str()? // words
+    let _ = r.int_byte_size_str()? // music
+    let _ = r.int_byte_size_str()? // copyright
+    let _ = r.int_byte_size_str()? // tab
+    let _ = r.int_byte_size_str()? // instructions
+    let n_notice = r.i32_le()?
+    if n_notice < 0 || n_notice > 1024 { fail .UnexpectedEof }
+    for _ in 0..n_notice.to_u64() { let _ = r.int_byte_size_str()? }
+
+    // Lyrics block
+    let _ = r.i32_le()? // lyric track
+    for _ in 0..5u64 {
+        let _ = r.i32_le()?
+        let _ = r.int_size_str()?
+    }
+
+    // RSE Master Effect (GP5.10 only: 19 bytes = vol/reverb + 11-band EQ)
+    if is_510 { r.skip(19u64)? }
+
+    // Page setup (30 bytes numeric + 10 header-footer strings in BOTH GP5.00 & GP5.10!)
+    r.skip(30u64)?
+    for _ in 0..10u64 { let _ = r.int_byte_size_str()? }
+
+    // Tempo + Key
+    let _ = r.int_byte_size_str()? // tempo name
+    let bpm_i = r.i32_le()?
+    let bpm = std.f64.clamp(if bpm_i > 0 { bpm_i.to_f64() } else { 140.0 }, 20.0, 400.0)
+    if is_510 { let _ = r.u8()? } // hide tempo
+    let _ = r.i32_le()? // key
+    let _ = r.i8()?     // octave
+
+    // 64 MIDI channels (each 12 bytes: i32 instrument + 6 u8s + 2 pad u8s)
+    let ch_progs: Vec<i32> = Vec.with_capacity(64u64)
+    for _ in 0..64u64 {
+        let prog = r.i32_le()?
+        ch_progs.push(prog)
+        r.skip(8u64)?
+    }
+
+    // Musical directions (19 * i16) + master reverb (i32)
+    r.skip(38u64)?
+    let _ = r.i32_le()?
+
+    let measure_count = r.i32_le()?
+    let track_count = r.i32_le()?
+    if measure_count <= 0 || measure_count > 2048 || track_count <= 0 || track_count > 64 {
+        fail .NoTracks
+    }
+
+    let proj_name = if !title.is_empty() { move title } else { fallback_name.clone() }
+    let project = Project {
+        name: move proj_name,
+        bpm,
+        time_sig_num: 4u8,
+        time_sig_den: 4u8,
+        loop_enabled: true,
+        loop_start_beat: 0.0,
+        loop_end_beat: 16.0,
+        master_volume: 0.90,
+    }
+
+    // 1. Measure Headers (odd-meter time signatures & section markers!)
+    let measures: Vec<Gp5MeasureHdr> = Vec.with_capacity(measure_count.to_u64())
+    let cur_sn: u8 = 4u8
+    let cur_sd: u8 = 4u8
+    let cur_beat: f64 = 0.0
+    for mi in 0..measure_count.to_u64() {
+        if mi > 0u64 { let _ = r.u8()? } // GP5 measure header pad byte
+        let flags = r.u8()?
+        let sig_changed = false
+        if (flags & 0x01u8) != 0u8 { cur_sn = std.num.clamp(r.u8()?.to_u64(), 1u64, 16u64).to_u8(); sig_changed = true }
+        if (flags & 0x02u8) != 0u8 { cur_sd = std.num.clamp(r.u8()?.to_u64(), 1u64, 16u64).to_u8(); sig_changed = true }
+        if (flags & 0x08u8) != 0u8 { let _ = r.u8()? } // repeat close
+        if (flags & 0x20u8) != 0u8 {
+            let mlabel = r.int_byte_size_str()?
+            let mr = r.u8()?; let mg = r.u8()?; let mb = r.u8()?; let _ = r.u8()?
+            if !mlabel.is_empty() {
+                project.add_section_marker(cur_beat, mlabel, Rgb { r: mr, g: mg, b: mb })
+            }
+        }
+        if (flags & 0x40u8) != 0u8 { r.skip(2u64)? } // key sig
+        if (flags & 0x10u8) != 0u8 { let _ = r.u8()? } // alt ending
+        if (flags & 0x03u8) != 0u8 { r.skip(4u64)? } // beams
+        if (flags & 0x10u8) == 0u8 { let _ = r.u8()? } // pad byte
+        let _ = r.u8()? // triplet feel
+
+        if mi == 0u64 {
+            project.time_sig_num = cur_sn
+            project.time_sig_den = cur_sd
+        } else if sig_changed {
+            project.set_tempo_marker(cur_beat, project.bpm_at(cur_beat), cur_sn, cur_sd)
+        }
+        let mlen = cur_sn.to_f64() * (4.0 / cur_sd.to_f64())
+        measures.push(Gp5MeasureHdr { sig_num: cur_sn, sig_den: cur_sd, start_beat: cur_beat, len_beats: mlen })
+        cur_beat += mlen
+    }
+
+    // 2. Track Headers (tunings, drums flag, GM program, color!)
+    let tmetas: Vec<Gp5TrackMeta> = Vec.with_capacity(track_count.to_u64())
+    for ti in 0..track_count.to_u64() {
+        if ti == 0u64 || !is_510 { let _ = r.u8()? } // GP5.00 puts pad byte before every track; GP5.10 only before track 0
+        let tflags = r.u8()?
+        let tname = r.byte_size_str(40u64)?
+        let sc = std.num.clamp(r.i32_le()?.to_u64(), 1u64, 7u64)
+        let tun: Vec<i32> = Vec.with_capacity(7u64)
+        for _ in 0..7u64 { tun.push(r.i32_le()?) }
+        let _ = r.i32_le()? // port
+        let ch = r.i32_le()?
+        let _ = r.i32_le()? // effect channel
+        let _ = r.i32_le()? // frets
+        let capo = r.i32_le()?
+        let cr = r.u8()?; let cg = r.u8()?; let cb = r.u8()?; let _ = r.u8()?
+        // GP5 track tail (44 bytes for 5.00, 49 bytes + RSE strings for 5.10)
+        if is_510 {
+            r.skip(49u64)?
+            let _ = r.int_byte_size_str()?
+            let _ = r.int_byte_size_str()?
+        } else {
+            r.skip(44u64)?
+        }
+        let is_drums = (tflags & 0x01u8) != 0u8 || ch == 10
+        let prog = if ch >= 1 && ch <= 64 { ch_progs[(ch - 1).to_u64()] } else { 29 }
+        tmetas.push(Gp5TrackMeta {
+            name: if tname.is_empty() { "GP5 Track ${ti + 1u64}" } else { move tname },
+            is_drums,
+            gm_prog: prog,
+            string_count: sc,
+            tuning: move tun,
+            capo,
+            color: if cr == 0u8 && cg == 0u8 && cb == 0u8 { track_palette(ti) } else { Rgb { r: cr, g: cg, b: cb } },
+        })
+    }
+    if is_510 { r.skip(1u64)? } else { r.skip(2u64)? } // GP5 tail before measures
+
+    // Collect notes per track across all measures (Voice 1 + Voice 2, with cross-barline Tie extension!)
+    let track_notes: Vec<Vec<Note>> = Vec.with_capacity(tmetas.len())
+    let last_str_note: Vec<Vec<i64>> = Vec.with_capacity(tmetas.len()) // 14 slots per track: [voice * 7 + sidx]
+    for _ in 0..tmetas.len() {
+        track_notes.push([])
+        last_str_note.push(Vec.filled(14u64, -1i64))
+    }
+
+    for mi in 0..measures.len() {
+        let mh = measures[mi]
+        for ti in 0..tmetas.len() {
+            let tm = tmetas[ti]
+            for voice in 0..2u64 {
+                if r.rem() < 4u64 { break }
+                let n_beats = r.i32_le()?
+                if n_beats < 0 || n_beats > 256 { break }
+                let b_cursor = mh.start_beat
+                for _ in 0..n_beats.to_u64() {
+                    let bflags = r.u8()?
+                    let is_rest = false
+                    if (bflags & 0x40u8) != 0u8 {
+                        let st = r.u8()?
+                        if st == 0u8 || st == 2u8 { is_rest = true }
+                    }
+                    let dur_i8 = r.i8()?
+                    let tuplet = if (bflags & 0x20u8) != 0u8 { r.i32_le()? } else { 0 }
+                    if (bflags & 0x02u8) != 0u8 { r.skip_chord()? }
+                    if (bflags & 0x04u8) != 0u8 { let _ = r.int_byte_size_str()? }
+                    if (bflags & 0x08u8) != 0u8 { r.skip_beat_effects()? }
+                    if (bflags & 0x10u8) != 0u8 {
+                        if r.read_mix_table(is_510)? is .Some(new_bpm) {
+                            project.set_tempo_marker(b_cursor, new_bpm, mh.sig_num, mh.sig_den)
+                        }
+                    }
+                    let dur_b = gp5_dur_to_beats(dur_i8, (bflags & 0x01u8) != 0u8, tuplet)
+                    let str_mask = r.u8()?
+                    // Strings bit 6 = string 1 (highest), bit 0 = string 7 (lowest)
+                    let sb: i32 = 6
+                    while sb >= 0 {
+                        if (str_mask & (1u8 << sb.to_u8())) != 0u8 {
+                            let sidx = (6 - sb).to_u64()
+                            let nflags = r.u8()?
+                            let ntype: u8 = 1u8
+                            let vel: f32 = 0.86
+                            let fret: i8 = 0
+                            let is_slide = false
+                            let is_pm = false
+                            if (nflags & 0x20u8) != 0u8 { ntype = r.u8()? }
+                            if (nflags & 0x10u8) != 0u8 { vel = gp5_dyn_to_vel(r.i8()?) }
+                            if (nflags & 0x20u8) != 0u8 { fret = r.i8()? }
+                            if (nflags & 0x80u8) != 0u8 { r.skip(2u64)? } // left/right finger
+                            if (nflags & 0x01u8) != 0u8 { r.skip(8u64)? } // duration percent (f64)
+                            let _ = r.u8()? // GP5 flags2
+                            if (nflags & 0x08u8) != 0u8 {
+                                let ne = r.skip_note_effects()?
+                                is_slide = ne.0
+                                is_pm = ne.1
+                            }
+                            let slot_k = voice * 7u64 + sidx
+                            if !is_rest {
+                                if ntype == 2u8 {
+                                    // Tie: extend previously sustained note on this string across beats/barlines!
+                                    let prev_ix = last_str_note[ti][slot_k]
+                                    if prev_ix >= 0 && prev_ix.to_u64() < track_notes[ti].len() {
+                                        track_notes[ti][prev_ix.to_u64()].duration_beats += dur_b
+                                    }
+                                } else if track_notes[ti].len() < 32768u64 {
+                                    // Import BOTH Voice 1 and Voice 2 (Voice 2 carries Drum Kicks in GP5 tabs!)
+                                    let open_m = if sidx < tm.tuning.len() { tm.tuning[sidx] } else { 40 }
+                                    let raw_p = if tm.is_drums { fret.to_i32() } else { open_m + fret.to_i32() + tm.capo }
+                                    let pitch = std.num.clamp(raw_p, 12, 108).to_u8()
+                                    let eff_dur = if ntype == 3u8 || is_pm { std.f64.min(dur_b * 0.55, 0.25) } else { std.f64.max(dur_b * 0.94, 0.0625) }
+                                    let nid = project.alloc_id()
+                                    let new_ix = track_notes[ti].len().to_i64()
+                                    track_notes[ti].push(Note {
+                                        id: nid,
+                                        pitch,
+                                        start_beat: b_cursor,
+                                        duration_beats: eff_dur,
+                                        velocity: if ntype == 3u8 { vel * 0.55 } else { vel },
+                                        slide: is_slide,
+                                    })
+                                    last_str_note[ti][slot_k] = new_ix
+                                }
+                            }
+                        }
+                        sb -= 1
+                    }
+                    let bf2 = r.i16_le()?
+                    if (bf2 & 0x0800) != 0 {
+                        let _ = r.u8()? // GP5 breakSecondary byte!
+                    }
+                    b_cursor += dur_b
+                }
+            }
+            if r.rem() > 0u64 { let _ = r.u8()? } // GP5 measure linebreak byte
+        }
+    }
+
+    let total_len = std.f64.max(cur_beat, 4.0)
+    for ti in 0..tmetas.len() {
+        if track_notes[ti].is_empty() { continue }
+        let tm = tmetas[ti]
+        let pat_id = project.alloc_id()
+        let clip_id = project.alloc_id()
+        let tr_id = project.alloc_id()
+        project.patterns.push(Pattern {
+            id: pat_id,
+            name: "${tm.name} Tab",
+            length_beats: total_len,
+            notes: track_notes[ti].clone(),
+        })
+        let is_bass = !tm.is_drums && (tm.gm_prog >= 32 && tm.gm_prog <= 39 || tm.string_count == 4u64)
+        let is_gtr = !tm.is_drums && !is_bass && (tm.gm_prog >= 24 && tm.gm_prog <= 31 || tm.string_count >= 6u64)
+        let inst = if tm.is_drums {
+            Instrument.Sampler { params: SamplerParams.drum_kit() }
+        } else if is_bass {
+            Instrument.Synth { params: SynthParams.preset_cyber_bass() }
+        } else if is_gtr {
+            Instrument.Synth { params: SynthParams.preset_metal_chug() }
+        } else {
+            Instrument.Synth { params: SynthParams.preset_cyber_lead() }
+        }
+        let fx = if is_gtr {
+            TrackFxParams { amp_enabled: true, amp_boost: true, amp_gain: 0.72, amp_cab: true, cab_model: 0u8, eq_hpf_hz: 85.0 }
+        } else if is_bass {
+            TrackFxParams { bass_grit_enabled: true, bass_grit_drive: 0.60, bass_grit_blend: 0.50 }
+        } else if tm.is_drums {
+            TrackFxParams { drum_fx_enabled: true, drum_punch: 0.50, drum_smash: 0.35 }
+        } else {
+            TrackFxParams {}
+        }
+        let bus: u8 = if tm.is_drums { 1u8 } else if is_gtr { 2u8 } else { 3u8 }
+        project.tracks.push(Track {
+            id: tr_id,
+            name: tm.name.clone(),
+            color: tm.color,
+            instrument: move inst,
+            volume: 0.86,
+            bus,
+            fx,
+            clips: [PlaylistClip { id: clip_id, pattern_id: pat_id, start_beat: 0.0, length_beats: total_len }],
+        })
+    }
+
+    if project.tracks.is_empty() { fail .NoTracks }
+    project.loop_end_beat = total_len
+    project
+}
+
+pub fn import_gp5_file(path: str) -> Project needs { std.sys.Fs } fails { std.sys.IoError, Gp5Error } {
+    let bytes = std.sys.Fs.read(path)?
+    import_gp5_bytes(bytes.view_of(), file_basename(path))?
+}

@@ -240,8 +240,9 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
                         let rev_tag = if ac.reversed { " [REV]" } else { "" }
                         let lp_tag = if ac.loop_clip { " [LOOP]" } else { "" }
                         let sy_tag = if ac.source_bpm > 20.0 { " [SYNC]" } else { "" }
+                        let wp_tag = if ac.stretch_mode { " [WARP]" } else { "" }
                         let pt_tag = if std.f32.abs(ac.pitch_semitones) > 0.05 { " [${fmt_f1(ac.pitch_semitones)}st]" } else { "" }
-                        let _ = v.paint_text("${aname}${rev_tag}${lp_tag}${sy_tag}${pt_tag}", ui.PaintText {
+                        let _ = v.paint_text("${aname}${rev_tag}${lp_tag}${sy_tag}${wp_tag}${pt_tag}", ui.PaintText {
                             at: ui.Rect { x: vis_x + 5.0, y: ly + 4.0, w: vis_w - 10.0, h: 13.0 },
                             color: c_text_pri(),
                             font: f_micro(),
@@ -556,6 +557,10 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                 draw_pill(mut v, "pr_snap", "1/${s.snap_div}", false, c_crimson(), .CycleSnap)
                 draw_pill(mut v, "pr_ghost", "Ghost", s.show_ghost, c_crimson(), .ToggleGhost)
                 draw_pill(mut v, "pr_vel", "Vel", s.show_vel, c_crimson(), .ToggleVel)
+                draw_pill(mut v, "pr_tab", "Tab", s.show_guitar_tab, c_amber(), .ToggleGuitarTab)
+                if s.show_guitar_tab {
+                    draw_pill(mut v, "pr_tun", s.guitar_tuning.label(), true, c_emerald(), .CycleGuitarTuning)
+                }
                 v.text("pr_scl_lbl", "Scale:", dim_st)
                 draw_pill(mut v, "pr_sroot", root_name(s.scale_root), s.scale_kind != .Off, c_crimson(), .CycleScaleRoot)
                 draw_pill(mut v, "pr_skind", s.scale_kind.label(), s.scale_kind != .Off, c_crimson(), .CycleScaleKind)
@@ -1098,6 +1103,96 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                             .Up { .. } => {
                                 if is_vel_ramp { .Send(.PrVelocityRampEnd) } else if is_vel_drag { .Send(.PrVelocityEnd) } else { .Pass }
                             }
+                            _ => .Pass
+                        }
+                    }
+                }
+            }
+        }
+
+        // Synchronized Multi-Tuning 6/7/8-String Guitar Tablature / Fretboard Strip!
+        if s.show_guitar_tab {
+            let str_names = s.guitar_tuning.string_names()
+            let str_pitches = s.guitar_tuning.string_pitches()
+            let n_str = str_names.len()
+            let str_h: f32 = 13.0
+            let tab_h = n_str.to_f32() * str_h + 10.0
+            let tab_st = v.style(ui.Style { bg: .Some(c_base()), border: .Some(c_border_hi()), border_w: 1.0, clip_children: true })
+            v.row("pr_tab_row", ui.Box { w: .Fill, h: .Fixed { pt: tab_h }, style: tab_st }) { mut v =>
+                let tl_st = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_border()), border_w: 1.0, clip_children: true })
+                v.row("pr_tab_lbl", ui.Box { w: .Fixed { pt: keys_w }, h: .Fill, style: tl_st }) { mut v =>
+                    for si in 0..n_str {
+                        let sy = 5.0 + si.to_f32() * str_h
+                        let _ = v.paint_text(str_names[si], ui.PaintText {
+                            at: ui.Rect { x: 8.0, y: sy, w: keys_w - 12.0, h: str_h },
+                            color: if si + 1u64 == n_str { c_crimson_hi() } else { c_amber() },
+                            font: f_micro_mono(),
+                        })
+                    }
+                }
+                v.row("pr_tab_canvas", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    // Draw horizontal guitar strings
+                    for si in 0..n_str {
+                        let sy = 5.0 + si.to_f32() * str_h + str_h * 0.5
+                        let _ = v.paint_rect(ui.PaintRect {
+                            at: ui.Rect { x: 0.0, y: sy, w: view_w, h: if si + 2u64 >= n_str { 1.4 } else { 0.9 } },
+                            fill: ui.Color.srgb(68u8, 74u8, 96u8, 0.72),
+                        })
+                    }
+                    // Multi-meter Bar-Map vertical barlines on Tab staff
+                    let tb_max_b = std.f64.max(((scroll_x + view_w) / std.f32.max(zoom_x, 1.0)).to_f64() + 8.0, 16.0)
+                    let tb_bars = s.core.project.bar_map(tb_max_b)
+                    for bl in tb_bars {
+                        let bx = bl.start_beat.to_f32() * zoom_x - scroll_x
+                        if bx >= -2.0 && bx <= view_w + 2.0 {
+                            let _ = v.paint_rect(ui.PaintRect {
+                                at: ui.Rect { x: bx, y: 4.0, w: 1.0, h: tab_h - 8.0 },
+                                fill: c_border_hi(),
+                            })
+                        }
+                    }
+                    // Render exact fret numbers (`0`..`24`, `/` slide, `PM` palm mute) for every active pattern note!
+                    if s.active_pattern_index() is .Some(pix) {
+                        for n in s.core.project.patterns[pix].notes {
+                            let nx = n.start_beat.to_f32() * zoom_x - scroll_x
+                            if nx < -24.0 || nx > view_w + 16.0 { continue }
+                            if requiem_core.assign_guitar_fret(n.pitch, s.guitar_tuning) is .Some(pos) {
+                                let sy = 5.0 + pos.0.to_f32() * str_h
+                                let is_sel = s.selected_notes.contains(n.id)
+                                let is_pm = n.duration_beats <= 0.25 && !n.slide
+                                let fret_txt = if n.slide { "${pos.1}/" } else { "${pos.1}" }
+                                let box_w: f32 = if fret_txt.len() >= 2u64 { 20.0 } else { 15.0 }
+                                let _ = v.paint_rect(ui.PaintRect {
+                                    at: ui.Rect { x: nx - 1.0, y: sy, w: box_w, h: str_h - 1.0 },
+                                    fill: if is_sel { c_crimson() } else if n.slide { c_amber() } else if is_pm { ui.Color.srgb(46u8, 32u8, 42u8, 1.0) } else { c_panel() },
+                                    radius: 2.0,
+                                    border_w: 1.0,
+                                    border_color: if is_sel { c_text_pri() } else if is_pm { c_crimson_hi() } else { c_border_hi() },
+                                })
+                                let _ = v.paint_text(fret_txt, ui.PaintText {
+                                    at: ui.Rect { x: nx + 2.0, y: sy + 0.5, w: box_w - 2.0, h: str_h - 1.0 },
+                                    color: if n.slide { c_well() } else { c_text_pri() },
+                                    font: f_micro_mono(),
+                                })
+                            }
+                        }
+                    }
+                    // Synchronized Emerald Playhead
+                    let ph_x = std.f32.round(s.core.playhead_beat.to_f32() * zoom_x - scroll_x)
+                    if ph_x >= 0.0 && ph_x <= view_w {
+                        let _ = v.paint_rect(ui.PaintRect {
+                            at: ui.Rect { x: ph_x, y: 0.0, w: 1.5, h: tab_h },
+                            fill: c_emerald(),
+                        })
+                    }
+                    v.on_input { move ev =>
+                        match ev.kind {
+                            .Down { button: .Left, .. } => {
+                                let beat = std.f64.max(((ev.x + scroll_x) / std.f32.max(zoom_x, 1.0)).to_f64(), 0.0)
+                                let sidx = std.num.clamp(std.f32.floor(std.f32.max(ev.y - 5.0, 0.0) / str_h).to_u64(), 0u64, n_str - 1u64)
+                                .Send(.TabClickNote { beat, pitch: str_pitches[sidx] })
+                            }
+                            .Up { .. } => .Send(.AuditionStop)
                             _ => .Pass
                         }
                     }

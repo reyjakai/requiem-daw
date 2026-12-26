@@ -907,29 +907,95 @@ pub fn compute_fft_bands_32(samples: [f32], sample_rate: f32) -> Vec<f32> {
     bands
 }
 
-/// Shared Sub-Mix Bus Glue Compressor (Drum Bus / Guitar Bus / VGM Bus).
+/// Shared Sub-Mix Bus Processor (Drum Bus / Guitar Bus / VGM Bus):
+/// 2-Band Console EQ + Warm Tape Saturation (with 10Hz DC blocker) + Sample-Rate-Scaled Bus Glue + Live Meters!
 pub struct BusGlueState {
     pub env: f32 = 0.0
+    pub lo_l: f32 = 0.0
+    pub lo_r: f32 = 0.0
+    pub hi_l: f32 = 0.0
+    pub hi_r: f32 = 0.0
+    pub dc_l: f32 = 0.0
+    pub dc_r: f32 = 0.0
+}
+
+pub fn BusGlueState.reset(mut g: BusGlueState) {
+    g.env = 0.0
+    g.lo_l = 0.0; g.lo_r = 0.0
+    g.hi_l = 0.0; g.hi_r = 0.0
+    g.dc_l = 0.0; g.dc_r = 0.0
 }
 
 pub fn BusGlueState.process_block(mut g: BusGlueState, glue: f32, vol: f32, mut l: [f32], mut r: [f32]) {
+    let _ = g.process_block_full(44100.0, glue, vol, 0.0, 0.0, 0.0, mut l, mut r)
+}
+
+pub fn BusGlueState.process_block_full(
+    mut g: BusGlueState,
+    sr_in: f32,
+    glue: f32,
+    vol: f32,
+    low_db: f32,
+    high_db: f32,
+    sat: f32,
+    mut l: [f32],
+    mut r: [f32],
+) -> (f32, f32) {
+    let sr = std.f32.max(sr_in, 8000.0)
     let gl = std.f32.clamp(glue, 0.0, 1.0)
     let v = std.f32.clamp(vol, 0.0, 1.6)
-    let n = l.len()
+    let drv = std.f32.clamp(sat, 0.0, 1.0)
+    let has_eq = std.f32.abs(low_db) > 0.08 || std.f32.abs(high_db) > 0.08
+    let lo_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 150.0 / sr), 0.004, 0.35)
+    let hi_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 3800.0 / sr), 0.03, 0.72)
+    let dc_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 10.0 / sr), 0.0002, 0.02)
+    let glue_atk = std.f32.clamp(1.0 - std.f32.exp(-1.0 / (0.00025 * sr)), 0.01, 0.35)
+    let glue_rel = std.f32.clamp(1.0 - std.f32.exp(-1.0 / (0.006 * sr)), 0.0005, 0.05)
+    let lo_g = std.f32.exp2(std.f32.clamp(low_db, -9.0, 9.0) * 0.1660964)
+    let hi_g = std.f32.exp2(std.f32.clamp(high_db, -9.0, 9.0) * 0.1660964)
+    let sat_pre = 1.0 + drv * 3.5
+    let sat_inv = 1.0 / std.f32.tanh(sat_pre)
+    let n = std.num.min(l.len(), r.len())
+    let pk_l: f32 = 0.0
+    let pk_r: f32 = 0.0
     for i in 0..n {
         let sl = l[i]
-        let sr = r[i]
+        let sr_v = r[i]
+        if has_eq {
+            g.lo_l = flush_denorm_fx(g.lo_l + lo_c * (sl - g.lo_l))
+            g.lo_r = flush_denorm_fx(g.lo_r + lo_c * (sr_v - g.lo_r))
+            g.hi_l = flush_denorm_fx(g.hi_l + hi_c * (sl - g.hi_l))
+            g.hi_r = flush_denorm_fx(g.hi_r + hi_c * (sr_v - g.hi_r))
+            sl = sl + g.lo_l * (lo_g - 1.0) + (sl - g.hi_l) * (hi_g - 1.0)
+            sr_v = sr_v + g.lo_r * (lo_g - 1.0) + (sr_v - g.hi_r) * (hi_g - 1.0)
+        }
+        if drv > 0.01 {
+            // Asymmetric console tape saturation + 10 Hz DC blocker (zero limiter headroom loss!)
+            sl = (std.f32.tanh(sl * sat_pre + 0.06 * drv) - std.f32.tanh(0.06 * drv)) * sat_inv
+            sr_v = (std.f32.tanh(sr_v * sat_pre + 0.06 * drv) - std.f32.tanh(0.06 * drv)) * sat_inv
+            g.dc_l = flush_denorm_fx(g.dc_l + dc_c * (sl - g.dc_l))
+            g.dc_r = flush_denorm_fx(g.dc_r + dc_c * (sr_v - g.dc_r))
+            sl -= g.dc_l
+            sr_v -= g.dc_r
+        }
         if gl > 0.01 {
-            let pk = std.f32.max(std.f32.abs(sl), std.f32.abs(sr))
-            g.env += (pk - g.env) * (if pk > g.env { 0.09 } else { 0.004 })
+            let pk = std.f32.max(std.f32.abs(sl), std.f32.abs(sr_v))
+            g.env = flush_denorm_fx(g.env + (pk - g.env) * (if pk > g.env { glue_atk } else { glue_rel }))
             let cg = 1.0 / (1.0 + g.env * gl * 2.2)
             let mk = 1.0 + gl * 0.42
             sl = std.f32.tanh(sl * cg * mk)
-            sr = std.f32.tanh(sr * cg * mk)
+            sr_v = std.f32.tanh(sr_v * cg * mk)
         }
-        l[i] = sl * v
-        r[i] = sr * v
+        sl *= v
+        sr_v *= v
+        l[i] = sl
+        r[i] = sr_v
+        let al = std.f32.abs(sl)
+        let ar = std.f32.abs(sr_v)
+        if al > pk_l { pk_l = al }
+        if ar > pk_r { pk_r = ar }
     }
+    (pk_l, pk_r)
 }
 
 /// Shared Aux Bus Return Processor: Modulated 4-Line Householder FDN Scoring-Stage Hall Reverb

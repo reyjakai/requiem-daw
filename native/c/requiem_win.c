@@ -409,7 +409,7 @@ int32_t req_dialog_file(int32_t is_save, int32_t filter_kind, uint8_t *out, size
     wchar_t init_dir[1024];
     init_dir[0] = L'\0';
 
-    const wchar_t *filter = L"All Supported\0*.requiem.json;*.prism.json;*.json;*.flp;*.mid;*.midi;*.fst\0Requiem / Prism Project (*.json)\0*.json\0FL Studio Project (*.flp)\0*.flp\0FL Harmor Preset (*.fst)\0*.fst\0MIDI File (*.mid)\0*.mid;*.midi\0All Files (*.*)\0*.*\0";
+    const wchar_t *filter = L"All Supported\0*.requiem.json;*.prism.json;*.json;*.flp;*.gp5;*.mid;*.midi;*.fst\0Requiem / Prism Project (*.json)\0*.json\0FL Studio Project (*.flp)\0*.flp\0Guitar Pro 5 Tab (*.gp5)\0*.gp5\0FL Harmor Preset (*.fst)\0*.fst\0MIDI File (*.mid)\0*.mid;*.midi\0All Files (*.*)\0*.*\0";
     const wchar_t *def_ext = L"json";
     if (filter_kind == 1) {
         filter = L"WAV Audio (*.wav)\0*.wav\0All Files (*.*)\0*.*\0";
