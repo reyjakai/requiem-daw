@@ -34,8 +34,8 @@ typedef struct {
     NamAct act;
     int buf_len;          // power of 2 >= dilation * kernel_size
     int buf_mask;
-    int write_pos;
-    float *ring;          // [buf_len * channels]
+    uint32_t write_pos[2]; // Independent Left & Right ring cursors (True Stereo, unsigned wrap-safe!)
+    float *ring[2];        // [2][buf_len * channels]
     // Views into model->weights:
     const float *w_conv;  // [out_ch, channels, kernel_size] (out_ch = gated ? 2*ch : ch)
     const float *b_conv;  // [out_ch]
@@ -61,8 +61,10 @@ typedef struct {
 typedef struct {
     int num_layers;
     int hidden_size;
-    float *h; // [num_layers * hidden_size]
-    float *c; // [num_layers * hidden_size]
+    float *h[2];  // Independent L & R hidden states [num_layers * hidden_size]
+    float *c[2];  // Independent L & R cell states   [num_layers * hidden_size]
+    float *h0;    // Initial checkpoint hidden state for clean req_nam_reset()
+    float *c0;    // Initial checkpoint cell state   for clean req_nam_reset()
     const float *w_ih[4];
     const float *w_hh[4];
     const float *b_ih[4];
@@ -74,6 +76,11 @@ typedef struct {
     int in_use;
     int arch; // 1=WaveNet, 2=LSTM
     float head_scale;
+    float model_sr;         // Native capture sample rate from `.nam` JSON (default 48000 Hz)
+    double rs_phase[2];     // Internal linear resampler phase per channel (for 44.1k <-> 48k parity!)
+    float rs_prev_in[2];
+    float rs_last_out[2];
+    float rs_cur_out[2];
     float *weights;
     size_t num_weights;
     int num_arrays;
@@ -216,12 +223,15 @@ static void free_nam_slot(NamInstance *inst) {
     if (!inst) return;
     for (int a = 0; a < NAM_MAX_ARRAYS; a++) {
         for (int l = 0; l < NAM_MAX_LAYERS; l++) {
-            free(inst->arrays[a].layers[l].ring);
-            inst->arrays[a].layers[l].ring = NULL;
+            free(inst->arrays[a].layers[l].ring[0]);
+            free(inst->arrays[a].layers[l].ring[1]);
+            inst->arrays[a].layers[l].ring[0] = NULL;
+            inst->arrays[a].layers[l].ring[1] = NULL;
         }
     }
-    free(inst->lstm.h);
-    free(inst->lstm.c);
+    free(inst->lstm.h[0]); free(inst->lstm.h[1]);
+    free(inst->lstm.c[0]); free(inst->lstm.c[1]);
+    free(inst->lstm.h0);   free(inst->lstm.c0);
     free(inst->weights);
     memset(inst, 0, sizeof(NamInstance));
 }
@@ -259,6 +269,19 @@ int32_t req_nam_load(const uint8_t *path_utf8, size_t path_len) {
 
     NamInstance *inst = &g_nam[slot];
     memset(inst, 0, sizeof(NamInstance));
+
+    float parsed_sr = parse_float_key(j_start, j_end, "sample_rate", 0.0f);
+    if (parsed_sr < 8000.0f || parsed_sr > 384000.0f) {
+        const char *meta_v = find_key_in_range(j_start, j_end, "metadata");
+        const char *meta_end = meta_v ? find_matching_delim(meta_v, j_end, '{', '}') : NULL;
+        if (meta_v && meta_end) {
+            parsed_sr = parse_float_key(meta_v, meta_end, "sample_rate", 48000.0f);
+        } else {
+            parsed_sr = 48000.0f;
+        }
+    }
+    if (!isfinite(parsed_sr) || parsed_sr < 8000.0f || parsed_sr > 384000.0f) parsed_sr = 48000.0f;
+    inst->model_sr = parsed_sr;
 
     const char *arch_v = find_key_in_range(j_start, j_end, "architecture");
     const char *cfg_v = find_key_in_range(j_start, j_end, "config");
@@ -351,8 +374,9 @@ int32_t req_nam_load(const uint8_t *path_utf8, size_t path_len) {
                 if (blen < need_buf) { free_nam_slot(inst); free(json); return 0; }
                 ly->buf_len = (int)blen;
                 ly->buf_mask = (int)(blen - 1u);
-                ly->ring = (float *)calloc(blen * (size_t)arr->channels, sizeof(float));
-                if (!ly->ring) { free_nam_slot(inst); free(json); return 0; }
+                ly->ring[0] = (float *)calloc(blen * (size_t)arr->channels, sizeof(float));
+                ly->ring[1] = (float *)calloc(blen * (size_t)arr->channels, sizeof(float));
+                if (!ly->ring[0] || !ly->ring[1]) { free_nam_slot(inst); free(json); return 0; }
 
                 int out_ch = gated ? (arr->channels * 2) : arr->channels;
                 size_t n_wconv = (size_t)out_ch * (size_t)arr->channels * (size_t)arr->kernel_size;
@@ -399,9 +423,16 @@ int32_t req_nam_load(const uint8_t *path_utf8, size_t path_len) {
         if (nl <= 0 || nl > 4 || hs <= 0 || hs > 64) { free_nam_slot(inst); free(json); return 0; }
         inst->lstm.num_layers = nl;
         inst->lstm.hidden_size = hs;
-        inst->lstm.h = (float *)calloc((size_t)nl * (size_t)hs, sizeof(float));
-        inst->lstm.c = (float *)calloc((size_t)nl * (size_t)hs, sizeof(float));
-        if (!inst->lstm.h || !inst->lstm.c) { free_nam_slot(inst); free(json); return 0; }
+        size_t state_n = (size_t)nl * (size_t)hs;
+        inst->lstm.h[0] = (float *)calloc(state_n, sizeof(float));
+        inst->lstm.h[1] = (float *)calloc(state_n, sizeof(float));
+        inst->lstm.c[0] = (float *)calloc(state_n, sizeof(float));
+        inst->lstm.c[1] = (float *)calloc(state_n, sizeof(float));
+        inst->lstm.h0 = (float *)calloc(state_n, sizeof(float));
+        inst->lstm.c0 = (float *)calloc(state_n, sizeof(float));
+        if (!inst->lstm.h[0] || !inst->lstm.h[1] || !inst->lstm.c[0] || !inst->lstm.c[1] || !inst->lstm.h0 || !inst->lstm.c0) {
+            free_nam_slot(inst); free(json); return 0;
+        }
         // Compute exact expected weight count with vs without per-layer initial h0/c0 states
         size_t total_no_hc = (size_t)hs + 1u;
         for (int l = 0; l < nl; l++) {
@@ -422,8 +453,12 @@ int32_t req_nam_load(const uint8_t *path_utf8, size_t path_len) {
             inst->lstm.b_ih[l] = weights + w_off;
             w_off += n_b;
             if (has_hc && (size_t)(2 * hs) <= nw - w_off) {
-                memcpy(inst->lstm.h + l * hs, weights + w_off, (size_t)hs * sizeof(float));
-                memcpy(inst->lstm.c + l * hs, weights + w_off + hs, (size_t)hs * sizeof(float));
+                memcpy(inst->lstm.h0 + l * hs, weights + w_off, (size_t)hs * sizeof(float));
+                memcpy(inst->lstm.c0 + l * hs, weights + w_off + hs, (size_t)hs * sizeof(float));
+                memcpy(inst->lstm.h[0] + l * hs, weights + w_off, (size_t)hs * sizeof(float));
+                memcpy(inst->lstm.h[1] + l * hs, weights + w_off, (size_t)hs * sizeof(float));
+                memcpy(inst->lstm.c[0] + l * hs, weights + w_off + hs, (size_t)hs * sizeof(float));
+                memcpy(inst->lstm.c[1] + l * hs, weights + w_off + hs, (size_t)hs * sizeof(float));
                 w_off += (size_t)(2 * hs);
             }
         }
@@ -441,6 +476,39 @@ int32_t req_nam_load(const uint8_t *path_utf8, size_t path_len) {
     return slot + 1;
 }
 
+void req_nam_reset(int32_t handle) {
+    if (handle <= 0 || handle > NAM_MAX_SLOTS) return;
+    NamInstance *inst = &g_nam[handle - 1];
+    if (!inst->in_use) return;
+    for (int ch = 0; ch < 2; ch++) {
+        inst->rs_phase[ch] = 0.0;
+        inst->rs_prev_in[ch] = 0.0f;
+        inst->rs_last_out[ch] = 0.0f;
+        inst->rs_cur_out[ch] = 0.0f;
+    }
+    if (inst->arch == 1) {
+        for (int a = 0; a < inst->num_arrays; a++) {
+            NamWaveNetArray *arr = &inst->arrays[a];
+            for (int l = 0; l < arr->num_layers; l++) {
+                NamDilLayer *ly = &arr->layers[l];
+                size_t bytes = (size_t)ly->buf_len * (size_t)ly->channels * sizeof(float);
+                if (ly->ring[0]) memset(ly->ring[0], 0, bytes);
+                if (ly->ring[1]) memset(ly->ring[1], 0, bytes);
+                ly->write_pos[0] = 0;
+                ly->write_pos[1] = 0;
+            }
+        }
+    } else if (inst->arch == 2) {
+        size_t bytes = (size_t)inst->lstm.num_layers * (size_t)inst->lstm.hidden_size * sizeof(float);
+        if (inst->lstm.h0 && inst->lstm.c0) {
+            if (inst->lstm.h[0]) memcpy(inst->lstm.h[0], inst->lstm.h0, bytes);
+            if (inst->lstm.h[1]) memcpy(inst->lstm.h[1], inst->lstm.h0, bytes);
+            if (inst->lstm.c[0]) memcpy(inst->lstm.c[0], inst->lstm.c0, bytes);
+            if (inst->lstm.c[1]) memcpy(inst->lstm.c[1], inst->lstm.c0, bytes);
+        }
+    }
+}
+
 void req_nam_unload(int32_t handle) {
     if (handle <= 0 || handle > NAM_MAX_SLOTS) return;
     free_nam_slot(&g_nam[handle - 1]);
@@ -452,7 +520,7 @@ void req_nam_unload_all(void) {
     }
 }
 
-static float process_wavenet_sample(NamInstance *inst, float x) {
+static float process_wavenet_sample(NamInstance *inst, int ch_idx, float x) {
     if (!isfinite(x)) x = 0.0f;
     float arr_in[NAM_MAX_CH] = {0};
     float head_acc[NAM_MAX_CH] = {0};
@@ -477,8 +545,9 @@ static float process_wavenet_sample(NamInstance *inst, float x) {
         // Dilated causal conv stack
         for (int li = 0; li < arr->num_layers; li++) {
             NamDilLayer *ly = &arr->layers[li];
-            int wp = ly->write_pos & ly->buf_mask;
-            for (int c = 0; c < ch; c++) ly->ring[wp * ch + c] = h_buf[c];
+            float *ring = ly->ring[ch_idx];
+            int wp = (int)(ly->write_pos[ch_idx] & (uint32_t)ly->buf_mask);
+            for (int c = 0; c < ch; c++) ring[wp * ch + c] = h_buf[c];
 
             int out_ch = ly->gated ? (ch * 2) : ch;
             int ks = ly->kernel_size;
@@ -489,12 +558,12 @@ static float process_wavenet_sample(NamInstance *inst, float x) {
                     const float *wk = wc_row + ic * ks;
                     for (int k = 0; k < ks; k++) {
                         int tap = (wp - (ks - 1 - k) * ly->dilation) & ly->buf_mask;
-                        acc += wk[k] * ly->ring[tap * ch + ic];
+                        acc += wk[k] * ring[tap * ch + ic];
                     }
                 }
                 z[oc] = acc;
             }
-            ly->write_pos++;
+            ly->write_pos[ch_idx] = (uint32_t)((wp + 1) & ly->buf_mask);
 
             if (ly->gated) {
                 for (int c = 0; c < ch; c++) {
@@ -536,7 +605,7 @@ static float process_wavenet_sample(NamInstance *inst, float x) {
     return y;
 }
 
-static float process_lstm_sample(NamInstance *inst, float x) {
+static float process_lstm_sample(NamInstance *inst, int ch_idx, float x) {
     if (!isfinite(x)) x = 0.0f;
     int nl = inst->lstm.num_layers;
     int hs = inst->lstm.hidden_size;
@@ -545,8 +614,8 @@ static float process_lstm_sample(NamInstance *inst, float x) {
     int in_d = 1;
 
     for (int l = 0; l < nl; l++) {
-        float *h = inst->lstm.h + l * hs;
-        float *c = inst->lstm.c + l * hs;
+        float *h = inst->lstm.h[ch_idx] + l * hs;
+        float *c = inst->lstm.c[ch_idx] + l * hs;
         const float *w_row_base = inst->lstm.w_ih[l];
         const float *b = inst->lstm.b_ih[l];
         int stride = in_d + hs;
@@ -574,7 +643,7 @@ static float process_lstm_sample(NamInstance *inst, float x) {
     }
 
     float y = inst->lstm.b_head;
-    const float *last_h = inst->lstm.h + (nl - 1) * hs;
+    const float *last_h = inst->lstm.h[ch_idx] + (nl - 1) * hs;
     for (int j = 0; j < hs; j++) y += inst->lstm.w_head[j] * last_h[j];
     if (!isfinite(y)) y = 0.0f;
     else if (y > 4.0f) y = 4.0f;
@@ -582,16 +651,59 @@ static float process_lstm_sample(NamInstance *inst, float x) {
     return y;
 }
 
-int32_t req_nam_process(int32_t handle, float *buf_l, size_t len_l, float *buf_r, size_t len_r) {
+static inline float eval_nam_ch(NamInstance *inst, int ch_idx, float x) {
+    return (inst->arch == 1) ? process_wavenet_sample(inst, ch_idx, x) : process_lstm_sample(inst, ch_idx, x);
+}
+
+int32_t req_nam_process_sr(int32_t handle, float session_sr, float *buf_l, size_t len_l, float *buf_r, size_t len_r) {
     if (handle <= 0 || handle > NAM_MAX_SLOTS || !buf_l || !buf_r) return 0;
     NamInstance *inst = &g_nam[handle - 1];
     if (!inst->in_use) return 0;
     size_t n = len_l < len_r ? len_l : len_r;
+    float ssr = (isfinite(session_sr) && session_sr >= 8000.0f && session_sr <= 384000.0f) ? session_sr : 44100.0f;
+    float msr = inst->model_sr > 8000.0f ? inst->model_sr : 48000.0f;
+
+    if (fabsf(ssr - msr) < 1.0f) {
+        for (size_t i = 0; i < n; i++) {
+            buf_l[i] = eval_nam_ch(inst, 0, buf_l[i]);
+            buf_r[i] = eval_nam_ch(inst, 1, buf_r[i]);
+        }
+        return 1;
+    }
+
+    // Zero-alloc True Stereo sample-rate matching (e.g. 44.1 kHz session <-> 48 kHz Tone3000 capture!)
+    double ratio = (double)msr / (double)ssr;
     for (size_t i = 0; i < n; i++) {
-        float mono = 0.5f * (buf_l[i] + buf_r[i]);
-        float y = (inst->arch == 1) ? process_wavenet_sample(inst, mono) : process_lstm_sample(inst, mono);
-        buf_l[i] = y;
-        buf_r[i] = y;
+        float in_pair[2] = {
+            isfinite(buf_l[i]) ? buf_l[i] : 0.0f,
+            isfinite(buf_r[i]) ? buf_r[i] : 0.0f
+        };
+        float out_pair[2];
+        for (int ch = 0; ch < 2; ch++) {
+            double ph0 = inst->rs_phase[ch];
+            double ph1 = ph0 + ratio;
+            float prev_x = inst->rs_prev_in[ch];
+            float cur_x = in_pair[ch];
+            int steps = (int)floor(ph1);
+            for (int k = 1; k <= steps; k++) {
+                double t = ((double)k - ph0) / ratio;
+                if (t < 0.0) t = 0.0;
+                if (t > 1.0) t = 1.0;
+                float xi = prev_x + (cur_x - prev_x) * (float)t;
+                inst->rs_last_out[ch] = inst->rs_cur_out[ch];
+                inst->rs_cur_out[ch] = eval_nam_ch(inst, ch, xi);
+            }
+            double rem = ph1 - (double)steps;
+            inst->rs_phase[ch] = rem;
+            inst->rs_prev_in[ch] = cur_x;
+            out_pair[ch] = inst->rs_last_out[ch] + (inst->rs_cur_out[ch] - inst->rs_last_out[ch]) * (float)rem;
+        }
+        buf_l[i] = out_pair[0];
+        buf_r[i] = out_pair[1];
     }
     return 1;
+}
+
+int32_t req_nam_process(int32_t handle, float *buf_l, size_t len_l, float *buf_r, size_t len_r) {
+    return req_nam_process_sr(handle, 44100.0f, buf_l, len_l, buf_r, len_r);
 }

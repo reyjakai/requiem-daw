@@ -26,6 +26,8 @@ priv struct TrackSlot {
     gain_inited: bool = false
     last_auto_pb: i32 = 8192
     last_auto_mw: i32 = 0
+    nam_gate_det: f32 = 0.0
+    nam_gate_env: f32 = 0.0
 }
 
 priv fn TrackSlot.new(track_id: u64, sample_rate: f32) -> TrackSlot {
@@ -718,6 +720,15 @@ pub fn RenderCore.clear_track_audio_samples(mut c: RenderCore, track_id: u64) {
     }
 }
 
+pub fn RenderCore.get_track_audio_sample(c: RenderCore, track_id: u64, sample_idx: u64) -> Option<LoadedSample> {
+    if c.slot_index(track_id) is .Some(si) {
+        if sample_idx < c.slots[si].audio_samples.len() {
+            return .Some(c.slots[si].audio_samples[sample_idx].clone())
+        }
+    }
+    .None
+}
+
 /// Zero-latency YIN-style first-peak normalized autocorrelation pitch detector (45 Hz Drop-G 7-String to 1200 Hz).
 pub fn detect_pitch_hz(samples: [f32], sr: f32) -> f32 {
     let n = samples.len()
@@ -967,15 +978,20 @@ pub fn RenderCore.release_all_seq_notes(mut c: RenderCore) needs { requiem_core.
     }
 }
 
-pub fn RenderCore.panic(mut c: RenderCore) needs { requiem_core.VstHost } {
+pub fn RenderCore.panic(mut c: RenderCore) needs { requiem_core.VstHost, requiem_core.NamHost } {
     for sl in mut c.slots {
         sl.active_notes.clear()
         sl.last_sc_peak = 0.0
         sl.gain_inited = false
+        sl.nam_gate_det = 0.0
+        sl.nam_gate_env = 0.0
         if sl.vst_handle > 0 {
             requiem_core.VstHost.vst_all_notes_off(sl.vst_handle)
             if sl.last_auto_pb != 8192 { requiem_core.VstHost.vst_midi(sl.vst_handle, 0xE0u32, 0u32, 64u32) }
             if sl.last_auto_mw != 0 { requiem_core.VstHost.vst_midi(sl.vst_handle, 0xB0u32, 1u32, 0u32) }
+        }
+        if sl.nam_handle > 0 {
+            requiem_core.NamHost.nam_reset(sl.nam_handle)
         }
         sl.last_auto_pb = 8192
         sl.last_auto_mw = 0
@@ -1118,6 +1134,20 @@ pub fn RenderCore.render_block(mut c: RenderCore, mut out_l: [f32], mut out_r: [
         // 64-sample (~1.45ms) internal sub-slicing eliminates 11.6ms MIDI/drum/slide quantization jitter!
         let n = std.num.min(rem, 64u64)
         let hit_loop = false
+        let hit_marker_beat: Option<f64> = .None
+
+        // Split subblock cleanly at mid-song tempo/meter marker boundaries for sample-exact transitions!
+        for mk in c.project.tempo_markers {
+            if mk.beat > c.playhead_beat + 0.000001 {
+                let f_to_mk_f = (mk.beat - c.playhead_beat) / beats_per_sample
+                let f_to_mk = std.num.max(std.f64.round(f_to_mk_f).to_u64(), 1u64)
+                if f_to_mk <= n {
+                    n = f_to_mk
+                    hit_marker_beat = .Some(mk.beat)
+                }
+                break
+            }
+        }
 
         if c.project.loop_enabled {
             let beats_left = loop_end - c.playhead_beat
@@ -1132,11 +1162,18 @@ pub fn RenderCore.render_block(mut c: RenderCore, mut out_l: [f32], mut out_r: [
             if frames_to_loop <= n {
                 n = frames_to_loop
                 hit_loop = true
+                hit_marker_beat = .None
             }
         }
 
         let b0 = c.playhead_beat
-        let b1 = if hit_loop { loop_end } else { b0 + n.to_f64() * beats_per_sample }
+        let b1 = if hit_loop {
+            loop_end
+        } else if hit_marker_beat is .Some(mb) {
+            mb
+        } else {
+            b0 + n.to_f64() * beats_per_sample
+        }
 
         c.render_subblock(
             mut out_l[pos..(pos + n)],
@@ -1175,16 +1212,18 @@ priv fn RenderCore.render_subblock(
     }
 
     if do_seq {
-        // Time-signature-aware Metronome Click Track trigger (strictly disabled during offline export & freeze!)
-        if c.metronome_enabled && !c.offline_exporting && !c.bypass_master_for_freeze {
-            let sig = c.project.sig_at(b0)
-            let sn = std.num.clamp(sig.0.to_u64(), 1u64, 16u64).to_i64()
-            let sd = std.num.clamp(sig.1.to_u64(), 1u64, 16u64).to_f64()
+        // Multi-meter-aware Metronome Click Track trigger (strictly disabled during offline export & freeze!)
+        // Anchored to exact Bar-Map start so Beat 1 ALWAYS accents after mid-song 7/8 -> 5/4 -> 4/4 switches!
+        let near_loop_end = c.project.loop_enabled && !c.pattern_mode && b0 >= std.f64.clamp(c.project.loop_end_beat, 1.0, 8192.0) - 0.00002
+        if c.metronome_enabled && !c.offline_exporting && !c.bypass_master_for_freeze && !near_loop_end {
+            let bi = c.project.bar_info_at(b0)
+            let sd = std.num.clamp(bi.3.to_u64(), 1u64, 16u64).to_f64()
             let click_step = 4.0 / sd
-            let step_idx = std.f64.floor((b0 + 0.0000001) / click_step).to_i64()
-            if step_idx != c.last_click_step {
-                c.last_click_step = step_idx
-                c.trigger_metronome((step_idx % sn) == 0)
+            let step_in_bar = std.f64.floor((std.f64.max(b0 - bi.1, 0.0) + 0.0000001) / click_step).to_i64()
+            let click_key = (bi.0.to_i64() * 64) + step_in_bar
+            if click_key != c.last_click_step {
+                c.last_click_step = click_key
+                c.trigger_metronome(step_in_bar == 0)
             }
         }
         for ti in 0..c.project.tracks.len() {
@@ -1621,10 +1660,33 @@ priv fn RenderCore.render_subblock(
             }
         }
 
-        // Run Neural Amp Modeler (`.nam`) WaveNet/LSTM inference BEFORE the 4x12 Cabinet IR & FX Rack!
+        // Run Pre-NAM Noise Gate + True Stereo Sample-Rate-Matched Neural Amp Modeler (`.nam`) BEFORE Cab IR & FX Rack!
         if !tr_mute && eff_fx.nam_enabled && c.slots[si].nam_handle > 0 {
-            let _ = requiem_core.NamHost.nam_process(
+            if eff_fx.amp_gate > 0.01 {
+                let sr_g = std.f32.max(c.sample_rate, 8000.0)
+                let thresh = std.f32.clamp(eff_fx.amp_gate, 0.0, 1.0) * 0.06
+                let det_rel = std.f32.clamp(1.0 - std.f32.exp(-1.0 / (0.022 * sr_g)), 0.0002, 0.05) // 22 ms smooth peak detector (no low-string chatter!)
+                let atk_c = std.f32.clamp(1.0 - std.f32.exp(-1.0 / (0.0005 * sr_g)), 0.01, 0.9)
+                let rel_c = std.f32.clamp(1.0 - std.f32.exp(-1.0 / (0.035 * sr_g)), 0.0002, 0.05)
+                let det = c.slots[si].nam_gate_det
+                let env = c.slots[si].nam_gate_env
+                for fi in 0..frames {
+                    let pk = std.f32.max(std.f32.abs(c.scratch_l[fi]), std.f32.abs(c.scratch_r[fi]))
+                    if pk > det { det = pk } else { det += (pk - det) * det_rel }
+                    let tgt: f32 = if det >= thresh { 1.0 } else { 0.0001 } // -80 dB dead-silent high-gain floor!
+                    let c_g = if tgt > env { atk_c } else { rel_c }
+                    env += (tgt - env) * c_g
+                    c.scratch_l[fi] *= env
+                    c.scratch_r[fi] *= env
+                }
+                c.slots[si].nam_gate_det = flush_denorm_eng(det)
+                c.slots[si].nam_gate_env = flush_denorm_eng(env)
+                // Disable post-NAM amp_gate in TrackFxProcessor so high-gain neural amp sustain tails are NEVER double-gated!
+                eff_fx.amp_gate = 0.0
+            }
+            let _ = requiem_core.NamHost.nam_process_sr(
                 c.slots[si].nam_handle,
+                c.sample_rate,
                 mut c.scratch_l.items.slice_mut(0u64, frames),
                 mut c.scratch_r.items.slice_mut(0u64, frames),
             )

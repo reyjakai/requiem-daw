@@ -24,9 +24,11 @@ pub extern service NativeSys {
     fn vst_process_fx(handle: i32, bpm: f64, beat: f64, playing: i32, sig_num: i32, sig_den: i32, mut io_l: [f32], mut io_r: [f32]) -> i32 = "req_vst_process_fx"
     fn vst_get_state(handle: i32, mut out_buf: [u8]) -> i32 = "req_vst_get_state"
     fn nam_load(path: [u8]) -> i32 = "req_nam_load"
+    fn nam_reset(handle: i32) = "req_nam_reset"
     fn nam_unload(handle: i32) = "req_nam_unload"
     fn nam_unload_all() = "req_nam_unload_all"
     fn nam_process(handle: i32, mut buf_l: [f32], mut buf_r: [f32]) -> i32 = "req_nam_process"
+    fn nam_process_sr(handle: i32, sample_rate: f32, mut buf_l: [f32], mut buf_r: [f32]) -> i32 = "req_nam_process_sr"
     fn pack_start_download(url: [u8], dest: [u8], sha: [u8]) -> i32 = "req_pack_start_download"
     fn pack_poll_status(mut out_pct: [i32], mut out_msg: [u8]) -> i32 = "req_pack_poll_status"
     fn pack_reset_status() = "req_pack_reset_status"
@@ -224,6 +226,10 @@ pub fn nam_load(path: str) -> i32 needs { NativeSys } {
     NativeSys.nam_load(pb.view_of())
 }
 
+pub fn nam_reset(handle: i32) needs { NativeSys } {
+    if handle > 0 { NativeSys.nam_reset(handle) }
+}
+
 pub fn nam_unload(handle: i32) needs { NativeSys } {
     if handle > 0 { NativeSys.nam_unload(handle) }
 }
@@ -237,10 +243,19 @@ pub fn nam_process(handle: i32, mut buf_l: [f32], mut buf_r: [f32]) -> bool need
     NativeSys.nam_process(handle, mut buf_l, mut buf_r) != 0
 }
 
+pub fn nam_process_sr(handle: i32, sample_rate: f32, mut buf_l: [f32], mut buf_r: [f32]) -> bool needs { NativeSys } {
+    if handle <= 0 { return false }
+    NativeSys.nam_process_sr(handle, sample_rate, mut buf_l, mut buf_r) != 0
+}
+
 pub layer LiveNamHost: requiem_core.NamHost needs { NativeSys } {
     fn nam_process(handle: i32, mut buf_l: [f32], mut buf_r: [f32]) -> bool {
         nam_process(handle, mut buf_l, mut buf_r)
     }
+    fn nam_process_sr(handle: i32, sample_rate: f32, mut buf_l: [f32], mut buf_r: [f32]) -> bool {
+        nam_process_sr(handle, sample_rate, mut buf_l, mut buf_r)
+    }
+    fn nam_reset(handle: i32) { nam_reset(handle) }
     fn nam_unload(handle: i32) { nam_unload(handle) }
     fn nam_unload_all() { nam_unload_all() }
 }

@@ -412,6 +412,7 @@ pub enum Msg {
     ToggleAudioClipLoop { clip_idx: u64 }
     ToggleAudioClipTempoSync { clip_idx: u64 }
     NormalizeAudioClip { clip_idx: u64 }
+    SliceAudioClipToKit { clip_idx: u64 }
     ToggleMixerBuses
     CycleTrackBusIdx { idx: u64 }
 
@@ -2439,6 +2440,163 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 }
             }
         }
+        .SliceAudioClipToKit { clip_idx } => {
+            if s.selected_track < s.core.project.tracks.len() && clip_idx < s.core.project.tracks[s.selected_track].audio_clips.len() {
+                let src_idx = s.selected_track
+                let tid = s.core.project.tracks[src_idx].id
+                let ac = s.core.project.tracks[src_idx].audio_clips[clip_idx]
+                let nm = if ac.sample_idx < s.core.project.tracks[src_idx].audio_clip_paths.len() {
+                    requiem_core.file_basename(s.core.project.tracks[src_idx].audio_clip_paths[ac.sample_idx])
+                } else {
+                    s.core.project.tracks[src_idx].name.clone()
+                }
+                if s.core.get_track_audio_sample(tid, ac.sample_idx) is .Some(raw_smp) {
+                    // Resample the EXACT heard clip window (respecting pitch_semitones, source_bpm tempo-sync,
+                    // loop_clip tiling, reverse, offset_sec, gain & norm_gain at session sample rate!)
+                    let slen = std.num.min(raw_smp.left.len(), raw_smp.right.len())
+                    if slen < 2u64 {
+                        s.status_msg = "Could not slice Audio Clip (sample empty)"
+                    } else {
+                    let out_sr = std.f64.clamp(s.core.sample_rate.to_f64(), 8000.0, 384000.0)
+                    let src_sr = std.f64.clamp(raw_smp.sample_rate.to_f64(), 8000.0, 384000.0)
+                    let sec_ac_start = s.core.project.beat_to_seconds(ac.start_beat)
+                    let sec_ac_end = s.core.project.beat_to_seconds(ac.start_beat + ac.length_beats)
+                    let clip_sec = std.f64.max(sec_ac_end - sec_ac_start, 0.1)
+                    let win_f = std.num.clamp(std.f64.round(clip_sec * out_sr).to_u64(), 128u64, 44100u64 * 120u64)
+                    let sample_dur = (slen - 1u64).to_f64() / src_sr
+                    let rev_anchor = std.f64.max(sample_dur - std.f64.clamp(ac.offset_sec, 0.0, sample_dur), 0.0)
+                    let pitch_r = std.f64.exp2(std.f32.clamp(ac.pitch_semitones, -12.0, 12.0).to_f64() / 12.0)
+                    let loop_span = std.f64.max(if ac.reversed { rev_anchor } else { sample_dur - std.f64.clamp(ac.offset_sec, 0.0, sample_dur) }, 0.05)
+                    let seam_xf = std.f64.min(0.006, loop_span * 0.15)
+                    let g_tot = std.f32.clamp(ac.gain * ac.norm_gain, 0.05, 4.0)
+                    let wl: Vec<f32> = Vec.with_capacity(win_f)
+                    let wr: Vec<f32> = Vec.with_capacity(win_f)
+                    for k in 0..win_f {
+                        let rel_sec = k.to_f64() / out_sr
+                        let scaled_t = if ac.source_bpm > 20.0 {
+                            let cur_b = s.core.project.seconds_to_beat(sec_ac_start + rel_sec)
+                            std.f64.max(cur_b - ac.start_beat, 0.0) * (60.0 / ac.source_bpm) * pitch_r
+                        } else {
+                            rel_sec * pitch_r
+                        }
+                        let loop_env: f32 = 1.0
+                        if ac.loop_clip && loop_span > 0.05 {
+                            let cyc = std.f64.floor(scaled_t / loop_span)
+                            scaled_t -= cyc * loop_span
+                            if cyc > 0.0 && scaled_t < seam_xf { loop_env *= (scaled_t / seam_xf).to_f32() }
+                            if loop_span - scaled_t < seam_xf { loop_env *= ((loop_span - scaled_t) / seam_xf).to_f32() }
+                        }
+                        let src_sec = if ac.reversed { rev_anchor - scaled_t } else { scaled_t + ac.offset_sec }
+                        if src_sec >= 0.0 && src_sec <= sample_dur {
+                            let pos_f = std.f64.min(src_sec * src_sr, (slen - 1u64).to_f64() - 0.0001)
+                            let i0 = std.num.min(pos_f.to_u64(), slen - 2u64)
+                            let frac = std.f32.clamp((pos_f - i0.to_f64()).to_f32(), 0.0, 1.0)
+                            let lv = raw_smp.left[i0] + (raw_smp.left[i0 + 1u64] - raw_smp.left[i0]) * frac
+                            let rv = raw_smp.right[i0] + (raw_smp.right[i0 + 1u64] - raw_smp.right[i0]) * frac
+                            wl.push(std.f32.clamp(lv * g_tot * loop_env, -1.0, 1.0))
+                            wr.push(std.f32.clamp(rv * g_tot * loop_env, -1.0, 1.0))
+                        } else {
+                            wl.push(0.0)
+                            wr.push(0.0)
+                        }
+                    }
+                    let win_smp = requiem_dsp.LoadedSample {
+                        path: raw_smp.path.clone(),
+                        sample_rate: out_sr.to_f32(),
+                        left: move wl,
+                        right: move wr,
+                    }
+                    let sliced = requiem_dsp.slice_audio_to_kit(win_smp, "${nm} Slices", 16u64, 0.58)
+                    let kit = move sliced.0
+                    let slice_times = move sliced.1
+                    if !kit.regions.is_empty() {
+                        // Persist sliced kit to `.prismkit` on disk so Undo/Redo, Save/Reload & DuplicateTrack NEVER lose it!
+                        let clean = requiem_core.sanitize_filename_stem(nm)
+                        let stamp = requiem_native.monotonic_ms()
+                        let kdir = if requiem_native.env_appdata() is .Some(ad) {
+                            std.path.join(ad, "RequiemDAW/kits")
+                        } else {
+                            "kits"
+                        }
+                        let _ = std.sys.Fs.make_dir_all(kdir) catch { _ => () }
+                        let kpath = std.path.join(kdir, "sliced_${clean}_${stamp}.prismkit")
+                        let kbytes = requiem_core.encode_kit_bytes(kit)
+                        let wrote_kit = try { std.sys.Fs.write(kpath, kbytes)?; true } catch { _ => false }
+                        let saved_kpath: Option<str> = if wrote_kit { .Some(kpath.clone()) } else { .None }
+
+                        s.push_undo()
+                        s.core.project.tracks[src_idx].mute = true
+                        let new_tid = s.core.project.alloc_id()
+                        let pat_id = s.core.project.alloc_id()
+                        let cid = s.core.project.alloc_id()
+                        let notes: Vec<requiem_core.Note> = []
+                        let num_s = slice_times.len()
+                        for k in 0..num_s {
+                            // Exact tempo-mapped beat conversion across any mid-clip tempo markers!
+                            let sb = std.f64.max(s.core.project.seconds_to_beat(sec_ac_start + slice_times[k]) - ac.start_beat, 0.0)
+                            let eb = if k + 1u64 < num_s {
+                                std.f64.max(s.core.project.seconds_to_beat(sec_ac_start + slice_times[k + 1u64]) - ac.start_beat, sb + 0.125)
+                            } else {
+                                ac.length_beats
+                            }
+                            let dur = std.f64.max(eb - sb, 0.125)
+                            let nid = s.core.project.alloc_id()
+                            notes.push(requiem_core.Note {
+                                id: nid,
+                                pitch: (36u64 + k).to_u8(),
+                                start_beat: sb,
+                                duration_beats: dur,
+                                velocity: 0.92,
+                            })
+                        }
+                        let plen = std.f64.max(ac.length_beats, 1.0)
+                        s.core.project.patterns.push(requiem_core.Pattern {
+                            id: pat_id,
+                            name: "${nm} Chopped",
+                            length_beats: plen,
+                            notes: move notes,
+                        })
+                        let new_tr = requiem_core.Track {
+                            id: new_tid,
+                            name: "${nm} (Sliced Kit)",
+                            color: requiem_core.track_palette(s.core.project.tracks.len()),
+                            instrument: .Vst {
+                                params: requiem_core.VstPluginParams {
+                                    plugin_name: "${nm} Slices",
+                                    plugin_path: "",
+                                    kit_path: move saved_kpath,
+                                    backend_mode: .PortableKit,
+                                    is_drum_kit: true,
+                                },
+                            },
+                            volume: 0.92,
+                            bus: 1u8,
+                            clips: [requiem_core.PlaylistClip {
+                                id: cid,
+                                pattern_id: pat_id,
+                                start_beat: ac.start_beat,
+                                length_beats: plen,
+                            }],
+                        }
+                        s.core.project.tracks.push(move new_tr)
+                        s.core.sync_slots()
+                        s.core.set_track_kit(new_tid, .Some(move kit))
+                        s.track_states.push(.Ready)
+                        s.selected_track = s.core.project.tracks.len() - 1u64
+                        s.selected_pattern_id = pat_id
+                        s.selected_clip_id = .Some(cid)
+                        s.sync_selection_and_track_states()
+                        s.auto_focus_roll_pitch()
+                        s.status_msg = "Sliced '${nm}' -> ${num_s} GM pads (.prismkit saved) + auto-stamped groove (source muted)!"
+                    } else {
+                        s.status_msg = "Could not slice Audio Clip (clip too short)"
+                    }
+                    }
+                } else {
+                    s.status_msg = "Audio Clip sample buffer not loaded"
+                }
+            }
+        }
         .AddSynthTrack { preset_idx } => {
             s.open_menu = .None
             s.push_undo()
@@ -4050,12 +4208,12 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
         }
         .AddTempoMarker => {
             s.push_undo()
-            let bar_b = std.f64.floor(s.core.playhead_beat / 4.0) * 4.0
+            let bi = s.core.project.bar_info_at(s.core.playhead_beat)
             let bpm = s.core.project.bpm
             let sn = s.core.project.time_sig_num
             let sd = s.core.project.time_sig_den
-            s.core.project.set_tempo_marker(bar_b, bpm, sn, sd)
-            s.status_msg = "Added Tempo Marker @ Bar ${(bar_b / 4.0).to_u64() + 1u64}: ${fmt_f1(bpm.to_f32())} BPM (${sn}/${sd})"
+            s.core.project.set_tempo_marker(bi.1, bpm, sn, sd)
+            s.status_msg = "Added Tempo Marker @ Bar ${bi.0}: ${fmt_f1(bpm.to_f32())} BPM (${sn}/${sd})"
         }
         .ClearTempoMarkers => {
             s.push_undo()

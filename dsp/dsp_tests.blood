@@ -1014,3 +1014,53 @@ test "Cycle 6: Metal Drum Hi-Hat Choke, Sampler Reverse/LPF, and AudioClip seaml
         assert(rms_stereo(off_l.0.view_of()[33000..55000], off_l.1.view_of()[33000..55000]) > 0.20)
     }
 }
+
+test "Cycle 7: AudioClip Transient Beat Slicer -> KitPlayer & Sample-Exact Tempo-Boundary Subblock Split" {
+    provide { requiem_core.VstHost.Null, requiem_core.NamHost.Null } {
+        // 1. Build a synthetic 1.0s 4-hit drum break (4 distinct sharp transients at 0.0, 0.25, 0.50, 0.75s)
+        let n: u64 = 44100u64
+        let sl = Vec.filled(n, 0.0f32); let sr = Vec.filled(n, 0.0f32)
+        let hits: Vec<u64> = [441u64, 11025u64, 22050u64, 33075u64]
+        for hi in hits {
+            for k in 0..3500u64 {
+                if hi + k < n {
+                    let env = std.f32.exp(-k.to_f32() / 700.0)
+                    let v = std.f32.sin(k.to_f32() * 0.08) * env * 0.85
+                    sl[hi + k] += v; sr[hi + k] += v
+                }
+            }
+        }
+        let smp = LoadedSample { path: "break.wav", sample_rate: 44100.0, left: move sl, right: move sr }
+        let res = slice_audio_to_kit(smp, "Metal Break", 16u64, 0.60)
+        let kit = move res.0
+        let times = move res.1
+        assert(kit.regions.len() == 4u64 && times.len() == 4u64)
+        assert(kit.regions[0u64].root_note == 36u8 && kit.regions[3u64].root_note == 39u8)
+        assert(times[1u64] > 0.20 && times[1u64] < 0.30)
+        // Verify KitPlayer plays sliced pad 38 cleanly!
+        let kp = KitPlayer.new(44100.0)
+        kp.set_kit(.Some(move kit))
+        kp.note_on(38u8, 1.0)
+        let ol = Vec.filled(4096u64, 0.0f32); let or = Vec.filled(4096u64, 0.0f32)
+        kp.render_block(mut ol.items.slice_mut(0u64, 4096u64), mut or.items.slice_mut(0u64, 4096u64), 1.0, 1.0)
+        assert(rms_stereo(ol.view_of(), or.view_of()) > 0.10)
+
+        // 2. Sample-exact tempo-boundary subblock split: 60 BPM -> 240 BPM at beat 1.0!
+        // At 60 BPM beat 1.0 is 1.0s (44100 frames); then 240 BPM advances 4 beats/sec -> 0.5s later = beat 3.0!
+        let pm = requiem_core.Project.new_empty()
+        pm.bpm = 60.0; pm.loop_enabled = false; pm.loop_end_beat = 8.0
+        pm.set_tempo_marker(1.0, 240.0, 4u8, 4u8)
+        let cm = RenderCore.new(44100.0, move pm)
+        cm.playing = true; cm.playhead_beat = 0.0
+        let bl = Vec.filled(512u64, 0.0f32); let br = Vec.filled(512u64, 0.0f32)
+        let total_f: u64 = 66150u64 // exactly 1.500s
+        let p_f: u64 = 0u64
+        while p_f < total_f {
+            let chunk = std.num.min(512u64, total_f - p_f)
+            cm.render_block(mut bl.items.slice_mut(0u64, chunk), mut br.items.slice_mut(0u64, chunk))
+            p_f += chunk
+        }
+        // Should land cleanly within ~0.015 beats of 3.0 (without tempo-boundary split it overshoots/lags!)
+        assert(std.f64.abs(cm.playhead_beat - 3.0) < 0.02)
+    }
+}

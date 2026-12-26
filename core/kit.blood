@@ -169,3 +169,48 @@ pub fn load_kit_file(path: str) -> RequiemKit needs { std.sys.Fs } fails { std.s
     let bytes = std.sys.Fs.read(path)?
     decode_kit_bytes(bytes.view_of())?
 }
+
+priv fn escape_kit_json_str(s: str) -> str {
+    let out = ""
+    let bs = std.bytes.of_str(s)
+    for i in 0..bs.len() {
+        let ch = bs[i]
+        if ch == 34u8 { out = "${out}\\\"" }
+        else if ch == 92u8 { out = "${out}\\\\" }
+        else if ch >= 32u8 && ch < 127u8 {
+            let seg = std.text.from_utf8_slice(bs.view_of()[i..(i + 1u64)]) catch { _ => "" }
+            out = "${out}${seg}"
+        }
+    }
+    out
+}
+
+/// Encode a `RequiemKit` into a self-contained cross-platform `.prismkit` (`PRMKIT01`) binary blob.
+pub fn encode_kit_bytes(kit: RequiemKit) -> Vec<u8> {
+    let n = std.num.min(kit.left.len(), kit.right.len())
+    let regs_json = "["
+    for i in 0..kit.regions.len() {
+        let rg = kit.regions[i]
+        let sep = if i > 0u64 { "," } else { "" }
+        let ls_s = if rg.loop_start is .Some(v) { "${v}" } else { "null" }
+        let le_s = if rg.loop_end is .Some(v) { "${v}" } else { "null" }
+        let os_s = if rg.one_shot { "true" } else { "false" }
+        let fr_s = if rg.free_ring { "true" } else { "false" }
+        regs_json = "${regs_json}${sep}{\"root_note\":${rg.root_note},\"lo_note\":${rg.lo_note},\"hi_note\":${rg.hi_note},\"lo_vel\":${rg.lo_vel},\"hi_vel\":${rg.hi_vel},\"one_shot\":${os_s},\"sample_rate\":${rg.sample_rate},\"frame_offset\":${rg.frame_offset},\"frame_count\":${rg.frame_count},\"loop_start\":${ls_s},\"loop_end\":${le_s},\"free_ring\":${fr_s}}"
+    }
+    regs_json = "${regs_json}]"
+    let dk_s = if kit.is_drum_kit { "true" } else { "false" }
+    let manifest = "{\"name\":\"${escape_kit_json_str(kit.name)}\",\"source_plugin\":\"${escape_kit_json_str(kit.source_plugin)}\",\"is_drum_kit\":${dk_s},\"release_secs\":${kit.release_secs},\"ref_velocity\":${kit.ref_velocity},\"regions\":${regs_json}}"
+    let mb = std.bytes.of_str(manifest)
+    let out = std.bytes.Bytes.with_capacity(12u64 + mb.len() + n * 4u64)
+    out.push_str("PRMKIT01")
+    out.push_u32_le(mb.len().to_u32())
+    for b in mb { out.push_byte(b) }
+    for i in 0..n {
+        let l16 = std.f32.round(std.f32.clamp(kit.left[i], -1.0, 1.0) * 32767.0).to_i16().to_u16()
+        let r16 = std.f32.round(std.f32.clamp(kit.right[i], -1.0, 1.0) * 32767.0).to_i16().to_u16()
+        out.push_u16_le(l16)
+        out.push_u16_le(r16)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

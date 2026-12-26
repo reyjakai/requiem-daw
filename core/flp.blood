@@ -419,6 +419,61 @@ priv fn guess_drum_from_name(s: str) -> Option<BuiltinDrum> {
     .None
 }
 
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8)
+}
+
+priv fn has_word_ci(hay_low: str, word: str) -> bool {
+    let hb = std.bytes.of_str(hay_low)
+    let wb = std.bytes.of_str(word)
+    if wb.is_empty() || hb.len() < wb.len() { return false }
+    let lim = hb.len() - wb.len()
+    for i in 0..(lim + 1u64) {
+        let ok = true
+        for j in 0..wb.len() {
+            if hb[i + j] != wb[j] { ok = false; break }
+        }
+        if ok {
+            let left_ok = i == 0u64 || !is_ascii_alpha(hb[i - 1u64])
+            let right_ok = (i + wb.len() >= hb.len()) || !is_ascii_alpha(hb[i + wb.len()])
+            if left_ok && right_ok { return true }
+        }
+    }
+    false
+}
+
+priv fn guess_bus_for_track(name: str, inst: Instrument) -> u8 {
+    let low = lower_ascii(name)
+    match inst {
+        .Sampler { params } => {
+            if guess_drum_from_name(name).is_some() { return 1u8 }
+            if params.sample_path is .Some(sp) {
+                if guess_drum_from_name(sp).is_some() { return 1u8 }
+            } else {
+                return 1u8
+            }
+        }
+        .Vst { params } => {
+            if params.is_drum_kit { return 1u8 }
+        }
+        _ => {}
+    }
+    if low.contains("kick") || low.contains("snare") || low.contains("hihat") || low.contains("hi-hat") ||
+       low.contains("drum") || low.contains("clap") || low.contains("cymbal") || low.contains("perc") ||
+       low.contains("crash") || low.contains("china") || has_word_ci(low, "hat") || has_word_ci(low, "tom") ||
+       has_word_ci(low, "toms") || has_word_ci(low, "ride") {
+        return 1u8
+    }
+    if (low.contains("guitar") || low.contains("chug") || low.contains("riff") || low.contains("djent") ||
+        has_word_ci(low, "gtr") || has_word_ci(low, "amp") || has_word_ci(low, "dist")) && !low.contains("bass") {
+        return 2u8
+    }
+    match inst {
+        .Synth { .. } => 3u8
+        _ => 0u8
+    }
+}
+
 /// Pure-Blood FL Studio `.flp` binary importer.
 pub fn import_flp_bytes(data: [u8], song_name: str) -> Project fails { FlpError } {
     if data.len() < 22u64 {
@@ -595,52 +650,15 @@ pub fn import_flp_bytes(data: [u8], song_name: str) -> Project fails { FlpError 
         loop_end_beat: 16.0,
         master_volume: 0.90,
     }
+    let bar_beats = std.f64.max(
+        std.num.clamp(time_sig_num.to_u64(), 1u64, 16u64).to_f64() *
+        (4.0 / std.num.clamp(time_sig_den.to_u64(), 1u64, 16u64).to_f64()),
+        0.5,
+    )
 
-    // Build one consolidated track per FL channel that has notes (or any wrapper/synth channel)
+    // Build one track per FL channel, preserving distinct FL Patterns & Playlist Clip reuse!
     for ci in 0..chs.len() {
         let ch = chs[ci]
-        let merged_notes: Vec<Note> = []
-        if !raw_clips.is_empty() {
-            for cl in raw_clips {
-                if merged_notes.len() >= 32768u64 { break }
-                for rn in raw_notes {
-                    if merged_notes.len() >= 32768u64 { break }
-                    if rn.pat_id == cl.pat_id && rn.ch_idx == ch.ch_idx && rn.start_beat < cl.len_beats {
-                        let nid = project.alloc_id()
-                        let dur = std.f64.min(rn.dur_beats, cl.len_beats - rn.start_beat)
-                        merged_notes.push(Note {
-                            id: nid,
-                            pitch: rn.pitch,
-                            start_beat: cl.start_beat + rn.start_beat,
-                            duration_beats: std.f64.max(dur, 0.125),
-                            velocity: rn.vel,
-                            slide: rn.slide,
-                            pan: rn.pan,
-                        })
-                    }
-                }
-            }
-        } else {
-            for rn in raw_notes {
-                if rn.ch_idx == ch.ch_idx {
-                    let nid = project.alloc_id()
-                    merged_notes.push(Note {
-                        id: nid,
-                        pitch: rn.pitch,
-                        start_beat: rn.start_beat,
-                        duration_beats: rn.dur_beats,
-                        velocity: rn.vel,
-                        slide: rn.slide,
-                        pan: rn.pan,
-                    })
-                }
-            }
-        }
-
-        if merged_notes.is_empty() {
-            continue
-        }
-
         let disp_name = if !ch.name.is_empty() {
             ch.name.clone()
         } else if ch.wrapper is .Some(w) && !w.plugin_name.is_empty() {
@@ -651,17 +669,122 @@ pub fn import_flp_bytes(data: [u8], song_name: str) -> Project fails { FlpError 
             "Channel ${ch.ch_idx.to_u32() + 1u32}"
         }
 
-        let max_end: f64 = 4.0
+        // Collect all notes on this channel across FL patterns (for instrument pitch heuristic + pattern building)
         let pitch_sum: f64 = 0.0
-        for n in merged_notes {
-            let e = n.start_beat + n.duration_beats
-            if e > max_end {
-                max_end = e
+        let pitch_cnt: u64 = 0u64
+        let track_clips: Vec<PlaylistClip> = []
+
+        if !raw_clips.is_empty() {
+            // Preserve distinct FL Studio Pattern IDs -> one Requiem Pattern per (ch_idx, fl_pat_id) + real PlaylistClips!
+            // Track checked_pat_ids unconditionally (O(Patterns * Notes), never O(Clips * Notes)) and size every
+            // pattern to at least max_cl_len so sparse channels NEVER spuriously loop-tile inside multi-bar clips!
+            let checked_pat_ids: Vec<u16> = []
+            let fl_pat_ids: Vec<u16> = []
+            let req_pat_ids: Vec<u64> = []
+            let imported_cnt: u64 = 0u64
+            for cl in raw_clips {
+                let seen = false
+                for cpid in checked_pat_ids {
+                    if cpid == cl.pat_id { seen = true; break }
+                }
+                if seen { continue }
+                checked_pat_ids.push(cl.pat_id)
+
+                let max_cl_len: f64 = cl.len_beats
+                for cl2 in raw_clips {
+                    if cl2.pat_id == cl.pat_id && cl2.len_beats > max_cl_len {
+                        max_cl_len = cl2.len_beats
+                    }
+                }
+                let pnotes: Vec<Note> = []
+                let p_max_end: f64 = 0.0
+                for rn in raw_notes {
+                    if imported_cnt >= 65536u64 { break }
+                    if rn.pat_id == cl.pat_id && rn.ch_idx == ch.ch_idx {
+                        let nid = project.alloc_id()
+                        let dur = std.f64.max(rn.dur_beats, 0.125)
+                        pnotes.push(Note {
+                            id: nid,
+                            pitch: rn.pitch,
+                            start_beat: rn.start_beat,
+                            duration_beats: dur,
+                            velocity: rn.vel,
+                            slide: rn.slide,
+                            pan: rn.pan,
+                        })
+                        if rn.start_beat + dur > p_max_end { p_max_end = rn.start_beat + dur }
+                        pitch_sum += rn.pitch.to_f64()
+                        pitch_cnt += 1u64
+                        imported_cnt += 1u64
+                    }
+                }
+                if !pnotes.is_empty() {
+                    let rpid = project.alloc_id()
+                    let bar_rounded = std.f64.max(std.f64.ceil(std.f64.max(p_max_end - 0.06, 0.25) / bar_beats), 1.0) * bar_beats
+                    let plen = std.f64.max(bar_rounded, max_cl_len)
+                    project.patterns.push(Pattern {
+                        id: rpid,
+                        name: "${disp_name} P${cl.pat_id}",
+                        length_beats: plen,
+                        notes: move pnotes,
+                    })
+                    fl_pat_ids.push(cl.pat_id)
+                    req_pat_ids.push(rpid)
+                }
             }
-            pitch_sum += n.pitch.to_f64()
+            for cl in raw_clips {
+                for pi in 0..fl_pat_ids.len() {
+                    if fl_pat_ids[pi] == cl.pat_id {
+                        let cid = project.alloc_id()
+                        track_clips.push(PlaylistClip {
+                            id: cid,
+                            pattern_id: req_pat_ids[pi],
+                            start_beat: cl.start_beat,
+                            length_beats: std.f64.max(cl.len_beats, 0.25),
+                        })
+                        break
+                    }
+                }
+            }
+        } else {
+            let merged_notes: Vec<Note> = []
+            let max_end: f64 = bar_beats
+            for rn in raw_notes {
+                if rn.ch_idx == ch.ch_idx {
+                    let nid = project.alloc_id()
+                    let dur = std.f64.max(rn.dur_beats, 0.125)
+                    merged_notes.push(Note {
+                        id: nid,
+                        pitch: rn.pitch,
+                        start_beat: rn.start_beat,
+                        duration_beats: dur,
+                        velocity: rn.vel,
+                        slide: rn.slide,
+                        pan: rn.pan,
+                    })
+                    if rn.start_beat + dur > max_end { max_end = rn.start_beat + dur }
+                    pitch_sum += rn.pitch.to_f64()
+                    pitch_cnt += 1u64
+                }
+            }
+            if !merged_notes.is_empty() {
+                let pat_len = std.f64.max(std.f64.ceil(std.f64.max(max_end - 0.06, 0.25) / bar_beats), 1.0) * bar_beats
+                let pat_id = project.alloc_id()
+                let clip_id = project.alloc_id()
+                project.patterns.push(Pattern {
+                    id: pat_id,
+                    name: "${disp_name} Pat",
+                    length_beats: pat_len,
+                    notes: move merged_notes,
+                })
+                track_clips.push(PlaylistClip { id: clip_id, pattern_id: pat_id, start_beat: 0.0, length_beats: pat_len })
+            }
         }
-        let avg_pitch = pitch_sum / merged_notes.len().to_f64()
-        let pat_len = std.f64.max(std.f64.ceil(std.f64.max(max_end - 0.06, 0.25) / 4.0), 1.0) * 4.0
+
+        if track_clips.is_empty() || pitch_cnt == 0u64 {
+            continue
+        }
+        let avg_pitch = pitch_sum / pitch_cnt.to_f64()
 
         let tr_fx = TrackFxParams {}
         let low_native = lower_ascii(ch.native_plugin)
@@ -719,16 +842,9 @@ pub fn import_flp_bytes(data: [u8], song_name: str) -> Project fails { FlpError 
         let norm_vol = std.num.clamp(ch.rack_vol_raw, 0, 12800).to_f32() / 10000.0
         let vol = std.f32.clamp(std.f32.pow(norm_vol, 1.5) * 0.85, 0.0, 1.25)
         let pan = std.f32.clamp((std.num.clamp(ch.rack_pan_raw, 0, 12800) - 6400).to_f32() / 6400.0, -1.0, 1.0)
+        let auto_bus = guess_bus_for_track(disp_name, inst)
 
-        let pat_id = project.alloc_id()
-        let clip_id = project.alloc_id()
         let tr_id = project.alloc_id()
-        project.patterns.push(Pattern {
-            id: pat_id,
-            name: "${disp_name} Pat",
-            length_beats: pat_len,
-            notes: move merged_notes,
-        })
         project.tracks.push(Track {
             id: tr_id,
             name: move disp_name,
@@ -737,8 +853,9 @@ pub fn import_flp_bytes(data: [u8], song_name: str) -> Project fails { FlpError 
             volume: vol,
             pan,
             mute: !ch.enabled,
+            bus: auto_bus,
             fx: tr_fx,
-            clips: [PlaylistClip { id: clip_id, pattern_id: pat_id, start_beat: 0.0, length_beats: pat_len }],
+            clips: move track_clips,
         })
     }
 

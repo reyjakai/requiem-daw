@@ -569,3 +569,86 @@ test "Cycle 6: Odd-meter + Tempo/Section/CC/PitchBend MIDI roundtrip & AudioClip
     let rhs = dec.tracks[0u64].audio_clips[1u64]
     assert(rhs.loop_clip && rhs.offset_sec < 0.5 && std.f32.abs(rhs.pitch_semitones - (-3.5)) < 0.01)
 }
+
+test "Cycle 7: Multi-meter Bar-Map (7/8 -> 5/4 -> 4/4) & Pattern-preserving FLP import + Auto-Bus" {
+    // 1. Multi-meter Bar-Map across 7/8 -> 5/4 -> 4/4!
+    let p = Project.prog_djent_7_8() // Bar 1 = 0..3.5 (7/8), Bar 2 = 3.5..7.0 (7/8)
+    p.set_tempo_marker(7.0, 160.0, 5u8, 4u8)  // Bar 3 = 7.0..12.0 (5/4)
+    p.set_tempo_marker(12.0, 140.0, 4u8, 4u8) // Bar 4 = 12.0..16.0 (4/4)
+    let bm = p.bar_map(16.0)
+    assert(bm.len() >= 4u64)
+    assert(bm[0u64].bar_num == 1u64 && std.f64.abs(bm[0u64].start_beat - 0.0) < 0.001 && std.f64.abs(bm[0u64].length_beats - 3.5) < 0.001)
+    assert(bm[1u64].bar_num == 2u64 && std.f64.abs(bm[1u64].start_beat - 3.5) < 0.001 && bm[1u64].sig_num == 7u8)
+    assert(bm[2u64].bar_num == 3u64 && std.f64.abs(bm[2u64].start_beat - 7.0) < 0.001 && bm[2u64].sig_num == 5u8 && bm[2u64].sig_den == 4u8)
+    assert(bm[3u64].bar_num == 4u64 && std.f64.abs(bm[3u64].start_beat - 12.0) < 0.001 && bm[3u64].sig_num == 4u8 && bm[3u64].sig_den == 4u8)
+    // LCD beat_to_bar_beat_sub lands on exact bar/beat boundaries across switches!
+    let p3 = p.beat_to_bar_beat_sub(7.0)
+    assert(p3.0 == 3u64 && p3.1 == 1u64 && p3.2 == 1u64)
+    let p3b4 = p.beat_to_bar_beat_sub(10.0) // 3 beats into 5/4 Bar 3 = Bar 3, Beat 4!
+    assert(p3b4.0 == 3u64 && p3b4.1 == 4u64 && p3b4.2 == 1u64)
+    let p4 = p.beat_to_bar_beat_sub(12.0)
+    assert(p4.0 == 4u64 && p4.1 == 1u64 && p4.2 == 1u64)
+
+    // 2. Synthetic FLP with 2 distinct patterns reused across 3 Playlist clips + Auto-Bus routing!
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("FLhd"); b.push_u32_le(6u32); b.push_u16_le(0u16); b.push_u16_le(1u16); b.push_u16_le(96u16)
+    let dt = std.bytes.Bytes.with_capacity(256u64)
+    // Channel 0: "Metal Guitar", Channel 1: "Metal Kick"
+    dt.push_byte(64u8); dt.push_u16_le(0u16)
+    dt.push_byte(203u8); dt.push_byte(13u8); dt.push_str("Metal Guitar"); dt.push_byte(0u8)
+    dt.push_byte(64u8); dt.push_u16_le(1u16)
+    dt.push_byte(203u8); dt.push_byte(11u8); dt.push_str("Metal Kick"); dt.push_byte(0u8)
+    // Pattern 1 notes (ch 0 + ch 1)
+    dt.push_byte(65u8); dt.push_u16_le(1u16)
+    dt.push_byte(224u8); dt.push_byte(48u8)
+    // Note 1 (ch 0, pitch 40, start 0, dur 96)
+    dt.push_u32_le(0u32); dt.push_u16_le(0u16); dt.push_u16_le(0u16); dt.push_u32_le(96u32); dt.push_u16_le(40u16); dt.push_u16_le(0u16); dt.push_u32_le(0u32); dt.push_byte(64u8); dt.push_byte(100u8); dt.push_u16_le(0u16)
+    // Note 2 (ch 1, pitch 60, start 0, dur 96)
+    dt.push_u32_le(0u32); dt.push_u16_le(0u16); dt.push_u16_le(1u16); dt.push_u32_le(96u32); dt.push_u16_le(60u16); dt.push_u16_le(0u16); dt.push_u32_le(0u32); dt.push_byte(64u8); dt.push_byte(110u8); dt.push_u16_le(0u16)
+    // Pattern 2 note (ch 0, pitch 47, start 0, dur 96)
+    dt.push_byte(65u8); dt.push_u16_le(2u16)
+    dt.push_byte(224u8); dt.push_byte(24u8)
+    dt.push_u32_le(0u32); dt.push_u16_le(0u16); dt.push_u16_le(0u16); dt.push_u32_le(96u32); dt.push_u16_le(47u16); dt.push_u16_le(0u16); dt.push_u32_le(0u32); dt.push_byte(64u8); dt.push_byte(105u8); dt.push_u16_le(0u16)
+    // Playlist clips (ev 233): Pat 1 at 0, Pat 2 at 4 beats (384 ticks), Pat 1 reused at 8 beats (768 ticks)!
+    dt.push_byte(233u8); dt.push_byte(96u8)
+    // Clip 1: pat 1 @ 0
+    dt.push_u32_le(0u32); dt.push_u16_le(0u16); dt.push_u16_le(0u16); dt.push_u32_le(384u32); dt.push_u32_le(0u32); dt.push_u32_le(0u32); dt.push_u32_le(0u32); dt.push_u32_le(0u32); dt.push_u32_le(0u32)
+    // Clip 2: pat 2 @ 384
+    dt.push_u32_le(384u32); dt.push_u16_le(0u16); dt.push_u16_le(1u16); dt.push_u32_le(384u32); dt.push_u32_le(0u32); dt.push_u32_le(0u32); dt.push_u32_le(0u32); dt.push_u32_le(0u32); dt.push_u32_le(0u32)
+    // Clip 3: pat 1 @ 768
+    dt.push_u32_le(768u32); dt.push_u16_le(0u16); dt.push_u16_le(0u16); dt.push_u32_le(384u32); dt.push_u32_le(0u32); dt.push_u32_le(0u32); dt.push_u32_le(0u32); dt.push_u32_le(0u32); dt.push_u32_le(0u32)
+    let dt_vec = std.bytes.Bytes.into_vec(move dt)
+    b.push_str("FLdt"); b.push_u32_le(dt_vec.len().to_u32())
+    for by in dt_vec { b.push_byte(by) }
+    let flp_bytes = std.bytes.Bytes.into_vec(move b)
+    let fp = import_flp_bytes(flp_bytes.view_of(), "MultiPatFLP") catch { _ => Project.new_empty() }
+    assert(fp.tracks.len() == 2u64)
+    assert(fp.tracks[0u64].bus == 2u8) // Metal Guitar -> GTR Bus!
+    assert(fp.tracks[1u64].bus == 1u8) // Metal Kick -> DRM Bus!
+    assert(fp.tracks[0u64].clips.len() == 3u64) // Preserves all 3 playlist placements!
+    assert(fp.tracks[0u64].clips[0u64].pattern_id == fp.tracks[0u64].clips[2u64].pattern_id) // Clip 1 & 3 share Pattern 1!
+    assert(fp.tracks[0u64].clips[0u64].pattern_id != fp.tracks[0u64].clips[1u64].pattern_id) // Clip 2 is distinct Pattern 2!
+
+    // 3. encode_kit_bytes <-> decode_kit_bytes round-trip & seconds_to_beat inverse across tempo markers!
+    let k_orig = RequiemKit {
+        name: "Sliced Test",
+        source_plugin: "Requiem Slicer",
+        is_drum_kit: true,
+        release_secs: 0.04,
+        ref_velocity: 0.0,
+        regions: [KitRegion {
+            root_note: 36u8, lo_note: 36u8, hi_note: 36u8, lo_vel: 0.0, hi_vel: 1.0,
+            one_shot: true, sample_rate: 44100u32, frame_offset: 0u64, frame_count: 4u64,
+            loop_start: .None, loop_end: .None, free_ring: false,
+        }],
+        left: [0.0, 0.5, -0.5, 0.25],
+        right: [0.0, -0.25, 0.5, -0.5],
+    }
+    let k_bin = encode_kit_bytes(k_orig)
+    let k_dec = decode_kit_bytes(k_bin.view_of()) catch { _ => RequiemKit { name: "", source_plugin: "", is_drum_kit: false, release_secs: 0.0, ref_velocity: 0.0, regions: [], left: [], right: [] } }
+    assert(k_dec.name == "Sliced Test" && k_dec.regions.len() == 1u64 && k_dec.left.len() == 4u64)
+    assert(std.f32.abs(k_dec.left[1u64] - 0.5) < 0.002 && std.f32.abs(k_dec.right[1u64] - (-0.25)) < 0.002)
+
+    let sec_10 = p.beat_to_seconds(10.0)
+    assert(std.f64.abs(p.seconds_to_beat(sec_10) - 10.0) < 0.0001)
+}

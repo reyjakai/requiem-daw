@@ -93,26 +93,24 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
                 })
             }
 
-            // Odd-meter-aware Bar gridlines & bar numbers (4/4, 3/4, 5/4, 6/8, 7/8!)
-            let pl_sig = s.core.project.sig_at(0.0)
-            let pl_bar_b = (std.num.clamp(pl_sig.0.to_u64(), 1u64, 16u64).to_f32()) * (4.0 / std.num.clamp(pl_sig.1.to_u64(), 1u64, 16u64).to_f32())
-            let bar_px = std.f32.max(zoom * pl_bar_b, 4.0)
-            let start_bar = std.f32.floor(scroll / bar_px).to_u64()
-            let num_bars = std.f32.ceil(view_w / bar_px).to_u64() + 2u64
+            // Multi-meter Bar-Map gridlines & bar numbers (exact across mid-song 7/8 -> 5/4 -> 4/4 switches!)
+            let pl_max_b = std.f64.max(((scroll + view_w) / std.f32.max(zoom, 1.0)).to_f64() + 8.0, 16.0)
+            let pl_bars = s.core.project.bar_map(pl_max_b)
             let total_h = ruler_h + track_count.to_f32() * lane_h
-            for bi in start_bar..(start_bar + num_bars) {
-                let bx = (bi.to_f32() * pl_bar_b * zoom) - scroll
+            let prev_sn: u8 = 0u8
+            let prev_sd: u8 = 0u8
+            for bi in 0..pl_bars.len() {
+                let bl = pl_bars[bi]
+                let bx = bl.start_beat.to_f32() * zoom - scroll
+                let bpx = bl.length_beats.to_f32() * zoom
+                let sig_changed = bi > 0u64 && (bl.sig_num != prev_sn || bl.sig_den != prev_sd)
+                prev_sn = bl.sig_num
+                prev_sd = bl.sig_den
+                if bx + bpx < -4.0 || bx > view_w + 4.0 { continue }
                 let _ = v.paint_rect(ui.PaintRect {
                     at: ui.Rect { x: bx, y: 0.0, w: 1.0, h: total_h },
-                    fill: if bi % 4u64 == 0u64 { c_border_hi() } else { c_border() },
+                    fill: if sig_changed { c_amber() } else if (bl.bar_num - 1u64) % 4u64 == 0u64 { c_border_hi() } else { c_border() },
                 })
-                if bar_px >= 28.0 || bi % 4u64 == 0u64 {
-                    let _ = v.paint_text("${bi + 1u64}", ui.PaintText {
-                        at: ui.Rect { x: bx + 4.0, y: 4.0, w: 36.0, h: 14.0 },
-                        color: c_text_sec(),
-                        font: f_micro_mono(),
-                    })
-                }
             }
 
             // Track lanes + clips + mini note density bars
@@ -271,12 +269,21 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
                     fill: c_crimson(),
                 })
             }
-            for bi in start_bar..(start_bar + num_bars) {
-                let bx = (bi.to_f32() * pl_bar_b * zoom) - scroll
-                if bar_px >= 28.0 || bi % 4u64 == 0u64 {
-                    let _ = v.paint_text("${bi + 1u64}", ui.PaintText {
-                        at: ui.Rect { x: bx + 4.0, y: 4.0, w: 36.0, h: 14.0 },
-                        color: c_text_sec(),
+            let r_prev_sn: u8 = 0u8
+            let r_prev_sd: u8 = 0u8
+            for bi in 0..pl_bars.len() {
+                let bl = pl_bars[bi]
+                let bx = bl.start_beat.to_f32() * zoom - scroll
+                let bpx = bl.length_beats.to_f32() * zoom
+                let sig_ch = bi > 0u64 && (bl.sig_num != r_prev_sn || bl.sig_den != r_prev_sd)
+                r_prev_sn = bl.sig_num
+                r_prev_sd = bl.sig_den
+                if bx + bpx < -4.0 || bx > view_w + 4.0 { continue }
+                if bpx >= 28.0 || sig_ch || (bl.bar_num - 1u64) % 4u64 == 0u64 {
+                    let lbl = if sig_ch { "${bl.bar_num} (${bl.sig_num}/${bl.sig_den})" } else { "${bl.bar_num}" }
+                    let _ = v.paint_text(lbl, ui.PaintText {
+                        at: ui.Rect { x: bx + 4.0, y: 4.0, w: 64.0, h: 14.0 },
+                        color: if sig_ch { c_amber() } else { c_text_sec() },
                         font: f_micro_mono(),
                     })
                 }
@@ -770,28 +777,41 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                     p_cur -= 1
                 }
 
-                // 2. Odd-meter-aware Vertical beat & bar gridlines (exact for 7/8, 6/8, 5/4, 3/4, 4/4!)
-                let pr_sig = s.core.project.sig_at(0.0)
-                let pr_sn = std.num.clamp(pr_sig.0.to_u64(), 1u64, 16u64)
-                let pr_sd = std.num.clamp(pr_sig.1.to_u64(), 1u64, 16u64)
-                let pr_step_b: f32 = 4.0 / pr_sd.to_f32()
-                let step_px = std.f32.max(zoom_x * pr_step_b, 2.0)
-                let start_step = std.f32.floor(scroll_x / step_px).to_u64()
-                let vis_steps = std.f32.ceil(view_w / step_px).to_u64() + 2u64
-                for si in start_step..(start_step + vis_steps) {
-                    let bx = si.to_f32() * pr_step_b * zoom_x - scroll_x
-                    let is_bar = (si % pr_sn) == 0u64
+                // 2. Multi-meter Bar-Map vertical beat & bar gridlines (exact across mid-song 7/8 -> 5/4 -> 4/4 switches!)
+                let pr_max_b = std.f64.max(((scroll_x + view_w) / std.f32.max(zoom_x, 1.0)).to_f64() + 8.0, 16.0)
+                let pr_bars = s.core.project.bar_map(pr_max_b)
+                for bi in 0..pr_bars.len() {
+                    let bl = pr_bars[bi]
+                    let bx0 = bl.start_beat.to_f32() * zoom_x - scroll_x
+                    let bpx = bl.length_beats.to_f32() * zoom_x
+                    if bx0 + bpx < -4.0 || bx0 > view_w + 4.0 { continue }
                     let _ = v.paint_rect(ui.PaintRect {
-                        at: ui.Rect { x: bx, y: ruler_h, w: 1.0, h: view_h - ruler_h },
-                        fill: if is_bar { c_border_hi() } else { ui.Color.srgb(28u8, 32u8, 44u8, 1.0) },
+                        at: ui.Rect { x: bx0, y: ruler_h, w: 1.0, h: view_h - ruler_h },
+                        fill: c_border_hi(),
                     })
-                    // Sub-beat lines when zoomed in
-                    if step_px >= 40.0 {
-                        let sub_x = bx + step_px * 0.5
-                        let _ = v.paint_rect(ui.PaintRect {
-                            at: ui.Rect { x: sub_x, y: ruler_h, w: 1.0, h: view_h - ruler_h },
-                            fill: ui.Color.srgb(21u8, 24u8, 33u8, 1.0),
-                        })
+                    let step_b: f64 = 4.0 / std.num.clamp(bl.sig_den.to_u64(), 1u64, 16u64).to_f64()
+                    let step_px = step_b.to_f32() * zoom_x
+                    let cur_sub: f64 = 0.0
+                    let sub_guard: u64 = 0u64
+                    while cur_sub < bl.length_beats - 0.001 && sub_guard < 32u64 {
+                        let sx = (bl.start_beat + cur_sub).to_f32() * zoom_x - scroll_x
+                        if cur_sub > 0.001 && sx >= -2.0 && sx <= view_w + 2.0 {
+                            let _ = v.paint_rect(ui.PaintRect {
+                                at: ui.Rect { x: sx, y: ruler_h, w: 1.0, h: view_h - ruler_h },
+                                fill: ui.Color.srgb(28u8, 32u8, 44u8, 1.0),
+                            })
+                        }
+                        if step_px >= 40.0 && cur_sub + step_b * 0.5 < bl.length_beats - 0.001 {
+                            let hx = sx + step_px * 0.5
+                            if hx >= -2.0 && hx <= view_w + 2.0 {
+                                let _ = v.paint_rect(ui.PaintRect {
+                                    at: ui.Rect { x: hx, y: ruler_h, w: 1.0, h: view_h - ruler_h },
+                                    fill: ui.Color.srgb(21u8, 24u8, 33u8, 1.0),
+                                })
+                            }
+                        }
+                        cur_sub += step_b
+                        sub_guard += 1u64
                     }
                 }
 
@@ -903,20 +923,28 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                     })
                 }
 
-                // 6. Top Bar Ruler Overlay (Odd-meter exact!)
+                // 6. Top Bar Ruler Overlay (Multi-meter Bar-Map exact!)
                 let _ = v.paint_rect(ui.PaintRect {
                     at: ui.Rect { x: 0.0, y: 0.0, w: view_w, h: ruler_h },
                     fill: c_base(),
                     border_w: 1.0,
                     border_color: c_border(),
                 })
-                for si in start_step..(start_step + vis_steps) {
-                    if (si % pr_sn) == 0u64 {
-                        let bx = si.to_f32() * pr_step_b * zoom_x - scroll_x
-                        let bar_num = (si / pr_sn) + 1u64
-                        let _ = v.paint_text("${bar_num}", ui.PaintText {
-                            at: ui.Rect { x: bx + 7.0, y: 4.0, w: 32.0, h: 14.0 },
-                            color: c_text_sec(),
+                let pr_prev_sn: u8 = 0u8
+                let pr_prev_sd: u8 = 0u8
+                for bi in 0..pr_bars.len() {
+                    let bl = pr_bars[bi]
+                    let bx = bl.start_beat.to_f32() * zoom_x - scroll_x
+                    let bpx = bl.length_beats.to_f32() * zoom_x
+                    let sig_ch = bi > 0u64 && (bl.sig_num != pr_prev_sn || bl.sig_den != pr_prev_sd)
+                    pr_prev_sn = bl.sig_num
+                    pr_prev_sd = bl.sig_den
+                    if bx < -40.0 || bx > view_w + 4.0 { continue }
+                    if bpx >= 28.0 || sig_ch || (bl.bar_num - 1u64) % 4u64 == 0u64 {
+                        let lbl = if sig_ch { "${bl.bar_num} (${bl.sig_num}/${bl.sig_den})" } else { "${bl.bar_num}" }
+                        let _ = v.paint_text(lbl, ui.PaintText {
+                            at: ui.Rect { x: bx + 7.0, y: 4.0, w: 64.0, h: 14.0 },
+                            color: if sig_ch { c_amber() } else { c_text_sec() },
                             font: f_micro_mono(),
                         })
                     }

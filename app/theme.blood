@@ -83,6 +83,12 @@ pub fn fmt_lcd(beat: f64) -> str {
     fmt_lcd_sig(beat, 4u8, 4u8)
 }
 
+/// Format multi-meter `(bar, beat, sub)` hardware LCD string (`BB:beat:sub`).
+pub fn fmt_lcd_pos(bar: u64, bt: u64, sub: u64) -> str {
+    let b_pad = if bar < 10u64 { "0${bar}" } else { "${bar}" }
+    "${b_pad}:${bt}:${sub}"
+}
+
 /// Time-signature-accurate hardware LCD position (`BB:beat:sub` for 4/4, 3/4, 5/4, 6/8, 7/8!).
 pub fn fmt_lcd_sig(beat: f64, sig_num: u8, sig_den: u8) -> str {
     let safe_b = std.f64.max(beat, 0.0)
