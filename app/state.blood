@@ -125,6 +125,27 @@ pub enum NoteDragMode {
 }
 
 @derive(Copy, Eq)
+pub enum SynthRackTab {
+    OscTimbre
+    FilterMod
+    ArgentFx
+    Presets
+}
+
+@derive(Copy, Eq)
+pub enum SynthToggleId {
+    SubOct2
+    MonoMode
+    FilterModeCycle
+    Lfo1ShapeCycle
+    Lfo2ShapeCycle
+    DistModeCycle
+    ReverbFreeze
+    RandomizeArgent
+    InitClean
+}
+
+@derive(Copy, Eq)
 pub enum SynthParamId {
     TimbreMorph
     EvenOdd
@@ -150,6 +171,53 @@ pub enum SynthParamId {
     ReverbMix
     FmAmount
     FmRatio
+    // Argent & Hyper-Synth Engine Parameters
+    SubLevel
+    SubShape
+    SyncRatio
+    SyncEnv
+    NoiseMix
+    NoiseColor
+    RingMix
+    RingRatio
+    PitchEnvSt
+    PitchEnvDecay
+    GlideSecs
+    FormantMix
+    FormantVowel
+    FormantShift
+    Lfo1Rate
+    Lfo1ToCutoff
+    Lfo1ToPitch
+    Lfo1ToFormant
+    Lfo2Rate
+    Lfo2ToFm
+    Lfo2ToFold
+    Lfo2ToPan
+    Wavefold
+    SubOctFuzz
+    DoomFeedback
+    DoomFbFreq
+    DoomFbChaos
+    FreqShiftHz
+    FreqShiftMix
+    CombMix
+    CombFreq
+    CombFb
+    CrushMix
+    CrushBits
+    CrushRate
+    DelayMix
+    DelayTime
+    DelayFb
+    DelayWobble
+    ReverbSize
+    ShimmerAmt
+    OttMix
+    EqLowDb
+    EqMidDb
+    EqHighDb
+    StereoWidth
 }
 
 @derive(Copy, Eq)
@@ -340,6 +408,8 @@ pub enum Msg {
     ApplySynthPreset { preset_idx: u64 }
     ApplyUserPreset { path: str }
     SaveCurrentPreset
+    SetSynthRackTab { tab: SynthRackTab }
+    ToggleSynth { which: SynthToggleId }
     SetSynthParam { param: SynthParamId, norm: f32 }
     StepUnisonVoices { delta: i32 }
     LoadWavResynth
@@ -465,6 +535,8 @@ pub struct DawState {
     pub show_mixer: bool = true
     pub show_inspector: bool = true
     pub show_synth_rack: bool = false
+    pub synth_rack_tab: SynthRackTab = SynthRackTab.OscTimbre
+    pub argent_chaos_seed: u32 = 0xD0041993u32
     pub show_export_modal: bool = false
     pub show_packs_modal: bool = false
     pub pack_dl_id: str = ""
@@ -2360,6 +2432,40 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 }
             }
         }
+        .SetSynthRackTab { tab } => s.synth_rack_tab = tab
+        .ToggleSynth { which } => {
+            if s.selected_track < s.core.project.tracks.len() {
+                if s.core.project.tracks[s.selected_track].instrument is .Synth { params } {
+                    match which {
+                        .RandomizeArgent => {
+                            s.argent_chaos_seed = s.argent_chaos_seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+                            let rnd = requiem_core.SynthParams.randomize_argent(s.argent_chaos_seed)
+                            let nm = rnd.preset_name.clone()
+                            s.core.project.tracks[s.selected_track].instrument = .Synth { params: move rnd }
+                            s.status_msg = "Generated Argent Chaos patch: ${nm}"
+                        }
+                        .InitClean => {
+                            s.core.project.tracks[s.selected_track].instrument = .Synth { params: requiem_core.SynthParams { preset_name: "Init Clean" } }
+                            s.status_msg = "Reset synth to Init Clean patch"
+                        }
+                        _ => {
+                            let next = params.clone()
+                            match which {
+                                .SubOct2 => next.sub_oct2 = !next.sub_oct2
+                                .MonoMode => next.mono_mode = !next.mono_mode
+                                .FilterModeCycle => next.filter_mode = (next.filter_mode + 1u8) % 5u8
+                                .Lfo1ShapeCycle => next.lfo1_shape = (next.lfo1_shape + 1u8) % 5u8
+                                .Lfo2ShapeCycle => next.lfo2_shape = (next.lfo2_shape + 1u8) % 5u8
+                                .DistModeCycle => next.dist_mode = (next.dist_mode + 1u8) % 8u8
+                                .ReverbFreeze => next.reverb_freeze = !next.reverb_freeze
+                                _ => {}
+                            }
+                            s.core.project.tracks[s.selected_track].instrument = .Synth { params: move next }
+                        }
+                    }
+                }
+            }
+        }
         .SetSynthParam { param, norm } => s.set_synth_param(param, std.f32.clamp(norm, 0.0, 1.0))
         .StepUnisonVoices { delta } => {
             if s.selected_track < s.core.project.tracks.len() {
@@ -3903,6 +4009,52 @@ priv fn DawState.set_synth_param(mut s: DawState, param: SynthParamId, v: f32) {
             .ReverbMix => next.reverb_mix = v
             .FmAmount => next.fm_amount = v
             .FmRatio => next.fm_ratio = 0.5 + v * 5.5
+            .SubLevel => next.sub_level = v
+            .SubShape => next.sub_shape = v
+            .SyncRatio => next.sync_ratio = 1.0 + v * 7.0
+            .SyncEnv => next.sync_env = v
+            .NoiseMix => next.noise_mix = v
+            .NoiseColor => next.noise_color = v
+            .RingMix => next.ring_mix = v
+            .RingRatio => next.ring_ratio = 0.25 + v * 6.75
+            .PitchEnvSt => next.pitch_env_st = v * 48.0 - 24.0
+            .PitchEnvDecay => next.pitch_env_decay = 0.008 + v * v * 0.592
+            .GlideSecs => next.glide_secs = v * v * 0.60
+            .FormantMix => next.formant_mix = v
+            .FormantVowel => next.formant_vowel = v * 4.0
+            .FormantShift => next.formant_shift = v * 2.0 - 1.0
+            .Lfo1Rate => next.lfo1_rate = 0.08 * std.f32.exp2(v * 8.45)
+            .Lfo1ToCutoff => next.lfo1_to_cutoff = v * 6.0 - 3.0
+            .Lfo1ToPitch => next.lfo1_to_pitch = v * v * 12.0
+            .Lfo1ToFormant => next.lfo1_to_formant = v
+            .Lfo2Rate => next.lfo2_rate = 0.08 * std.f32.exp2(v * 8.45)
+            .Lfo2ToFm => next.lfo2_to_fm = v
+            .Lfo2ToFold => next.lfo2_to_fold = v
+            .Lfo2ToPan => next.lfo2_to_pan = v
+            .Wavefold => next.wavefold = v
+            .SubOctFuzz => next.sub_oct_fuzz = v
+            .DoomFeedback => next.doom_feedback = v
+            .DoomFbFreq => next.doom_fb_freq = 120.0 * std.f32.exp2(v * 4.8)
+            .DoomFbChaos => next.doom_fb_chaos = v
+            .FreqShiftHz => next.freq_shift_hz = v * 800.0 - 400.0
+            .FreqShiftMix => next.freq_shift_mix = v
+            .CombMix => next.comb_mix = v
+            .CombFreq => next.comb_freq = 60.0 * std.f32.exp2(v * 4.55)
+            .CombFb => next.comb_fb = v * 1.84 - 0.92
+            .CrushMix => next.crush_mix = v
+            .CrushBits => next.crush_bits = 2.0 + v * 14.0
+            .CrushRate => next.crush_rate = 1.0 + v * 31.0
+            .DelayMix => next.delay_mix = v
+            .DelayTime => next.delay_time = 0.04 + v * 0.71
+            .DelayFb => next.delay_fb = v * 0.85
+            .DelayWobble => next.delay_wobble = v
+            .ReverbSize => next.reverb_size = 0.25 + v * 0.75
+            .ShimmerAmt => next.shimmer_amt = v
+            .OttMix => next.ott_mix = v
+            .EqLowDb => next.eq_low_db = v * 18.0 - 9.0
+            .EqMidDb => next.eq_mid_db = v * 18.0 - 9.0
+            .EqHighDb => next.eq_high_db = v * 18.0 - 9.0
+            .StereoWidth => next.stereo_width = v * 1.6
         }
         s.core.project.tracks[s.selected_track].instrument = .Synth { params: move next }
     }

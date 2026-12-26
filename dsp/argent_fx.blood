@@ -1,0 +1,614 @@
+namespace requiem_dsp
+
+priv fn afx_ott_gain(env: f32) -> f32 {
+    // 100% continuous upward+downward OTT transfer curve with clean silence floor (<0.002 -> 1.0)!
+    let e = std.f32.max(env, 0.0005)
+    if e < 0.002 {
+        1.0
+    } else if e < 0.008 {
+        let t = (e - 0.002) / 0.006
+        let hi_g = std.f32.min(0.67 + (0.08 / 0.008) * 0.38, 2.35)
+        1.0 + (hi_g - 1.0) * t
+    } else if e < 0.08 {
+        std.f32.min(0.67 + (0.08 / e) * 0.38, 2.35)
+    } else if e > 0.22 {
+        1.05 * (0.22 / (0.22 + (e - 0.22) * 0.72))
+    } else {
+        1.05
+    }
+}
+
+priv fn afx_flush(x: f32) -> f32 {
+    if std.f32.abs(x) < 0.00000000000000000001 { 0.0 } else { x }
+}
+
+priv fn afx_read_delay(buf: [f32], write_idx: u64, delay_samps: f32) -> f32 {
+    let len = buf.len()
+    let max_d = (len - 2u64).to_f32()
+    let d = std.f32.clamp(delay_samps, 1.0, max_d)
+    let d_int = std.f32.floor(d).to_u64()
+    let frac = d - d_int.to_f32()
+    let i0 = (write_idx + len - d_int) % len
+    let i1 = (write_idx + len - d_int - 1u64) % len
+    buf[i0] + (buf[i1] - buf[i0]) * frac
+}
+
+// ============================================================================
+// 1. 3-BAND MORPHING VOWEL FORMANT FILTER BANK (A -> E -> I -> O -> U)
+// ============================================================================
+
+priv struct FormantSvf {
+    ic1_l: f32 = 0.0
+    ic2_l: f32 = 0.0
+    ic1_r: f32 = 0.0
+    ic2_r: f32 = 0.0
+}
+
+priv fn FormantSvf.tick_bp(mut f: FormantSvf, l: f32, r: f32, g: f32, k: f32) -> (f32, f32) {
+    let a1 = 1.0 / (1.0 + g * (g + k))
+    let a2 = g * a1
+    let v3_l = l - f.ic2_l
+    let v1_l = a1 * f.ic1_l + a2 * v3_l
+    let v2_l = f.ic2_l + g * v1_l
+    f.ic1_l = afx_flush(2.0 * v1_l - f.ic1_l)
+    f.ic2_l = afx_flush(2.0 * v2_l - f.ic2_l)
+
+    let v3_r = r - f.ic2_r
+    let v1_r = a1 * f.ic1_r + a2 * v3_r
+    let v2_r = f.ic2_r + g * v1_r
+    f.ic1_r = afx_flush(2.0 * v1_r - f.ic1_r)
+    f.ic2_r = afx_flush(2.0 * v2_r - f.ic2_r)
+    (v1_l, v1_r)
+}
+
+priv fn FormantSvf.reset(mut f: FormantSvf) {
+    f.ic1_l = 0.0; f.ic2_l = 0.0; f.ic1_r = 0.0; f.ic2_r = 0.0
+}
+
+priv fn vowel_formants(pos_in: f32) -> (f32, f32, f32) {
+    // Smooth interpolation across A(0), E(1), I(2), O(3), U(4)
+    let p = std.f32.clamp(pos_in, 0.0, 4.0)
+    let f1_t: [f32] = [730.0, 530.0, 270.0, 570.0, 300.0]
+    let f2_t: [f32] = [1090.0, 1840.0, 2290.0, 840.0, 870.0]
+    let f3_t: [f32] = [2440.0, 2480.0, 3010.0, 2410.0, 2240.0]
+    let i0 = std.num.min(std.f32.floor(p).to_u64(), 3u64)
+    let i1 = i0 + 1u64
+    let frac = p - i0.to_f32()
+    (
+        f1_t[i0] + (f1_t[i1] - f1_t[i0]) * frac,
+        f2_t[i0] + (f2_t[i1] - f2_t[i0]) * frac,
+        f3_t[i0] + (f3_t[i1] - f3_t[i0]) * frac,
+    )
+}
+
+// ============================================================================
+// 2. TRUE 2x4-STAGE 2ND-ORDER HILBERT ALLPASS I/Q SSB FREQUENCY SHIFTER (Bode!)
+//    Olli Niemitalo H(z) = (z^-2 - a2)/(1 - a2*z^-2), >= 44 dB SSB rejection 30Hz..20kHz!
+// ============================================================================
+
+priv struct Ap2 {
+    z1: f32 = 0.0
+    z2: f32 = 0.0
+    y1: f32 = 0.0
+    y2: f32 = 0.0
+}
+
+priv fn Ap2.tick(mut a: Ap2, x: f32, a2: f32) -> f32 {
+    let y = a2 * (a.y2 - x) + a.z2
+    a.z2 = a.z1
+    a.z1 = afx_flush(x)
+    a.y2 = a.y1
+    a.y1 = afx_flush(y)
+    y
+}
+
+priv fn Ap2.reset(mut a: Ap2) { a.z1 = 0.0; a.z2 = 0.0; a.y1 = 0.0; a.y2 = 0.0 }
+
+priv struct HilbertChannel {
+    i0: Ap2 = Ap2 {}
+    i1: Ap2 = Ap2 {}
+    i2: Ap2 = Ap2 {}
+    i3: Ap2 = Ap2 {}
+    q0: Ap2 = Ap2 {}
+    q1: Ap2 = Ap2 {}
+    q2: Ap2 = Ap2 {}
+    q3: Ap2 = Ap2 {}
+    i_dly: f32 = 0.0
+}
+
+priv fn HilbertChannel.tick(mut h: HilbertChannel, x: f32) -> (f32, f32) {
+    // True 2nd-order squared Niemitalo coefficients with z^-1 delay on the I branch (0.70 deg max error, >=44.3 dB SSB rejection!)
+    let xi_raw = h.i3.tick(h.i2.tick(h.i1.tick(h.i0.tick(x, 0.4794009), 0.8762185), 0.9765976), 0.9974993)
+    let xi = h.i_dly
+    h.i_dly = afx_flush(xi_raw)
+    let xq = h.q3.tick(h.q2.tick(h.q1.tick(h.q0.tick(x, 0.1617585), 0.7330289), 0.9453497), 0.9905992)
+    (xi, xq)
+}
+
+priv fn HilbertChannel.reset(mut h: HilbertChannel) {
+    h.i0.reset(); h.i1.reset(); h.i2.reset(); h.i3.reset()
+    h.q0.reset(); h.q1.reset(); h.q2.reset(); h.q3.reset()
+    h.i_dly = 0.0
+}
+
+// ============================================================================
+// 3. ARGENT STEREO FX WORKSTATION (Formant + OC-2 Sub-Fuzz + DOOM Feedback +
+//    8-Mode 2x Oversampled Dist/Wavefold + Hilbert Shifter + Comb + Crusher +
+//    3-Band OTT Multiband Smash + Tape Ping-Pong Delay + 3-Band Tone EQ)
+// ============================================================================
+
+pub struct ArgentFxRack {
+    sample_rate: f32
+    // Formant 3-band bank
+    fm1: FormantSvf = FormantSvf {}
+    fm2: FormantSvf = FormantSvf {}
+    fm3: FormantSvf = FormantSvf {}
+    // Boss OC-2 / Data Corrupter Analog Sub-Octave Flip-Flop Fuzz
+    sub_lp: f32 = 0.0
+    sub_prev: f32 = 0.0
+    sub_flip: f32 = 1.0
+    sub_env: f32 = 0.0
+    sub_smooth: f32 = 0.0
+    sub_dc: f32 = 0.0
+    // Mick Gordon DOOM Feedback Matrix (ISP-Decimator Input-Envelope Gated!) + 2x-Oversampled 8-Mode Distortion states
+    fb_l: f32 = 0.0
+    fb_r: f32 = 0.0
+    fb_env: f32 = 0.0
+    fb_svf: FormantSvf = FormantSvf {}
+    hm2_svf: FormantSvf = FormantSvf {}
+    dist_hp_l: f32 = 0.0
+    dist_hp_r: f32 = 0.0
+    dist_lp_l: f32 = 0.0
+    dist_lp_r: f32 = 0.0
+    dist_dc_l: f32 = 0.0
+    dist_dc_r: f32 = 0.0
+    os_prev_l: f32 = 0.0
+    os_prev_r: f32 = 0.0
+    // Hilbert SSB Frequency Shifter
+    hilb_l: HilbertChannel = HilbertChannel {}
+    hilb_r: HilbertChannel = HilbertChannel {}
+    fs_phase: f32 = 0.0
+    // Tuned Stereo Metallic/Karplus Comb Resonator
+    comb_buf_l: Vec<f32>
+    comb_buf_r: Vec<f32>
+    comb_w: u64 = 0u64
+    comb_lp_l: f32 = 0.0
+    comb_lp_r: f32 = 0.0
+    // Industrial Bit-Crusher
+    crush_cnt: f32 = 0.0
+    crush_hold_l: f32 = 0.0
+    crush_hold_r: f32 = 0.0
+    crush_lp_l: f32 = 0.0
+    crush_lp_r: f32 = 0.0
+    // 3-Band OTT Upward + Downward Multiband Hyper-Compressor
+    ott_lo_l: f32 = 0.0
+    ott_lo_r: f32 = 0.0
+    ott_hi_l: f32 = 0.0
+    ott_hi_r: f32 = 0.0
+    ott_env_lo: f32 = 0.01
+    ott_env_mid: f32 = 0.01
+    ott_env_hi: f32 = 0.01
+    // Stereo Tape Ping-Pong Wobble Delay
+    dly_buf_l: Vec<f32>
+    dly_buf_r: Vec<f32>
+    dly_w: u64 = 0u64
+    dly_lp_l: f32 = 0.0
+    dly_lp_r: f32 = 0.0
+    dly_hp_l: f32 = 0.0
+    dly_hp_r: f32 = 0.0
+    dly_wob_ph: f32 = 0.0
+    // 3-Band Musical Tone EQ states
+    eq_lo_l: f32 = 0.0
+    eq_lo_r: f32 = 0.0
+    eq_hi_l: f32 = 0.0
+    eq_hi_r: f32 = 0.0
+}
+
+pub fn ArgentFxRack.new(sr_in: f32) -> ArgentFxRack {
+    let sr = std.f32.max(sr_in, 8000.0)
+    let comb_len = std.num.max((sr * 0.04).to_u64(), 1024u64)
+    let dly_len = std.num.max((sr * 1.1).to_u64(), 8192u64)
+    ArgentFxRack {
+        sample_rate: sr,
+        comb_buf_l: Vec.filled(comb_len, 0.0f32),
+        comb_buf_r: Vec.filled(comb_len, 0.0f32),
+        dly_buf_l: Vec.filled(dly_len, 0.0f32),
+        dly_buf_r: Vec.filled(dly_len, 0.0f32),
+    }
+}
+
+pub fn ArgentFxRack.reset(mut a: ArgentFxRack) {
+    a.fm1.reset(); a.fm2.reset(); a.fm3.reset()
+    a.sub_lp = 0.0; a.sub_prev = 0.0; a.sub_flip = 1.0; a.sub_env = 0.0; a.sub_smooth = 0.0; a.sub_dc = 0.0
+    a.fb_l = 0.0; a.fb_r = 0.0; a.fb_env = 0.0
+    a.fb_svf.reset(); a.hm2_svf.reset()
+    a.dist_hp_l = 0.0; a.dist_hp_r = 0.0; a.dist_lp_l = 0.0; a.dist_lp_r = 0.0
+    a.dist_dc_l = 0.0; a.dist_dc_r = 0.0; a.os_prev_l = 0.0; a.os_prev_r = 0.0
+    a.hilb_l.reset(); a.hilb_r.reset(); a.fs_phase = 0.0
+    for x in mut a.comb_buf_l { x = 0.0 }
+    for x in mut a.comb_buf_r { x = 0.0 }
+    a.comb_w = 0u64; a.comb_lp_l = 0.0; a.comb_lp_r = 0.0
+    a.crush_cnt = 0.0; a.crush_hold_l = 0.0; a.crush_hold_r = 0.0; a.crush_lp_l = 0.0; a.crush_lp_r = 0.0
+    a.ott_lo_l = 0.0; a.ott_lo_r = 0.0; a.ott_hi_l = 0.0; a.ott_hi_r = 0.0
+    a.ott_env_lo = 0.01; a.ott_env_mid = 0.01; a.ott_env_hi = 0.01
+    for x in mut a.dly_buf_l { x = 0.0 }
+    for x in mut a.dly_buf_r { x = 0.0 }
+    a.dly_w = 0u64; a.dly_lp_l = 0.0; a.dly_lp_r = 0.0; a.dly_hp_l = 0.0; a.dly_hp_r = 0.0; a.dly_wob_ph = 0.0
+    a.eq_lo_l = 0.0; a.eq_lo_r = 0.0; a.eq_hi_l = 0.0; a.eq_hi_r = 0.0
+}
+
+priv fn shape_nonlin(x: f32, mode: u8, drv: f32, fold: f32) -> f32 {
+    let y = x
+    if drv > 0.005 || mode >= 2u8 {
+        match mode % 8u8 {
+            0u8 => {
+                // Warm Tape (exact match to original RequiemSynth drive!)
+                let g = 1.0 + drv * 3.8
+                y = std.f32.tanh(y * g) / std.f32.tanh(g)
+            }
+            1u8 => {
+                // Asymmetric Tube Triode
+                let g = 1.0 + drv * 5.2
+                let s = y * g + 0.16 * drv
+                y = (std.f32.tanh(s) - std.f32.tanh(0.16 * drv)) * 0.92
+            }
+            2u8 => {
+                // Swedish HM-2 / DOOM Chainsaw Hard Asymmetric Diode Grind!
+                let g = 1.5 + drv * 9.5
+                let s = y * g
+                let d1 = if s > 0.0 { std.f32.tanh(s * 1.35) } else { std.f32.tanh(s * 0.85) * 0.90 }
+                y = std.f32.tanh(d1 * (1.4 + drv * 2.2)) * 0.88
+            }
+            3u8 => {
+                // West-Coast Serge / Buchla Sine Wavefolder!
+                let fg = 1.2 + drv * 3.8 + fold * 4.5
+                y = std.f32.sin(std.f32.clamp(y * fg, -9.0, 9.0)) * 0.85 + std.f32.tanh(y * 1.2) * 0.18
+            }
+            4u8 => {
+                // Rectifier Octave-Up Fuzz (|x| full-wave harmonic explosion!)
+                let g = 1.2 + drv * 6.0
+                let s = y * g
+                let rect = std.f32.abs(s) * 0.72 + s * 0.35
+                y = std.f32.tanh(rect * 1.45) * 0.88
+            }
+            5u8 => {
+                // Atari / Data Corrupter Stairstep Fuzz
+                let g = 1.4 + drv * 7.5
+                let s = std.f32.tanh(y * g)
+                let steps: f32 = 12.0 - drv * 7.0
+                y = std.f32.round(s * steps) / std.f32.max(steps, 3.0)
+            }
+            6u8 => {
+                // Soviet Polivoks Acid Overdrive (gritty resonant bite)
+                let g = 1.3 + drv * 6.8
+                let s = y * g
+                y = std.f32.tanh(s + 0.28 * s * s * s / (1.0 + s * s)) * 0.90
+            }
+            _ => {
+                // Argent 9-String Djent Dual-Stage High-Gain Smash!
+                let g = 1.8 + drv * 11.0
+                let s1 = std.f32.tanh(y * g + 0.12)
+                let s2 = std.f32.tanh(s1 * (1.8 + drv * 2.0) - 0.08)
+                y = s2 * 0.86
+            }
+        }
+    }
+    // Standalone Serge Wavefolder layer (works on TOP of ANY distortion mode, animatable by LFO2!)
+    if fold > 0.005 && (mode % 8u8) != 3u8 {
+        let fg = 1.0 + fold * 5.2
+        let folded = std.f32.sin(std.f32.clamp(y * fg, -8.0, 8.0))
+        y = y * (1.0 - fold * 0.65) + folded * (fold * 0.72)
+    }
+    y
+}
+
+/// Process Pre-Chorus Argent Chain: Formants -> OC-2 Sub-Fuzz -> DOOM Feedback Matrix + 8-Mode 2x Dist/Wavefold
+/// -> Hilbert Frequency Shifter -> Tuned Comb Resonator -> Bit-Crusher -> 3-Band OTT Hyper-Compressor!
+pub fn ArgentFxRack.process_pre_space(
+    mut a: ArgentFxRack,
+    l_in: f32,
+    r_in: f32,
+    params: requiem_core.SynthParams,
+    lfo1_val: f32,
+    lfo2_val: f32,
+) -> (f32, f32) {
+    let sr = a.sample_rate
+    let inv_sr = 1.0 / sr
+    let l = l_in
+    let r = r_in
+
+    // 1. Morphing 3-Band Vowel Formant Bank (A -> E -> I -> O -> U)
+    if params.formant_mix > 0.001 {
+        let fm_mix = std.f32.clamp(params.formant_mix, 0.0, 1.0)
+        let v_pos = std.f32.clamp(params.formant_vowel + lfo1_val * params.lfo1_to_formant * 2.0, 0.0, 4.0)
+        let f_hz = vowel_formants(v_pos)
+        let sh = std.f32.exp2(std.f32.clamp(params.formant_shift, -1.0, 1.0) * 0.75)
+        let g1 = std.f32.tan(std.f32.PI * std.f32.clamp(f_hz.0 * sh, 140.0, 4500.0) * inv_sr)
+        let g2 = std.f32.tan(std.f32.PI * std.f32.clamp(f_hz.1 * sh, 400.0, 6500.0) * inv_sr)
+        let g3 = std.f32.tan(std.f32.PI * std.f32.clamp(f_hz.2 * sh, 1000.0, 8500.0) * inv_sr)
+        let b1 = a.fm1.tick_bp(l, r, g1, 0.22)
+        let b2 = a.fm2.tick_bp(l, r, g2, 0.20)
+        let b3 = a.fm3.tick_bp(l, r, g3, 0.25)
+        let fl = std.f32.tanh((b1.0 * 1.15 + b2.0 * 0.92 + b3.0 * 0.58) * 1.25)
+        let fr = std.f32.tanh((b1.1 * 1.15 + b2.1 * 0.92 + b3.1 * 0.58) * 1.25)
+        l = l * (1.0 - fm_mix * 0.72) + fl * fm_mix
+        r = r * (1.0 - fm_mix * 0.72) + fr * fm_mix
+    }
+
+    // 2. Boss OC-2 / Data Corrupter Analog Sub-Octave Flip-Flop Divider Fuzz!
+    if params.sub_oct_fuzz > 0.001 {
+        let sf = std.f32.clamp(params.sub_oct_fuzz, 0.0, 1.0)
+        let mono = (l + r) * 0.5
+        let lp_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 380.0 / sr), 0.01, 0.45)
+        a.sub_lp = afx_flush(a.sub_lp + (mono - a.sub_lp) * lp_c)
+        if a.sub_prev <= 0.002 && a.sub_lp > 0.002 {
+            a.sub_flip = -a.sub_flip
+        }
+        a.sub_prev = a.sub_lp
+        let am = std.f32.abs(mono)
+        let ec: f32 = if am > a.sub_env { 0.04 } else { 0.0018 }
+        a.sub_env = afx_flush(a.sub_env + (am - a.sub_env) * ec)
+        let raw_sub = a.sub_flip * std.f32.min(a.sub_env * 1.85, 0.95)
+        let sm_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 1400.0 / sr), 0.02, 0.65)
+        a.sub_smooth = afx_flush(a.sub_smooth + (raw_sub - a.sub_smooth) * sm_c)
+        let dc_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 24.0 / sr), 0.001, 0.04)
+        a.sub_dc = afx_flush(a.sub_dc + (a.sub_smooth - a.sub_dc) * dc_c)
+        let sub_out = (a.sub_smooth - a.sub_dc) * sf * 0.72
+        l += sub_out
+        r += sub_out
+    }
+
+    // 3. MICK GORDON ARGENT FEEDBACK MATRIX (Input-Envelope Gated so staccato djent rests slam shut!)
+    //    + 8-Mode 2x-Oversampled Distortion & Serge Wavefolder!
+    let drv = std.f32.clamp(params.drive, 0.0, 1.0)
+    let eff_fold = std.f32.clamp(params.wavefold + lfo2_val * params.lfo2_to_fold * 0.55, 0.0, 1.0)
+    let fb_amt = std.f32.clamp(params.doom_feedback, 0.0, 1.0)
+    let dmode = params.dist_mode % 8u8
+
+    let fb_gate: f32 = 0.0
+    if fb_amt > 0.001 {
+        // Razor-tight ISP-Decimator input-envelope gate (~2.5ms attack, ~18ms release) on PRE-feedback dry signal!
+        // Lets held chainsaw notes roar with chaotic feedback while slamming dead-shut on 16th-note palm-mute rests!
+        let in_pk = std.f32.max(std.f32.abs(l_in), std.f32.abs(r_in))
+        let att_c = std.f32.clamp(1.0 - std.f32.exp(-1.0 / (0.0025 * sr)), 0.003, 0.22)
+        let rel_c = std.f32.clamp(1.0 - std.f32.exp(-1.0 / (0.018 * sr)), 0.0005, 0.08)
+        a.fb_env = afx_flush(a.fb_env + (in_pk - a.fb_env) * (if in_pk > a.fb_env { att_c } else { rel_c }))
+        let gt = std.f32.clamp((a.fb_env - 0.018) / 0.052, 0.0, 1.0)
+        fb_gate = gt * gt * (3.0 - 2.0 * gt)
+
+        let fb_fc = std.f32.clamp(params.doom_fb_freq, 120.0, 3600.0)
+        let fb_g = std.f32.tan(std.f32.PI * fb_fc * inv_sr)
+        let chaos = std.f32.clamp(params.doom_fb_chaos, 0.0, 1.0)
+        let fb_k = std.f32.clamp(0.65 - chaos * 0.34, 0.25, 0.85)
+        let fbp = a.fb_svf.tick_bp(a.fb_l, a.fb_r, fb_g, fb_k)
+        // Normalize bandpass to 0 dB unity peak (* fb_k) + gate cleanly so held notes roar & rests snap dead-silent!
+        let bp_l = fbp.0 * fb_k
+        let bp_r = fbp.1 * fb_k
+        let inj_l = std.f32.tanh((bp_l * (1.0 - chaos * 0.35) - bp_r * chaos * 0.45) * (1.1 + fb_amt * 1.6))
+        let inj_r = std.f32.tanh((bp_r * (1.0 - chaos * 0.35) + bp_l * chaos * 0.45) * (1.1 + fb_amt * 1.6))
+        l += inj_l * fb_amt * fb_gate * 0.56
+        r += inj_r * fb_amt * fb_gate * 0.56
+    }
+
+    if drv > 0.005 || eff_fold > 0.005 || dmode >= 2u8 {
+        if dmode == 0u8 && eff_fold <= 0.005 && fb_amt <= 0.001 {
+            // Exact legacy Warm Tape fast-path (bit-identical to Round 5 PASS presets!)
+            let g = 1.0 + drv * 3.8
+            let norm = 1.0 / std.f32.tanh(g)
+            l = std.f32.tanh(l * g) * norm
+            r = std.f32.tanh(r * g) * norm
+        } else {
+            // Pre-shape tight HPF & HM-2 1.25 kHz chainsaw snarl for high-gain metal modes
+            if dmode == 2u8 || dmode == 7u8 {
+                let hp_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 108.0 / sr), 0.004, 0.15)
+                a.dist_hp_l = afx_flush(a.dist_hp_l + (l - a.dist_hp_l) * hp_c)
+                a.dist_hp_r = afx_flush(a.dist_hp_r + (r - a.dist_hp_r) * hp_c)
+                l = l - a.dist_hp_l * 0.68
+                r = r - a.dist_hp_r * 0.68
+                if dmode == 2u8 {
+                    let hg = std.f32.tan(std.f32.PI * 1250.0 * inv_sr)
+                    let snarl = a.hm2_svf.tick_bp(l, r, hg, 0.62)
+                    l += snarl.0 * 0.72
+                    r += snarl.1 * 0.72
+                }
+            }
+            // 2x Oversampled nonlinear wave-shaping (midpoint interpolation + 2-tap averaging LP!)
+            let mid_l = (a.os_prev_l + l) * 0.5
+            let mid_r = (a.os_prev_r + r) * 0.5
+            a.os_prev_l = l; a.os_prev_r = r
+            let y1_l = shape_nonlin(mid_l, dmode, drv, eff_fold)
+            let y2_l = shape_nonlin(l, dmode, drv, eff_fold)
+            let y1_r = shape_nonlin(mid_r, dmode, drv, eff_fold)
+            let y2_r = shape_nonlin(r, dmode, drv, eff_fold)
+            l = (y1_l + y2_l) * 0.5
+            r = (y1_r + y2_r) * 0.5
+
+            // Post-distortion DC blocker (essential for Rectifier & Asymmetric Tube!) + metal cab presence shaping
+            let dc_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 22.0 / sr), 0.001, 0.04)
+            a.dist_dc_l = afx_flush(a.dist_dc_l + (l - a.dist_dc_l) * dc_c)
+            a.dist_dc_r = afx_flush(a.dist_dc_r + (r - a.dist_dc_r) * dc_c)
+            l -= a.dist_dc_l
+            r -= a.dist_dc_r
+
+            let cab_fc: f32 = if dmode == 2u8 || dmode == 7u8 { 7400.0 } else if dmode == 5u8 { 8800.0 } else { 13500.0 }
+            let cab_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * cab_fc / sr), 0.05, 0.92)
+            a.dist_lp_l = afx_flush(a.dist_lp_l + (l - a.dist_lp_l) * cab_c)
+            a.dist_lp_r = afx_flush(a.dist_lp_r + (r - a.dist_lp_r) * cab_c)
+            l = a.dist_lp_l
+            r = a.dist_lp_r
+        }
+    }
+    if fb_amt > 0.001 {
+        a.fb_l = afx_flush(std.f32.clamp(l, -1.0, 1.0) * fb_gate * 0.82)
+        a.fb_r = afx_flush(std.f32.clamp(r, -1.0, 1.0) * fb_gate * 0.82)
+    } else {
+        a.fb_l = 0.0; a.fb_r = 0.0; a.fb_env = 0.0
+    }
+
+    // 4. True Hilbert-Transform I/Q SSB Frequency Shifter (Bode Horror / Sci-Fi Linear Shift!)
+    if params.freq_shift_mix > 0.001 {
+        let fmix = std.f32.clamp(params.freq_shift_mix, 0.0, 1.0)
+        let fhz = std.f32.clamp(params.freq_shift_hz, -400.0, 400.0)
+        a.fs_phase = std.f32.rem_euclid(a.fs_phase + fhz * std.f32.TAU * inv_sr, std.f32.TAU)
+        let cs = std.f32.cos(a.fs_phase)
+        let sn = std.f32.sin(a.fs_phase)
+        let hl = a.hilb_l.tick(l)
+        let hr = a.hilb_r.tick(r)
+        // Upper sideband (+fhz shifts UP) when fhz >= 0, lower sideband (-fhz shifts DOWN) when fhz < 0!
+        let sl = hl.0 * cs + hl.1 * sn
+        let sr_v = hr.0 * cs + hr.1 * sn
+        l = l * (1.0 - fmix) + sl * fmix
+        r = r * (1.0 - fmix) + sr_v * fmix
+    }
+
+    // 5. Tuned Stereo Metallic / Karplus-Strong Comb Resonator
+    if params.comb_mix > 0.001 {
+        let cmix = std.f32.clamp(params.comb_mix, 0.0, 1.0)
+        let cfreq = std.f32.clamp(params.comb_freq, 60.0, 1400.0)
+        let cfb = std.f32.clamp(params.comb_fb, -0.92, 0.92)
+        let d_l = sr / cfreq
+        let d_r = sr / (cfreq * 1.012)
+        let cl_d = afx_read_delay(a.comb_buf_l.view_of(), a.comb_w, d_l)
+        let cr_d = afx_read_delay(a.comb_buf_r.view_of(), a.comb_w, d_r)
+        a.comb_lp_l = afx_flush(a.comb_lp_l + (cl_d - a.comb_lp_l) * 0.65)
+        a.comb_lp_r = afx_flush(a.comb_lp_r + (cr_d - a.comb_lp_r) * 0.65)
+        let w_l = std.f32.tanh(l * 0.62 + a.comb_lp_l * cfb)
+        let w_r = std.f32.tanh(r * 0.62 + a.comb_lp_r * cfb)
+        a.comb_buf_l[a.comb_w] = w_l
+        a.comb_buf_r[a.comb_w] = w_r
+        a.comb_w = (a.comb_w + 1u64) % a.comb_buf_l.len()
+        l = l * (1.0 - cmix * 0.62) + w_l * cmix * 0.90
+        r = r * (1.0 - cmix * 0.62) + w_r * cmix * 0.90
+    }
+
+    // 6. Industrial Bit-Crusher & Sample-Rate Decimator
+    if params.crush_mix > 0.001 {
+        let bmix = std.f32.clamp(params.crush_mix, 0.0, 1.0)
+        let rate = std.f32.clamp(params.crush_rate, 1.0, 32.0)
+        let bits = std.f32.clamp(params.crush_bits, 2.0, 16.0)
+        a.crush_cnt += 1.0
+        if a.crush_cnt >= rate {
+            a.crush_cnt -= rate
+            let q = std.f32.exp2(bits - 1.0)
+            a.crush_hold_l = std.f32.round(std.f32.clamp(l, -1.0, 1.0) * q) / q
+            a.crush_hold_r = std.f32.round(std.f32.clamp(r, -1.0, 1.0) * q) / q
+        }
+        let clp = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 11500.0 / sr), 0.1, 0.90)
+        a.crush_lp_l = afx_flush(a.crush_lp_l + (a.crush_hold_l - a.crush_lp_l) * clp)
+        a.crush_lp_r = afx_flush(a.crush_lp_r + (a.crush_hold_r - a.crush_lp_r) * clp)
+        l = l * (1.0 - bmix) + a.crush_lp_l * bmix
+        r = r * (1.0 - bmix) + a.crush_lp_r * bmix
+    }
+
+    // 7. 3-Band Upward + Downward OTT Multiband Hyper-Compressor!
+    if params.ott_mix > 0.001 {
+        let omix = std.f32.clamp(params.ott_mix, 0.0, 1.0)
+        let c_lo = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 220.0 / sr), 0.005, 0.25)
+        let c_hi = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 2800.0 / sr), 0.04, 0.72)
+        a.ott_lo_l = afx_flush(a.ott_lo_l + (l - a.ott_lo_l) * c_lo)
+        a.ott_lo_r = afx_flush(a.ott_lo_r + (r - a.ott_lo_r) * c_lo)
+        a.ott_hi_l = afx_flush(a.ott_hi_l + (l - a.ott_hi_l) * c_hi)
+        a.ott_hi_r = afx_flush(a.ott_hi_r + (r - a.ott_hi_r) * c_hi)
+        let lo_l = a.ott_lo_l; let lo_r = a.ott_lo_r
+        let hi_l = l - a.ott_hi_l; let hi_r = r - a.ott_hi_r
+        let mid_l = l - lo_l - hi_l; let mid_r = r - lo_r - hi_r
+
+        let p_lo = std.f32.max(std.f32.abs(lo_l), std.f32.abs(lo_r))
+        let p_mid = std.f32.max(std.f32.abs(mid_l), std.f32.abs(mid_r))
+        let p_hi = std.f32.max(std.f32.abs(hi_l), std.f32.abs(hi_r))
+        a.ott_env_lo = afx_flush(a.ott_env_lo + (p_lo - a.ott_env_lo) * (if p_lo > a.ott_env_lo { 0.015 } else { 0.0008 }))
+        a.ott_env_mid = afx_flush(a.ott_env_mid + (p_mid - a.ott_env_mid) * (if p_mid > a.ott_env_mid { 0.022 } else { 0.0012 }))
+        a.ott_env_hi = afx_flush(a.ott_env_hi + (p_hi - a.ott_env_hi) * (if p_hi > a.ott_env_hi { 0.030 } else { 0.0018 }))
+
+        // Upward lift below 0.08 + downward smash above 0.22 (bounded to prevent noise-floor pumping!)
+        let g_lo = afx_ott_gain(a.ott_env_lo) * 0.94
+        let g_mid = afx_ott_gain(a.ott_env_mid) * 0.96
+        let g_hi = afx_ott_gain(a.ott_env_hi) * 1.02
+        let ol = std.f32.tanh((lo_l * g_lo + mid_l * g_mid + hi_l * g_hi) * 0.95)
+        let or_v = std.f32.tanh((lo_r * g_lo + mid_r * g_mid + hi_r * g_hi) * 0.95)
+        l = l * (1.0 - omix) + ol * omix
+        r = r * (1.0 - omix) + or_v * omix
+    }
+
+    (l, r)
+}
+
+/// Process Stereo Ping-Pong Tape Wobble Delay (sits between Chorus and Cathedral Reverb!)
+pub fn ArgentFxRack.process_delay(mut a: ArgentFxRack, l_in: f32, r_in: f32, params: requiem_core.SynthParams) -> (f32, f32) {
+    if params.delay_mix <= 0.001 {
+        return (l_in, r_in)
+    }
+    let sr = a.sample_rate
+    let mix = std.f32.clamp(params.delay_mix, 0.0, 1.0)
+    let dt = std.f32.clamp(params.delay_time, 0.04, 0.75)
+    let fb = std.f32.clamp(params.delay_fb, 0.0, 0.85)
+    let wob = std.f32.clamp(params.delay_wobble, 0.0, 1.0)
+
+    a.dly_wob_ph = std.f32.rem_euclid(a.dly_wob_ph + 0.85 / sr, 1.0)
+    let mod_s = std.f32.sin(a.dly_wob_ph * std.f32.TAU) * wob * (sr * 0.0028)
+    let dl_s = dt * sr + mod_s
+    let dr_s = dt * 0.75 * sr - mod_s
+
+    let tap_l = afx_read_delay(a.dly_buf_l.view_of(), a.dly_w, dl_s)
+    let tap_r = afx_read_delay(a.dly_buf_r.view_of(), a.dly_w, dr_s)
+
+    let lp_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 6200.0 / sr), 0.05, 0.85)
+    let hp_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 140.0 / sr), 0.004, 0.18)
+    a.dly_lp_l = afx_flush(a.dly_lp_l + (tap_l - a.dly_lp_l) * lp_c)
+    a.dly_lp_r = afx_flush(a.dly_lp_r + (tap_r - a.dly_lp_r) * lp_c)
+    a.dly_hp_l = afx_flush(a.dly_hp_l + (a.dly_lp_l - a.dly_hp_l) * hp_c)
+    a.dly_hp_r = afx_flush(a.dly_hp_r + (a.dly_lp_r - a.dly_hp_r) * hp_c)
+    let filt_l = a.dly_lp_l - a.dly_hp_l
+    let filt_r = a.dly_lp_r - a.dly_hp_r
+
+    // True stereo ping-pong cross-feedback with warm tape soft-saturation
+    a.dly_buf_l[a.dly_w] = std.f32.tanh(l_in * 0.72 + filt_r * fb)
+    a.dly_buf_r[a.dly_w] = std.f32.tanh(r_in * 0.72 + filt_l * fb)
+    a.dly_w = (a.dly_w + 1u64) % a.dly_buf_l.len()
+
+    (l_in + filt_l * mix * 0.78, r_in + filt_r * mix * 0.78)
+}
+
+/// Process 3-Band Musical Tone EQ + Stereo Width & LFO2 Auto-Pan (right before Post-Reverb 190 Hz Mono-Bass Lock!)
+pub fn ArgentFxRack.process_post_tone(
+    mut a: ArgentFxRack,
+    l_in: f32,
+    r_in: f32,
+    params: requiem_core.SynthParams,
+    lfo2_val: f32,
+) -> (f32, f32) {
+    let l = l_in
+    let r = r_in
+    let has_eq = std.f32.abs(params.eq_low_db) > 0.05 || std.f32.abs(params.eq_mid_db) > 0.05 || std.f32.abs(params.eq_high_db) > 0.05
+    if has_eq {
+        let sr = a.sample_rate
+        let c_lo = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 180.0 / sr), 0.005, 0.25)
+        let c_hi = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 3800.0 / sr), 0.04, 0.78)
+        a.eq_lo_l = afx_flush(a.eq_lo_l + (l - a.eq_lo_l) * c_lo)
+        a.eq_lo_r = afx_flush(a.eq_lo_r + (r - a.eq_lo_r) * c_lo)
+        a.eq_hi_l = afx_flush(a.eq_hi_l + (l - a.eq_hi_l) * c_hi)
+        a.eq_hi_r = afx_flush(a.eq_hi_r + (r - a.eq_hi_r) * c_hi)
+        let lo_l = a.eq_lo_l; let lo_r = a.eq_lo_r
+        let hi_l = l - a.eq_hi_l; let hi_r = r - a.eq_hi_r
+        let mid_l = l - lo_l - hi_l; let mid_r = r - lo_r - hi_r
+        let gl = std.f32.exp2(std.f32.clamp(params.eq_low_db, -9.0, 9.0) * 0.1660964)
+        let gm = std.f32.exp2(std.f32.clamp(params.eq_mid_db, -9.0, 9.0) * 0.1660964)
+        let gh = std.f32.exp2(std.f32.clamp(params.eq_high_db, -9.0, 9.0) * 0.1660964)
+        l = lo_l * gl + mid_l * gm + hi_l * gh
+        r = lo_r * gl + mid_r * gm + hi_r * gh
+    }
+    let sw = std.f32.clamp(params.stereo_width, 0.0, 1.6)
+    if std.f32.abs(sw - 1.0) > 0.01 {
+        let mid = (l + r) * 0.5
+        let side = (l - r) * 0.5 * sw
+        l = mid + side
+        r = mid - side
+    }
+    if params.lfo2_to_pan > 0.005 {
+        let pan = std.f32.clamp(lfo2_val * params.lfo2_to_pan * 0.72, -0.78, 0.78)
+        let ang = (pan + 1.0) * 0.25 * std.f32.PI
+        l *= std.f32.cos(ang) * 1.4142135
+        r *= std.f32.sin(ang) * 1.4142135
+    }
+    (l, r)
+}

@@ -227,6 +227,15 @@ priv struct AdditiveVoice {
     drift_phase: f32 = 0.0
     drift_rate: f32 = 0.27
     sub_phase: u32 = 0u32
+    // Argent Per-Voice Extensions: Pitch-Drop Env, Hard-Sync, Ring Mod, Industrial/LFSR Noise!
+    pitch_env: f32 = 1.0
+    sync_m_ph: f32 = 0.0
+    sync_s_ph: f32 = 0.0
+    sync_lp: f32 = 0.0
+    ring_ph: u32 = 0u32
+    noise_lp: f32 = 0.0
+    lfsr_reg: u16 = 1u16
+    lfsr_acc: f32 = 0.0
     // Per-voice Stereo Cytomic Zero-Delay Feedback (ZDF) Analog SVF Filter states!
     svf_ic1_l: f32 = 0.0
     svf_ic2_l: f32 = 0.0
@@ -296,6 +305,10 @@ priv fn AdditiveVoice.trigger(
     v.env_stage = .Attack
     v.env_val = 0.0
     v.filter_env = 1.0
+    v.pitch_env = 1.0
+    v.sync_m_ph = 0.0; v.sync_s_ph = 0.0; v.sync_lp = 0.0
+    v.ring_ph = 0u32
+    v.noise_lp = 0.0; v.lfsr_reg = 1u16; v.lfsr_acc = 0.0
     v.control_counter = 0u64
     v.sub_phase = 0u32
     v.svf_ic1_l = 0.0; v.svf_ic2_l = 0.0
@@ -522,10 +535,20 @@ priv fn CathedralFdnReverb.new(sample_rate: f32) -> CathedralFdnReverb {
     }
 }
 
-priv fn CathedralFdnReverb.process(mut rv: CathedralFdnReverb, l: f32, r: f32, mix: f32, sample_rate: f32) -> (f32, f32) {
-    if mix < 0.001 {
+priv fn CathedralFdnReverb.process(
+    mut rv: CathedralFdnReverb,
+    l: f32,
+    r: f32,
+    mix: f32,
+    size_in: f32,
+    shimmer_in: f32,
+    freeze: bool,
+    sample_rate: f32,
+) -> (f32, f32) {
+    if mix < 0.001 && !freeze {
         return (l, r)
     }
+    let eff_mix = if freeze { std.f32.max(mix, 0.45) } else { mix }
     // 1. 2nd-order (12 dB/oct) 200 Hz mud-blocker HPF so cathedral reverb NEVER muddies low-end phase!
     let hp_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 200.0 / sample_rate), 0.005, 0.25)
     rv.hp_l = flush_denorm(rv.hp_l + (l - rv.hp_l) * hp_c)
@@ -534,8 +557,9 @@ priv fn CathedralFdnReverb.process(mut rv: CathedralFdnReverb, l: f32, r: f32, m
     rv.hp_r = flush_denorm(rv.hp_r + (r - rv.hp_r) * hp_c)
     let h1_r = r - rv.hp_r
     rv.hp_r2 = flush_denorm(rv.hp_r2 + (h1_r - rv.hp_r2) * hp_c)
-    let in_l = (h1_l - rv.hp_l2) * 0.54
-    let in_r = (h1_r - rv.hp_r2) * 0.54
+    let inj_scale: f32 = if freeze { 0.08 } else { 0.54 }
+    let in_l = (h1_l - rv.hp_l2) * inj_scale
+    let in_r = (h1_r - rv.hp_r2) * inj_scale
 
     // 2. Cascaded prime Allpass Diffusers for silky, non-metallic density
     let dl = rv.ap_l1.tick(rv.ap_l0.tick(in_l, 0.56), 0.50)
@@ -558,9 +582,14 @@ priv fn CathedralFdnReverb.process(mut rv: CathedralFdnReverb, l: f32, r: f32, m
     let y7 = rv.d7.read_mod(m3)
 
     // 4. Anti-aliased 8192-sample (~186 ms) +1 octave cathedral shimmer halo!
-    // Pre-filtered at 5.2 kHz BEFORE 2x speed-up so shifted harmonics land cleanly at 10.4 kHz (zero aliasing!)
+    // At default shimmer_in=0.35, preserves exact legacy shimmer curve; crank up to 1.0 for celestial glow!
     let shim_sig: f32 = 0.0
-    let shim_amt = std.f32.clamp((mix - 0.22) * 0.46, 0.0, 0.24)
+    let base_shim = std.f32.clamp((eff_mix - 0.22) * 0.46, 0.0, 0.24)
+    let shim_amt = if std.f32.abs(shimmer_in - 0.35) < 0.01 {
+        base_shim
+    } else {
+        std.f32.clamp(shimmer_in * 0.36, 0.0, 0.34)
+    }
     let tail_mono = (y0 + y2 + y4 + y6) * 0.25
     let shim_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 5200.0 / sample_rate), 0.08, 0.85)
     rv.shim_lp += (tail_mono - rv.shim_lp) * shim_c
@@ -578,28 +607,33 @@ priv fn CathedralFdnReverb.process(mut rv: CathedralFdnReverb, l: f32, r: f32, m
         shim_sig = (s_a * w_a + s_b * w_b) * shim_amt
     }
 
-    // 5. Householder 4x4 orthogonal feedback matrix with airy damping (damp=0.18 preserves 6-16 kHz silk!)
-    let fb = std.f32.clamp(0.75 + mix * 0.15, 0.72, 0.89)
-    let damp: f32 = 0.18
+    // 5. Householder 4x4 orthogonal feedback matrix with Size & True Infinite Cathedral Freeze!
+    let fb: f32 = if freeze {
+        0.9992
+    } else if std.f32.abs(size_in - 0.72) < 0.01 {
+        std.f32.clamp(0.75 + eff_mix * 0.15, 0.72, 0.89)
+    } else {
+        std.f32.clamp(0.58 + std.f32.clamp(size_in, 0.20, 1.0) * 0.36, 0.62, 0.94)
+    }
+    let damp: f32 = if freeze { 0.005 } else { 0.18 }
     let sum_l4 = (y0 + y1 + y2 + y3) * 0.5
     let sum_r4 = (y4 + y5 + y6 + y7) * 0.5
-    // Stereo-decorrelated shimmer injection (+shim L, -0.7*shim R) for angelic 3D air without mono cancellation
     let inj_l = dl + shim_sig * 0.90
     let inj_r = dr + shim_sig * 0.65
-    rv.d0.write_damp(inj_l + (y0 - sum_l4) * fb * 0.88 + (y4 - sum_r4) * fb * 0.12, damp)
-    rv.d1.write_damp(inj_l + (y1 - sum_l4) * fb * 0.88 + (y5 - sum_r4) * fb * 0.12, damp)
-    rv.d2.write_damp(inj_l + (y2 - sum_l4) * fb * 0.88 + (y6 - sum_r4) * fb * 0.12, damp)
-    rv.d3.write_damp(inj_l + (y3 - sum_l4) * fb * 0.88 + (y7 - sum_r4) * fb * 0.12, damp)
-    rv.d4.write_damp(inj_r + (y4 - sum_r4) * fb * 0.88 + (y0 - sum_l4) * fb * 0.12, damp)
-    rv.d5.write_damp(inj_r + (y5 - sum_r4) * fb * 0.88 + (y1 - sum_l4) * fb * 0.12, damp)
-    rv.d6.write_damp(inj_r + (y6 - sum_r4) * fb * 0.88 + (y2 - sum_l4) * fb * 0.12, damp)
-    rv.d7.write_damp(inj_r + (y7 - sum_r4) * fb * 0.88 + (y3 - sum_l4) * fb * 0.12, damp)
+    let w_lim: f32 = if freeze { 1.4 } else { 4.0 }
+    rv.d0.write_damp(std.f32.tanh((inj_l + (y0 - sum_l4) * fb * 0.88 + (y4 - sum_r4) * fb * 0.12) / w_lim) * w_lim, damp)
+    rv.d1.write_damp(std.f32.tanh((inj_l + (y1 - sum_l4) * fb * 0.88 + (y5 - sum_r4) * fb * 0.12) / w_lim) * w_lim, damp)
+    rv.d2.write_damp(std.f32.tanh((inj_l + (y2 - sum_l4) * fb * 0.88 + (y6 - sum_r4) * fb * 0.12) / w_lim) * w_lim, damp)
+    rv.d3.write_damp(std.f32.tanh((inj_l + (y3 - sum_l4) * fb * 0.88 + (y7 - sum_r4) * fb * 0.12) / w_lim) * w_lim, damp)
+    rv.d4.write_damp(std.f32.tanh((inj_r + (y4 - sum_r4) * fb * 0.88 + (y0 - sum_l4) * fb * 0.12) / w_lim) * w_lim, damp)
+    rv.d5.write_damp(std.f32.tanh((inj_r + (y5 - sum_r4) * fb * 0.88 + (y1 - sum_l4) * fb * 0.12) / w_lim) * w_lim, damp)
+    rv.d6.write_damp(std.f32.tanh((inj_r + (y6 - sum_r4) * fb * 0.88 + (y2 - sum_l4) * fb * 0.12) / w_lim) * w_lim, damp)
+    rv.d7.write_damp(std.f32.tanh((inj_r + (y7 - sum_r4) * fb * 0.88 + (y3 - sum_l4) * fb * 0.12) / w_lim) * w_lim, damp)
 
-    // Coherent stereo tap sum (keeps correlation healthy while preserving cathedral width!)
     let wl = (y0 + y1 * 0.65 - y2 * 0.55 + y3 * 0.45 + (y4 + y6) * 0.25) * 0.36
     let wr = (y4 + y5 * 0.65 - y6 * 0.55 + y7 * 0.45 + (y0 + y2) * 0.25) * 0.36
-    let dry = 1.0 - mix * 0.26
-    (l * dry + wl * mix * 1.10, r * dry + wr * mix * 1.10)
+    let dry = 1.0 - eff_mix * 0.26
+    (l * dry + wl * eff_mix * 1.10, r * dry + wr * eff_mix * 1.10)
 }
 
 priv fn CathedralFdnReverb.reset(mut rv: CathedralFdnReverb) {
@@ -622,9 +656,16 @@ pub struct RequiemSynth {
     sample_rate: f32
     lut: Vec<f32>
     voices: Vec<AdditiveVoice>
+    argent_fx: ArgentFxRack
     chorus: EnsembleChorus
     reverb: CathedralFdnReverb
-    // <150 Hz Mono-Bass crossover states so low end stays phase-locked (+0.96+ corr) while highs bloom wide!
+    // Dual Multi-Wave LFO Modulation Matrix states + Portamento anchor
+    lfo1_ph: f32 = 0.0
+    lfo1_sh: f32 = 0.0
+    lfo2_ph: f32 = 0.0
+    lfo2_sh: f32 = 0.0
+    last_midi: f32 = -1.0
+    // Post-reverb 2-pole (12 dB/oct) 190 Hz Mono-Bass crossover states
     mb_lo_l: f32 = 0.0
     mb_lo_r: f32 = 0.0
     phaser_phase: f32 = 0.0
@@ -645,6 +686,7 @@ pub fn RequiemSynth.new(sr_in: f32) -> RequiemSynth {
         sample_rate,
         lut: make_sine_lut(),
         voices: move voices,
+        argent_fx: ArgentFxRack.new(sample_rate),
         chorus: EnsembleChorus.new(sample_rate),
         reverb: CathedralFdnReverb.new(sample_rate),
         scratch_base: Vec.filled(NUM_PARTIALS, 0.0f32),
@@ -665,6 +707,39 @@ pub fn RequiemSynth.note_on_ex(
     note_pan: f32,
     params: requiem_core.SynthParams,
 ) {
+    let tgt_m = pitch.to_f32() + std.f32.clamp(fine_pitch, -24.0, 24.0)
+    // Mono Legato / Acid 303 Mode: glide voice 0 seamlessly without click when already held!
+    if params.mono_mode {
+        for i in 1..s.voices.len() {
+            if s.voices[i].active { s.voices[i].release() }
+        }
+        if s.voices[0u64].active && s.voices[0u64].env_stage != .Release {
+            let g_sec = std.f32.max(params.glide_secs, 0.008)
+            s.voices[0u64].pitch = pitch
+            s.voices[0u64].slide_target_midi = tgt_m
+            s.voices[0u64].slide_rate = (tgt_m - s.voices[0u64].cur_midi) / g_sec
+            s.voices[0u64].vel_target = std.f32.clamp(velocity, 0.05, 1.0)
+            s.voices[0u64].vel_rate = (s.voices[0u64].vel_target - s.voices[0u64].velocity) / g_sec
+            s.voices[0u64].sliding = true
+            s.voices[0u64].filter_env = std.f32.max(s.voices[0u64].filter_env, 0.72)
+            s.voices[0u64].pitch_env = 0.65
+            s.voices[0u64].control_counter = 0u64
+            s.last_midi = tgt_m
+            return
+        }
+        let seed = s.rng_seed
+        s.voices[0u64].trigger(pitch, velocity, fine_pitch, note_pan, params, mut seed)
+        s.rng_seed = seed
+        if params.glide_secs > 0.003 && s.last_midi > 0.0 && std.f32.abs(s.last_midi - tgt_m) > 0.05 {
+            s.voices[0u64].cur_midi = s.last_midi
+            s.voices[0u64].slide_target_midi = tgt_m
+            s.voices[0u64].slide_rate = (tgt_m - s.last_midi) / params.glide_secs
+            s.voices[0u64].sliding = true
+            s.voices[0u64].control_counter = 0u64
+        }
+        s.last_midi = tgt_m
+        return
+    }
     let slot: u64 = 0u64
     let found = false
     for i in 0..s.voices.len() {
@@ -698,6 +773,15 @@ pub fn RequiemSynth.note_on_ex(
     let seed = s.rng_seed
     s.voices[slot].trigger(pitch, velocity, fine_pitch, note_pan, params, mut seed)
     s.rng_seed = seed
+    // Polyphonic CS-80 / Blade Runner Portamento Glide when glide_secs > 0!
+    if params.glide_secs > 0.003 && s.last_midi > 0.0 && std.f32.abs(s.last_midi - tgt_m) > 0.05 {
+        s.voices[slot].cur_midi = s.last_midi
+        s.voices[slot].slide_target_midi = tgt_m
+        s.voices[slot].slide_rate = (tgt_m - s.last_midi) / params.glide_secs
+        s.voices[slot].sliding = true
+        s.voices[slot].control_counter = 0u64
+    }
+    s.last_midi = tgt_m
 }
 
 /// FL-Studio-style Slide Note: smoothly glides held voices toward `target_pitch` (and target velocity)
@@ -763,9 +847,22 @@ pub fn RequiemSynth.panic(mut s: RequiemSynth) {
         v.svf_ic1_r = 0.0; v.svf_ic2_r = 0.0
     }
     s.mb_lo_l = 0.0; s.mb_lo_r = 0.0
+    s.lfo1_ph = 0.0; s.lfo1_sh = 0.0; s.lfo2_ph = 0.0; s.lfo2_sh = 0.0
+    s.last_midi = -1.0
     s.fx_tail_samples = 0u64
+    s.argent_fx.reset()
     s.chorus.reset()
     s.reverb.reset()
+}
+
+priv fn eval_lfo_wave(ph: f32, shape: u8, sh: f32) -> f32 {
+    match shape % 5u8 {
+        0u8 => std.f32.sin(ph * std.f32.TAU)
+        1u8 => 1.0 - 4.0 * std.f32.abs(ph - 0.5)
+        2u8 => 1.0 - 2.0 * ph
+        3u8 => if ph < 0.5 { 1.0 } else { -1.0 }
+        _ => sh
+    }
 }
 
 pub fn RequiemSynth.render_block(
@@ -788,9 +885,13 @@ pub fn RequiemSynth.render_block(
             break
         }
     }
+    let has_tail_fx = params.reverb_mix >= 0.005 || params.chorus_mix >= 0.005 || params.delay_mix >= 0.005 || params.comb_mix >= 0.005 || params.reverb_freeze
     if any_voice {
-        s.fx_tail_samples = (sr * 3.5).to_u64() // buffer-size-independent 3.5s cathedral tail!
-    } else if s.fx_tail_samples > 0u64 && (params.reverb_mix >= 0.005 || params.chorus_mix >= 0.005) {
+        let tail_s: f32 = if params.delay_mix > 0.05 || params.reverb_size > 0.85 { 4.5 } else { 3.5 }
+        s.fx_tail_samples = (sr * tail_s).to_u64()
+    } else if params.reverb_freeze {
+        s.fx_tail_samples = std.num.max(s.fx_tail_samples, frames)
+    } else if s.fx_tail_samples > 0u64 && has_tail_fx {
         s.fx_tail_samples = if s.fx_tail_samples > frames { s.fx_tail_samples - frames } else { 0u64 }
     } else {
         return
@@ -808,18 +909,48 @@ pub fn RequiemSynth.render_block(
     let sus = std.f32.clamp(params.sustain, 0.0, 1.0)
     let rel_mul = std.f32.exp(-6.907755 / (std.f32.max(params.release, 0.010) * sr))
     let fdec_mul = std.f32.exp(-inv_sr / std.f32.max(params.filter_decay, 0.01))
+    let pdec_mul = std.f32.exp(-inv_sr / std.f32.max(params.pitch_env_decay, 0.006))
     let phaser_inc = params.phaser_rate * std.f32.TAU * inv_sr
-    let drive = std.f32.clamp(params.drive, 0.0, 1.0)
-    let drive_gain = 1.0 + drive * 3.8
-    let drive_norm = 1.0 / std.f32.tanh(drive_gain)
-    let fm_amt = std.f32.clamp(params.fm_amount, 0.0, 1.0)
+    let lfo1_inc = std.f32.clamp(params.lfo1_rate, 0.05, 32.0) * inv_sr
+    let lfo2_inc = std.f32.clamp(params.lfo2_rate, 0.05, 32.0) * inv_sr
+    let fm_amt_base = std.f32.clamp(params.fm_amount, 0.0, 1.0)
     let fm_ratio = std.f32.clamp(params.fm_ratio, 0.5, 8.0)
-    let svf_res = std.f32.clamp(params.filter_resonance, 0.0, 0.90)
-    let svf_k = std.f32.clamp(1.85 - svf_res * 1.50, 0.30, 1.95)
+    let svf_res = std.f32.clamp(params.filter_resonance, 0.0, 0.92)
+    let fmode = params.filter_mode % 5u8
+    let svf_k = if fmode == 4u8 {
+        std.f32.clamp(1.60 - svf_res * 1.42, 0.16, 1.75) // Soviet Polivoks hyper-resonant growl!
+    } else {
+        std.f32.clamp(1.85 - svf_res * 1.50, 0.30, 1.95)
+    }
+    let has_pitch_env = std.f32.abs(params.pitch_env_st) > 0.05
+    let has_sync = params.sync_ratio > 1.02 || params.sync_env > 0.005
+    let has_ring = params.ring_mix > 0.005
+    let has_noise = params.noise_mix > 0.005
+    let has_lfo1_mod = std.f32.abs(params.lfo1_to_cutoff) > 0.005 || params.lfo1_to_pitch > 0.005
+    let sync_lp_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 10500.0 / sr), 0.12, 0.90)
     let mb_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 190.0 / sr), 0.004, 0.25)
 
     for fi in 0..frames {
         s.phaser_phase = std.f32.rem_euclid(s.phaser_phase + phaser_inc, std.f32.TAU)
+        // Advance Dual Multi-Wave LFOs (with Sample & Hold Chaos refresh on wrap!)
+        let np1 = s.lfo1_ph + lfo1_inc
+        if np1 >= 1.0 {
+            np1 -= std.f32.floor(np1)
+            s.rng_seed = lcg_next(s.rng_seed)
+            s.lfo1_sh = (((s.rng_seed >> 8u32) & 0xFFFFu32).to_f32() / 32767.5) - 1.0
+        }
+        s.lfo1_ph = np1
+        let np2 = s.lfo2_ph + lfo2_inc
+        if np2 >= 1.0 {
+            np2 -= std.f32.floor(np2)
+            s.rng_seed = lcg_next(s.rng_seed)
+            s.lfo2_sh = (((s.rng_seed >> 8u32) & 0xFFFFu32).to_f32() / 32767.5) - 1.0
+        }
+        s.lfo2_ph = np2
+        let lfo1_val = eval_lfo_wave(s.lfo1_ph, params.lfo1_shape, s.lfo1_sh)
+        let lfo2_val = eval_lfo_wave(s.lfo2_ph, params.lfo2_shape, s.lfo2_sh)
+        let fm_amt = std.f32.clamp(fm_amt_base + lfo2_val * params.lfo2_to_fm * 0.55, 0.0, 1.0)
+
         let sum_l: f32 = 0.0
         let sum_r: f32 = 0.0
 
@@ -843,20 +974,23 @@ pub fn RequiemSynth.render_block(
                 }
             }
 
-            // Refresh spectral partial table + ZDF filter target every control block (8 samples during slides!)
+            // Refresh spectral partial table + ZDF filter target every control block (8 samples during slides/pitch-env/LFO!)
+            let fast_ctrl = s.voices[vi].sliding || has_pitch_env || has_lfo1_mod
             if s.voices[vi].control_counter == 0u64 {
-                let blk_dt = (if s.voices[vi].sliding { SLIDE_CONTROL_BLOCK } else { CONTROL_BLOCK }).to_f32() * inv_sr
-                // Subtle organic analog pitch drift (±1.8 cents — living Prophet-10 warmth, zero cheesy vibrato!)
+                let blk_dt = (if fast_ctrl { SLIDE_CONTROL_BLOCK } else { CONTROL_BLOCK }).to_f32() * inv_sr
                 s.voices[vi].drift_phase = std.f32.rem_euclid(s.voices[vi].drift_phase + s.voices[vi].drift_rate * std.f32.TAU * blk_dt, std.f32.TAU)
                 let drift_st = std.f32.sin(s.voices[vi].drift_phase) * 0.015
-                s.voices[vi].f0 = midi_f_to_hz(s.voices[vi].cur_midi + drift_st)
+                let penv_st = if has_pitch_env { params.pitch_env_st * s.voices[vi].pitch_env } else { 0.0 }
+                let lfo_p_st = lfo1_val * params.lfo1_to_pitch
+                s.voices[vi].f0 = midi_f_to_hz(std.f32.clamp(s.voices[vi].cur_midi + drift_st + penv_st + lfo_p_st, 10.0, 126.0))
 
-                // Cytomic ZDF Analog SVF cutoff with +45% keyboard tracking + velocity expressiveness!
+                // Cytomic ZDF Analog SVF cutoff with +45% keyboard tracking + velocity + LFO1 modulation!
                 let key_oct = (s.voices[vi].cur_midi - 60.0) * 0.0375
                 let vel_oct = (s.voices[vi].velocity - 0.70) * 0.85
+                let lfo_c_oct = lfo1_val * params.lfo1_to_cutoff
                 let svf_fc = std.f32.clamp(
-                    params.filter_cutoff * std.f32.exp2(params.filter_env_amt * s.voices[vi].filter_env + key_oct + vel_oct),
-                    65.0,
+                    params.filter_cutoff * std.f32.exp2(params.filter_env_amt * s.voices[vi].filter_env + key_oct + vel_oct + lfo_c_oct),
+                    55.0,
                     std.f32.min(nyq_f * 0.90, 18500.0),
                 )
                 let g_tgt = std.f32.tan(std.f32.PI * svf_fc * inv_sr)
@@ -877,7 +1011,6 @@ pub fn RequiemSynth.render_block(
                 )
                 let count: u64 = 0u64
                 let u_cnt = s.voices[vi].unison
-                // Generous partial ceiling (56..64) so bass & pad notes retain sparkling 6-18 kHz harmonics!
                 let max_p: u64 = if u_cnt >= 6u64 { 52u64 } else { 64u64 }
                 for k in 0..NUM_PARTIALS {
                     if count >= max_p { break }
@@ -894,13 +1027,14 @@ pub fn RequiemSynth.render_block(
                     }
                 }
                 s.voices[vi].num_active_partials = count
-                s.voices[vi].control_counter = if s.voices[vi].sliding { SLIDE_CONTROL_BLOCK } else { CONTROL_BLOCK }
+                s.voices[vi].control_counter = if fast_ctrl { SLIDE_CONTROL_BLOCK } else { CONTROL_BLOCK }
             }
             s.voices[vi].control_counter -= 1u64
 
-            // Advance smooth analog exponential ADSR envelopes
+            // Advance smooth analog exponential ADSR + Filter + Pitch-Drop envelopes
             s.voices[vi].age += inv_sr
             s.voices[vi].filter_env *= fdec_mul
+            s.voices[vi].pitch_env *= pdec_mul
             match s.voices[vi].env_stage {
                 .Idle => {
                     s.voices[vi].active = false
@@ -951,14 +1085,78 @@ pub fn RequiemSynth.render_block(
                 v_r += u_sum * s.voices[vi].unison_pan_r[u]
             }
 
-            // Bass-only warm -1 octave sub-oscillator (ONLY for notes <= 155 Hz so upper chord tones NEVER muddy!)
-            if s.voices[vi].f0 > 48.0 && s.voices[vi].f0 < 155.0 && params.pluck < 0.25 && fm_amt < 0.35 {
+            // Dedicated Sub-Bass Sculptor (when sub_level > 0) OR legacy gentle bass-only warm sub
+            if params.sub_level > 0.005 {
+                let sub_mul: f64 = if params.sub_oct2 { 0.25 } else { 0.5 }
+                let sub_hz = std.f64.clamp(s.voices[vi].f0.to_f64() * sub_mul, 24.0, 600.0)
+                let sph = wrap_add_u32(s.voices[vi].sub_phase, (sub_hz * hz_to_u32).to_u32())
+                s.voices[vi].sub_phase = sph
+                let s1 = fast_sin_u32(sph, s.lut.view_of())
+                let s2 = fast_sin_u32(wrap_add_u32(sph, sph), s.lut.view_of())
+                let s3 = fast_sin_u32(wrap_add_u32(wrap_add_u32(sph, sph), sph), s.lut.view_of())
+                let shp = std.f32.clamp(params.sub_shape, 0.0, 1.0)
+                // Smooth morph: Pure Sine (0) -> Warm Tri/Odd (0.5) -> Bandlimited Filthy Sub-Saw (1.0)
+                let sub_wave = s1 + shp * (0.48 * s2 + 0.34 * s3)
+                let sub_g = std.f32.clamp(params.sub_level, 0.0, 1.0) * 0.92
+                v_l += sub_wave * sub_g
+                v_r += sub_wave * sub_g
+            } else if s.voices[vi].f0 > 48.0 && s.voices[vi].f0 < 155.0 && params.pluck < 0.25 && fm_amt < 0.35 {
                 let sub_inc = (s.voices[vi].f0.to_f64() * 0.5 * hz_to_u32).to_u32()
                 let sph = wrap_add_u32(s.voices[vi].sub_phase, sub_inc)
                 s.voices[vi].sub_phase = sph
                 let sub_s = fast_sin_u32(sph, s.lut.view_of()) * 0.16
                 v_l += sub_s
                 v_r += sub_s
+            }
+
+            // Aggressive Analog Hard-Sync Core (ripping industrial/NIN/DOOM harmonic sweep!)
+            if has_sync {
+                let m_inc = std.f32.clamp(s.voices[vi].f0 * inv_sr, 0.0002, 0.35)
+                let eff_sr = std.f32.clamp(params.sync_ratio + params.sync_env * 4.5 * s.voices[vi].filter_env, 1.0, 10.0)
+                let m_next = s.voices[vi].sync_m_ph + m_inc
+                let s_next = s.voices[vi].sync_s_ph + m_inc * eff_sr
+                if m_next >= 1.0 {
+                    m_next -= 1.0
+                    s_next = m_next * eff_sr
+                }
+                s_next -= std.f32.floor(s_next)
+                s.voices[vi].sync_m_ph = m_next
+                s.voices[vi].sync_s_ph = s_next
+                let raw_sync = (1.0 - 2.0 * s_next) * (1.0 - 0.35 * m_next)
+                s.voices[vi].sync_lp = flush_denorm(s.voices[vi].sync_lp + (raw_sync - s.voices[vi].sync_lp) * sync_lp_c)
+                let sw = std.f32.clamp((params.sync_ratio - 1.0) * 0.32 + params.sync_env * 0.55, 0.0, 0.85)
+                v_l += s.voices[vi].sync_lp * sw
+                v_r += s.voices[vi].sync_lp * sw
+            }
+
+            // Industrial / Breathy / 8-Bit Metallic LFSR Noise Generator
+            if has_noise {
+                s.rng_seed = lcg_next(s.rng_seed)
+                let white = (((s.rng_seed >> 8u32) & 0xFFFFu32).to_f32() / 32767.5) - 1.0
+                let nc = std.f32.clamp(params.noise_color, 0.0, 1.0)
+                let n_sig: f32 = 0.0
+                if nc < 0.5 {
+                    let cut = 260.0 + (nc * 2.0) * 11000.0
+                    let lc = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * cut / sr), 0.01, 0.88)
+                    s.voices[vi].noise_lp = flush_denorm(s.voices[vi].noise_lp + (white - s.voices[vi].noise_lp) * lc)
+                    n_sig = s.voices[vi].noise_lp
+                } else {
+                    // Blend White Noise -> 8-Bit NES Metallic Short-Mode LFSR Noise!
+                    let m_blend = (nc - 0.5) * 2.0
+                    let rate_hz = std.f32.clamp(s.voices[vi].f0 * 14.0, 1200.0, 18000.0)
+                    s.voices[vi].lfsr_acc += rate_hz * inv_sr
+                    while s.voices[vi].lfsr_acc >= 1.0 {
+                        s.voices[vi].lfsr_acc -= 1.0
+                        let rg = s.voices[vi].lfsr_reg
+                        let fb = (rg & 1u16) ^ ((rg >> 6u16) & 1u16)
+                        s.voices[vi].lfsr_reg = (rg >> 1u16) | (fb << 14u16)
+                    }
+                    let lfsr_v: f32 = if (s.voices[vi].lfsr_reg & 1u16) != 0u16 { 0.85 } else { -0.85 }
+                    n_sig = white * (1.0 - m_blend) + lfsr_v * m_blend
+                }
+                let ng = std.f32.clamp(params.noise_mix, 0.0, 1.0) * 0.65
+                v_l += n_sig * ng
+                v_r += n_sig * ng
             }
 
             // True Stereo 4-Operator YM2612 / DX7 FM Core routed BEFORE the ZDF SVF + key-scaled anti-aliasing!
@@ -978,7 +1176,6 @@ pub fn RequiemSynth.render_block(
                 s.voices[vi].fm_op1_l = op1_l; s.voices[vi].fm_op1_r = op1_r
                 s.voices[vi].fm_op2_ph = op2; s.voices[vi].fm_op3_ph = op3; s.voices[vi].fm_op4_ph = op4
 
-                // Anti-aliasing key-scaling: smoothly tames FM modulation depth on high notes (>400 Hz) so ZERO aliasing spikes occur!
                 let key_aa = std.f32.clamp(1.0 - ((f_hz.to_f32() - 380.0) / 3400.0), 0.24, 1.0)
                 let fb_off = (s.voices[vi].fm_op4_prev * 85000000.0 * key_aa).to_i32().to_u32()
                 let v_op4 = fast_sin_u32(wrap_add_u32(op4, fb_off), s.lut.view_of())
@@ -996,42 +1193,76 @@ pub fn RequiemSynth.render_block(
                 v_r += fast_sin_u32(wrap_add_u32(op1_r, pm_r), s.lut.view_of()) * fm_w
             }
 
-            // Per-voice Cytomic Zero-Delay Feedback (ZDF) Analog Lowpass Filter (algebraically exact v2 = ic2 + g*v1 + smooth g!)
+            // Carrier x Sideband Ring Modulator (Sci-Fi Dalek / Cyber-Demon Metallic Clang!)
+            if has_ring {
+                let r_hz = std.f64.clamp(s.voices[vi].f0.to_f64() * std.f32.clamp(params.ring_ratio, 0.25, 8.0).to_f64(), 10.0, sr.to_f64() * 0.44)
+                let rph = wrap_add_u32(s.voices[vi].ring_ph, (r_hz * hz_to_u32).to_u32())
+                s.voices[vi].ring_ph = rph
+                let rm = fast_sin_u32(rph, s.lut.view_of())
+                let rx = std.f32.clamp(params.ring_mix, 0.0, 1.0)
+                v_l = v_l * (1.0 - rx * 0.72) + (v_l * rm * 1.45) * rx
+                v_r = v_r * (1.0 - rx * 0.72) + (v_r * rm * 1.45) * rx
+            }
+
+            // Per-voice 5-Mode Cytomic ZDF Analog SVF + Soviet Polivoks Acid Growl Filter!
             s.voices[vi].svf_g_cur += (s.voices[vi].svf_g_tgt - s.voices[vi].svf_g_cur) * 0.08
             let g = s.voices[vi].svf_g_cur
             let k_s = s.voices[vi].svf_k
             let a1 = 1.0 / (1.0 + g * (g + k_s))
             let a2 = g * a1
-            // Left SVF
+            let is_poli = fmode == 4u8
+            // Left SVF (Polivoks strictly passive slope=0.980<1.0 + exact tanh(0.12)=0.1194273 zero-DC!)
             let v3_l = v_l - s.voices[vi].svf_ic2_l
-            let v1_l = std.f32.tanh((a1 * s.voices[vi].svf_ic1_l + a2 * v3_l) * 0.85) * 1.176
+            let raw1_l = a1 * s.voices[vi].svf_ic1_l + a2 * v3_l
+            let v1_l = if is_poli {
+                (std.f32.tanh(raw1_l * 1.42 + 0.12) - 0.1194273) * 0.70
+            } else {
+                std.f32.tanh(raw1_l * 0.85) * 1.176
+            }
             let v2_l = s.voices[vi].svf_ic2_l + g * v1_l
             s.voices[vi].svf_ic1_l = flush_denorm(2.0 * v1_l - s.voices[vi].svf_ic1_l)
             s.voices[vi].svf_ic2_l = flush_denorm(2.0 * v2_l - s.voices[vi].svf_ic2_l)
             // Right SVF
             let v3_r = v_r - s.voices[vi].svf_ic2_r
-            let v1_r = std.f32.tanh((a1 * s.voices[vi].svf_ic1_r + a2 * v3_r) * 0.85) * 1.176
+            let raw1_r = a1 * s.voices[vi].svf_ic1_r + a2 * v3_r
+            let v1_r = if is_poli {
+                (std.f32.tanh(raw1_r * 1.42 + 0.12) - 0.1194273) * 0.70
+            } else {
+                std.f32.tanh(raw1_r * 0.85) * 1.176
+            }
             let v2_r = s.voices[vi].svf_ic2_r + g * v1_r
             s.voices[vi].svf_ic1_r = flush_denorm(2.0 * v1_r - s.voices[vi].svf_ic1_r)
             s.voices[vi].svf_ic2_r = flush_denorm(2.0 * v2_r - s.voices[vi].svf_ic2_r)
 
-            sum_l += v2_l * vg * s.voices[vi].note_pan_l
-            sum_r += v2_r * vg * s.voices[vi].note_pan_r
+            let fout_l: f32 = match fmode {
+                1u8 => v1_l * 1.25
+                2u8 => v_l - k_s * v1_l - v2_l
+                3u8 => v_l - k_s * v1_l
+                _ => v2_l
+            }
+            let fout_r: f32 = match fmode {
+                1u8 => v1_r * 1.25
+                2u8 => v_r - k_s * v1_r - v2_r
+                3u8 => v_r - k_s * v1_r
+                _ => v2_r
+            }
+
+            sum_l += fout_l * vg * s.voices[vi].note_pan_l
+            sum_r += fout_r * vg * s.voices[vi].note_pan_r
         }
 
-        // Warm analog saturation stage
-        if drive > 0.005 {
-            sum_l = std.f32.tanh(sum_l * drive_gain) * drive_norm
-            sum_r = std.f32.tanh(sum_r * drive_gain) * drive_norm
-        }
-
-        let ch = s.chorus.process(sum_l, sum_r, params.chorus_mix, sr)
-        let rv = s.reverb.process(ch.0, ch.1, params.reverb_mix, sr)
+        // Argent Pre-Space Chain: Formant Bank -> OC-2 Sub-Fuzz -> DOOM Feedback + 8-Mode 2x Dist/Wavefold
+        // -> Hilbert Frequency Shifter -> Tuned Metallic Comb -> Bit-Crusher -> 3-Band OTT Smash!
+        let afx = s.argent_fx.process_pre_space(sum_l, sum_r, params, lfo1_val, lfo2_val)
+        let ch = s.chorus.process(afx.0, afx.1, params.chorus_mix, sr)
+        let dl = s.argent_fx.process_delay(ch.0, ch.1, params)
+        let rv = s.reverb.process(dl.0, dl.1, params.reverb_mix, params.reverb_size, params.shimmer_amt, params.reverb_freeze, sr)
+        let tn = s.argent_fx.process_post_tone(rv.0, rv.1, params, lfo2_val)
 
         // Post-reverb True Cascaded 2-Pole (12 dB/oct, (1-LP)^2) 190 Hz Side-Channel Mono-Bass Lock:
         // Attenuates <200 Hz side energy cleanly by -12..-24 dB (> +0.96 bass corr) while >280 Hz blooms wide!
-        let rv_mid = (rv.0 + rv.1) * 0.5
-        let rv_side = (rv.0 - rv.1) * 0.5
+        let rv_mid = (tn.0 + tn.1) * 0.5
+        let rv_side = (tn.0 - tn.1) * 0.5
         s.mb_lo_l = flush_denorm(s.mb_lo_l + (rv_side - s.mb_lo_l) * mb_c)
         let rv_side_h1 = rv_side - s.mb_lo_l
         s.mb_lo_r = flush_denorm(s.mb_lo_r + (rv_side_h1 - s.mb_lo_r) * mb_c)

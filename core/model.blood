@@ -631,6 +631,202 @@ pub struct SynthParams {
     pub reverb_mix: f32 = 0.16
     pub fm_amount: f32 = 0.0
     pub fm_ratio: f32 = 2.0
+    // --- ARGENT & HYPER-SYNTH ENGINE EXTENSIONS (100% backward-compatible neutral defaults!) ---
+    // Sub-Bass Sculptor, Hard-Sync, Noise, Ring Mod, Pitch-Drop Envelope, Mono/Glide
+    pub sub_level: f32 = 0.0
+    pub sub_oct2: bool = false
+    pub sub_shape: f32 = 0.0
+    pub sync_ratio: f32 = 1.0
+    pub sync_env: f32 = 0.0
+    pub noise_mix: f32 = 0.0
+    pub noise_color: f32 = 0.5
+    pub ring_mix: f32 = 0.0
+    pub ring_ratio: f32 = 2.0
+    pub pitch_env_st: f32 = 0.0
+    pub pitch_env_decay: f32 = 0.06
+    pub mono_mode: bool = false
+    pub glide_secs: f32 = 0.0
+    // Multi-Mode ZDF/Polivoks Filter & Morphing 3-Band Vowel Formant Bank
+    pub filter_mode: u8 = 0u8
+    pub formant_mix: f32 = 0.0
+    pub formant_vowel: f32 = 0.0
+    pub formant_shift: f32 = 0.0
+    // Dual Multi-Wave LFO Modulation Matrix (LFO1 & LFO2)
+    pub lfo1_rate: f32 = 2.5
+    pub lfo1_shape: u8 = 0u8
+    pub lfo1_to_cutoff: f32 = 0.0
+    pub lfo1_to_pitch: f32 = 0.0
+    pub lfo1_to_formant: f32 = 0.0
+    pub lfo2_rate: f32 = 0.8
+    pub lfo2_shape: u8 = 0u8
+    pub lfo2_to_fm: f32 = 0.0
+    pub lfo2_to_fold: f32 = 0.0
+    pub lfo2_to_pan: f32 = 0.0
+    // Mick Gordon Argent FX Chain: 8-Mode Distortion, Serge Wavefolder, OC-2 Sub-Fuzz, DOOM Feedback Matrix
+    pub dist_mode: u8 = 0u8
+    pub wavefold: f32 = 0.0
+    pub sub_oct_fuzz: f32 = 0.0
+    pub doom_feedback: f32 = 0.0
+    pub doom_fb_freq: f32 = 620.0
+    pub doom_fb_chaos: f32 = 0.0
+    // Hilbert SSB Frequency Shifter, Tuned Metallic Comb Resonator, Industrial Bit-Crusher
+    pub freq_shift_hz: f32 = 0.0
+    pub freq_shift_mix: f32 = 0.0
+    pub comb_mix: f32 = 0.0
+    pub comb_freq: f32 = 220.0
+    pub comb_fb: f32 = 0.65
+    pub crush_mix: f32 = 0.0
+    pub crush_bits: f32 = 8.0
+    pub crush_rate: f32 = 4.0
+    // Stereo Tape Ping-Pong Delay, Extended Cathedral Shimmer & Freeze, 3-Band OTT Smash, Tone EQ & Width
+    pub delay_mix: f32 = 0.0
+    pub delay_time: f32 = 0.28
+    pub delay_fb: f32 = 0.42
+    pub delay_wobble: f32 = 0.15
+    pub reverb_size: f32 = 0.72
+    pub shimmer_amt: f32 = 0.35
+    pub reverb_freeze: bool = false
+    pub ott_mix: f32 = 0.0
+    pub eq_low_db: f32 = 0.0
+    pub eq_mid_db: f32 = 0.0
+    pub eq_high_db: f32 = 0.0
+    pub stereo_width: f32 = 1.0
+}
+
+pub fn synth_filter_mode_label(m: u8) -> str {
+    match m % 5u8 {
+        0u8 => "LP24 Warm"
+        1u8 => "BP12 Scream"
+        2u8 => "HP12 Razor"
+        3u8 => "Notch Phase"
+        _ => "Polivoks Acid"
+    }
+}
+
+pub fn synth_dist_mode_label(m: u8) -> str {
+    match m % 8u8 {
+        0u8 => "Warm Tape"
+        1u8 => "Asym Tube"
+        2u8 => "HM-2 Chainsaw"
+        3u8 => "Serge Fold"
+        4u8 => "Rectifier Oct"
+        5u8 => "Atari Fuzz"
+        6u8 => "Polivoks OD"
+        _ => "Argent Djent"
+    }
+}
+
+pub fn synth_lfo_shape_label(s: u8) -> str {
+    match s % 5u8 {
+        0u8 => "Sine"
+        1u8 => "Tri"
+        2u8 => "SawDn"
+        3u8 => "Square"
+        _ => "S&H Chaos"
+    }
+}
+
+pub fn synth_vowel_label(v: f32) -> str {
+    if v < 0.5 { "A (Ah)" }
+    else if v < 1.5 { "E (Eh)" }
+    else if v < 2.5 { "I (Ee)" }
+    else if v < 3.5 { "O (Oh)" }
+    else { "U (Oo)" }
+}
+
+priv fn argent_rng_step(st: u32) -> (u32, f32) {
+    let s = st.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+    let f = ((s >> 8u32) & 0xFFFFu32).to_f32() / 65535.0
+    (s, f)
+}
+
+/// Generate a wild, musical Mick-Gordon-style Argent / Industrial / Sci-Fi patch from a seed!
+pub fn SynthParams.randomize_argent(seed_in: u32) -> SynthParams {
+    let r = if seed_in == 0u32 { 0xA46E4701u32 } else { seed_in }
+    let a = argent_rng_step(r); r = a.0; let r_tm = a.1
+    let a = argent_rng_step(r); r = a.0; let r_eo = a.1
+    let a = argent_rng_step(r); r = a.0; let r_fm = a.1
+    let a = argent_rng_step(r); r = a.0; let r_dm = a.1
+    let a = argent_rng_step(r); r = a.0; let r_fl = a.1
+    let a = argent_rng_step(r); r = a.0; let r_fb = a.1
+    let a = argent_rng_step(r); r = a.0; let r_wf = a.1
+    let a = argent_rng_step(r); r = a.0; let r_sf = a.1
+    let a = argent_rng_step(r); r = a.0; let r_cb = a.1
+    let a = argent_rng_step(r); r = a.0; let r_vw = a.1
+    let a = argent_rng_step(r); r = a.0; let r_rg = a.1
+    let a = argent_rng_step(r); r = a.0; let r_l1 = a.1
+    let a = argent_rng_step(r); r = a.0; let r_sy = a.1
+    let a = argent_rng_step(r); r = a.0; let r_ot = a.1
+
+    SynthParams {
+        preset_name: "Argent Chaos #${(seed_in % 999u32) + 1u32}",
+        timbre_morph: r_tm * 0.85,
+        even_odd: r_eo * 1.4 - 0.7,
+        harmonic_slope: 0.72 + r_tm * 0.45,
+        prism: if r_rg > 0.65 { (r_rg - 0.65) * 0.6 } else { 0.0 },
+        harmonizer: 0.12 + r_fm * 0.30,
+        pluck: if r_l1 > 0.7 { 0.35 } else { 0.05 },
+        filter_cutoff: 650.0 + r_fl * 3600.0,
+        filter_resonance: 0.25 + r_fb * 0.50,
+        filter_env_amt: 1.4 + r_sy * 2.4,
+        filter_decay: 0.16 + r_l1 * 0.45,
+        filter_mode: if r_fl > 0.55 { 4u8 } else if r_fl > 0.30 { 0u8 } else { 1u8 },
+        unison_voices: (2u64 + (r_tm * 4.0).to_u64()).to_u8(),
+        unison_detune: 10.0 + r_eo * 18.0,
+        unison_pan: 0.68,
+        attack: 0.003 + r_vw * 0.025,
+        decay: 0.24,
+        sustain: 0.88,
+        release: 0.18 + r_cb * 0.28,
+        drive: 0.48 + r_dm * 0.46,
+        chorus_mix: 0.10 + r_eo * 0.22,
+        reverb_mix: 0.14 + r_cb * 0.24,
+        fm_amount: if r_fm > 0.35 { r_fm * 0.72 } else { 0.0 },
+        fm_ratio: 1.0 + (r_fm * 4.0).to_u64().to_f32() * 0.5,
+        sub_level: 0.35 + r_sf * 0.45,
+        sub_oct2: r_sf > 0.62,
+        sub_shape: r_wf * 0.8,
+        sync_ratio: if r_sy > 0.45 { 1.8 + r_sy * 3.8 } else { 1.0 },
+        sync_env: if r_sy > 0.45 { 0.45 + r_sy * 0.45 } else { 0.0 },
+        noise_mix: if r_fb > 0.5 { 0.12 + r_fb * 0.20 } else { 0.0 },
+        noise_color: r_dm,
+        ring_mix: if r_rg > 0.58 { (r_rg - 0.50) * 0.75 } else { 0.0 },
+        ring_ratio: 1.5 + r_rg * 3.5,
+        pitch_env_st: if r_l1 > 0.68 { -12.0 } else { 0.0 },
+        pitch_env_decay: 0.035,
+        formant_mix: if r_vw > 0.52 { 0.40 + (r_vw - 0.52) * 0.8 } else { 0.0 },
+        formant_vowel: r_vw * 4.0,
+        lfo1_rate: 1.2 + r_l1 * 7.5,
+        lfo1_shape: (r_l1 * 5.0).to_u64().to_u8() % 5u8,
+        lfo1_to_cutoff: if r_l1 > 0.45 { 0.8 + r_l1 * 1.4 } else { 0.0 },
+        lfo1_to_formant: if r_vw > 0.52 { 0.45 } else { 0.0 },
+        lfo2_rate: 0.5 + r_wf * 4.0,
+        lfo2_to_fold: if r_wf > 0.45 { 0.40 } else { 0.0 },
+        dist_mode: (2u64 + (r_dm * 6.0).to_u64()).to_u8() % 8u8,
+        wavefold: if r_wf > 0.40 { 0.25 + r_wf * 0.55 } else { 0.0 },
+        sub_oct_fuzz: if r_sf > 0.42 { 0.30 + r_sf * 0.45 } else { 0.0 },
+        doom_feedback: if r_fb > 0.38 { 0.28 + r_fb * 0.48 } else { 0.0 },
+        doom_fb_freq: 280.0 + r_fl * 1400.0,
+        doom_fb_chaos: r_fb * 0.55,
+        freq_shift_hz: if r_rg > 0.72 { (r_rg - 0.72) * 320.0 } else { 0.0 },
+        freq_shift_mix: if r_rg > 0.72 { 0.35 } else { 0.0 },
+        comb_mix: if r_cb > 0.58 { 0.30 + (r_cb - 0.58) * 0.7 } else { 0.0 },
+        comb_freq: 110.0 + r_cb * 420.0,
+        comb_fb: 0.62,
+        crush_mix: if r_dm > 0.78 { 0.42 } else { 0.0 },
+        crush_bits: 5.5,
+        crush_rate: 5.0,
+        delay_mix: if r_cb > 0.45 { 0.18 } else { 0.0 },
+        delay_time: 0.22 + r_l1 * 0.18,
+        delay_fb: 0.38,
+        reverb_size: 0.74,
+        shimmer_amt: 0.20,
+        ott_mix: 0.35 + r_ot * 0.45,
+        eq_low_db: 1.5,
+        eq_mid_db: 1.8,
+        eq_high_db: 1.2,
+        stereo_width: 1.15,
+    }
 }
 
 pub fn SynthParams.preset_cyber_lead() -> SynthParams {
@@ -1210,6 +1406,576 @@ pub fn SynthParams.preset_sovereign_16bit_lead() -> SynthParams {
     }
 }
 
+// ============================================================================
+// MICK GORDON / DOOM ETERNAL ARGENT METAL & EXPERIMENTAL SOUND-DESIGN PRESETS
+// ============================================================================
+
+/// Mick Gordon DOOM Eternal signature: Polivoks acid filter + HM-2 Chainsaw + OC-2 Sub-Octave Fuzz + Argent Feedback Matrix + OTT!
+pub fn SynthParams.preset_bfg_chainsaw() -> SynthParams {
+    SynthParams {
+        preset_name: "BFG Chainsaw Bass",
+        timbre_morph: 0.12,
+        even_odd: -0.32,
+        harmonic_slope: 0.74,
+        harmonizer: 0.16,
+        filter_cutoff: 1150.0,
+        filter_resonance: 0.58,
+        filter_env_amt: 2.40,
+        filter_decay: 0.22,
+        filter_mode: 4u8, // Soviet Polivoks Acid!
+        unison_voices: 3u8,
+        unison_detune: 14.0,
+        unison_pan: 0.55,
+        attack: 0.003,
+        decay: 0.20,
+        sustain: 0.92,
+        release: 0.12,
+        drive: 0.88,
+        chorus_mix: 0.08,
+        reverb_mix: 0.10,
+        sub_level: 0.68,
+        sub_oct2: false,
+        sub_shape: 0.72,
+        sync_ratio: 2.6,
+        sync_env: 0.38,
+        noise_mix: 0.12,
+        noise_color: 0.22,
+        dist_mode: 2u8, // HM-2 Chainsaw Grind!
+        wavefold: 0.22,
+        sub_oct_fuzz: 0.62,
+        doom_feedback: 0.58,
+        doom_fb_freq: 780.0,
+        doom_fb_chaos: 0.36,
+        ott_mix: 0.68,
+        eq_low_db: 2.2,
+        eq_mid_db: 1.2,
+        eq_high_db: 2.0,
+        stereo_width: 1.12,
+    }
+}
+
+/// Downtuned 9-String Argent Metal Synth-Chug: Hard-Sync bite + Argent Djent distortion + metallic comb punch + OTT!
+pub fn SynthParams.preset_argent_djent() -> SynthParams {
+    SynthParams {
+        preset_name: "Argent 9-String Djent",
+        timbre_morph: 0.18,
+        even_odd: -0.22,
+        harmonic_slope: 0.78,
+        pluck: 0.32,
+        filter_cutoff: 2400.0,
+        filter_resonance: 0.36,
+        filter_env_amt: 2.10,
+        filter_decay: 0.14,
+        filter_mode: 0u8,
+        unison_voices: 4u8,
+        unison_detune: 16.0,
+        unison_pan: 0.78,
+        attack: 0.002,
+        decay: 0.18,
+        sustain: 0.76,
+        release: 0.065,
+        drive: 0.92,
+        chorus_mix: 0.06,
+        reverb_mix: 0.08,
+        sub_level: 0.45,
+        sub_shape: 0.40,
+        sync_ratio: 3.4,
+        sync_env: 0.55,
+        noise_mix: 0.14,
+        noise_color: 0.65,
+        pitch_env_st: 5.0,
+        pitch_env_decay: 0.016,
+        dist_mode: 7u8, // Argent 9-String Djent!
+        sub_oct_fuzz: 0.28,
+        doom_feedback: 0.32,
+        doom_fb_freq: 1350.0,
+        doom_fb_chaos: 0.18,
+        comb_mix: 0.20,
+        comb_freq: 310.0,
+        comb_fb: 0.52,
+        ott_mix: 0.72,
+        eq_low_db: 1.2,
+        eq_mid_db: 1.5,
+        eq_high_db: 2.4,
+        stereo_width: 1.24,
+    }
+}
+
+/// Screaming Soviet Polivoks Cyber-Demon: Resonant acid filter + LFO-morphed Vowel Formant throat + Ring Mod!
+pub fn SynthParams.preset_polivoks_demon() -> SynthParams {
+    SynthParams {
+        preset_name: "Polivoks Cyber-Demon",
+        timbre_morph: 0.25,
+        even_odd: -0.40,
+        harmonic_slope: 0.76,
+        filter_cutoff: 880.0,
+        filter_resonance: 0.74,
+        filter_env_amt: 2.60,
+        filter_decay: 0.42,
+        filter_mode: 4u8, // Polivoks Acid!
+        unison_voices: 3u8,
+        unison_detune: 19.0,
+        unison_pan: 0.65,
+        attack: 0.008,
+        decay: 0.32,
+        sustain: 0.90,
+        release: 0.22,
+        drive: 0.80,
+        reverb_mix: 0.22,
+        sub_level: 0.52,
+        sub_shape: 0.55,
+        ring_mix: 0.28,
+        ring_ratio: 1.5,
+        formant_mix: 0.68,
+        formant_vowel: 0.4,
+        formant_shift: -0.18,
+        lfo1_rate: 3.2,
+        lfo1_shape: 1u8, // Tri
+        lfo1_to_cutoff: 1.4,
+        lfo1_to_formant: 0.65,
+        dist_mode: 6u8, // Polivoks OD!
+        doom_feedback: 0.48,
+        doom_fb_freq: 520.0,
+        doom_fb_chaos: 0.45,
+        ott_mix: 0.55,
+        eq_mid_db: 2.2,
+    }
+}
+
+/// EarthQuaker Data Corrupter inspired glitch lead: Sub-Octave Fuzz + S&H Chaos LFO + Ring Mod + Bit-Crush + Ping-Pong!
+pub fn SynthParams.preset_data_corrupter() -> SynthParams {
+    SynthParams {
+        preset_name: "Data Corrupter Glitch",
+        timbre_morph: 0.75,
+        even_odd: -0.45,
+        harmonic_slope: 0.80,
+        filter_cutoff: 3800.0,
+        filter_resonance: 0.48,
+        filter_env_amt: 1.80,
+        filter_decay: 0.20,
+        unison_voices: 2u8,
+        unison_detune: 9.0,
+        unison_pan: 0.60,
+        attack: 0.002,
+        decay: 0.18,
+        sustain: 0.85,
+        release: 0.14,
+        drive: 0.72,
+        reverb_mix: 0.18,
+        fm_amount: 0.42,
+        fm_ratio: 3.0,
+        ring_mix: 0.36,
+        ring_ratio: 2.5,
+        lfo1_rate: 11.5,
+        lfo1_shape: 4u8, // Sample & Hold Chaos!
+        lfo1_to_cutoff: 1.6,
+        lfo1_to_pitch: 0.35,
+        dist_mode: 5u8, // Atari Fuzz!
+        sub_oct_fuzz: 0.78,
+        crush_mix: 0.55,
+        crush_bits: 5.5,
+        crush_rate: 5.5,
+        delay_mix: 0.28,
+        delay_time: 0.18,
+        delay_fb: 0.48,
+        ott_mix: 0.52,
+    }
+}
+
+/// Sci-Fi Horror Boss Siren: True Hilbert SSB Frequency Shifter + Metallic Comb Resonator + Shimmering Cathedral!
+pub fn SynthParams.preset_bode_horror_siren() -> SynthParams {
+    SynthParams {
+        preset_name: "Bode Horror Siren",
+        timbre_morph: 0.30,
+        even_odd: 0.10,
+        harmonic_slope: 0.95,
+        prism: 0.18,
+        harmonizer: 0.35,
+        filter_cutoff: 3200.0,
+        filter_resonance: 0.42,
+        filter_env_amt: 1.40,
+        filter_decay: 0.80,
+        filter_mode: 1u8, // BP12 Scream!
+        unison_voices: 4u8,
+        unison_detune: 22.0,
+        unison_pan: 0.82,
+        attack: 0.14,
+        decay: 0.60,
+        sustain: 0.90,
+        release: 0.95,
+        drive: 0.45,
+        chorus_mix: 0.26,
+        reverb_mix: 0.54,
+        reverb_size: 0.92,
+        shimmer_amt: 0.68,
+        noise_mix: 0.16,
+        noise_color: 0.35,
+        ring_mix: 0.24,
+        ring_ratio: 1.414,
+        lfo2_rate: 0.45,
+        lfo2_to_pan: 0.65,
+        dist_mode: 1u8, // Asym Tube
+        freq_shift_hz: 68.0,
+        freq_shift_mix: 0.62,
+        comb_mix: 0.44,
+        comb_freq: 185.0,
+        comb_fb: 0.78,
+        delay_mix: 0.30,
+        delay_time: 0.36,
+        delay_fb: 0.52,
+        delay_wobble: 0.42,
+        stereo_width: 1.32,
+    }
+}
+
+/// West-Coast Serge / Buchla Metallic Wavefolder animated by LFO2 + Resonant Filter + Tape Wobble Delay!
+pub fn SynthParams.preset_serge_wavefolder() -> SynthParams {
+    SynthParams {
+        preset_name: "Serge Acid Wavefolder",
+        timbre_morph: 0.05,
+        even_odd: 0.45,
+        harmonic_slope: 1.55,
+        filter_cutoff: 2600.0,
+        filter_resonance: 0.40,
+        filter_env_amt: 2.20,
+        filter_decay: 0.32,
+        unison_voices: 3u8,
+        unison_detune: 11.0,
+        unison_pan: 0.66,
+        attack: 0.006,
+        decay: 0.35,
+        sustain: 0.75,
+        release: 0.28,
+        drive: 0.62,
+        chorus_mix: 0.22,
+        reverb_mix: 0.30,
+        sub_level: 0.35,
+        lfo2_rate: 1.8,
+        lfo2_shape: 0u8,
+        lfo2_to_fold: 0.72,
+        lfo2_to_fm: 0.25,
+        fm_amount: 0.28,
+        fm_ratio: 2.0,
+        dist_mode: 3u8, // Serge Wavefolder!
+        wavefold: 0.68,
+        delay_mix: 0.24,
+        delay_time: 0.26,
+        delay_fb: 0.44,
+        delay_wobble: 0.38,
+        ott_mix: 0.48,
+    }
+}
+
+/// Talking Cyber-Neuro Bass: 3-Band Vowel Formant Bank (`A -> E -> I -> O -> U`) + LFO Wobble + Sub + OTT!
+pub fn SynthParams.preset_neuro_talking_bass() -> SynthParams {
+    SynthParams {
+        preset_name: "Neuro Talking Bass",
+        timbre_morph: 0.15,
+        even_odd: -0.15,
+        harmonic_slope: 0.80,
+        filter_cutoff: 1600.0,
+        filter_resonance: 0.46,
+        filter_env_amt: 1.80,
+        filter_decay: 0.28,
+        unison_voices: 5u8,
+        unison_detune: 18.0,
+        unison_pan: 0.62,
+        attack: 0.005,
+        decay: 0.25,
+        sustain: 0.92,
+        release: 0.12,
+        drive: 0.66,
+        reverb_mix: 0.12,
+        sub_level: 0.64,
+        sub_shape: 0.18,
+        formant_mix: 0.86,
+        formant_vowel: 0.5,
+        formant_shift: 0.10,
+        lfo1_rate: 2.4,
+        lfo1_shape: 0u8,
+        lfo1_to_cutoff: 1.2,
+        lfo1_to_formant: 0.88,
+        dist_mode: 1u8, // Asym Tube
+        wavefold: 0.25,
+        ott_mix: 0.78,
+        eq_low_db: 2.5,
+        eq_high_db: 1.6,
+    }
+}
+
+/// Hydraulic Industrial Piston Slam: -24 st Pitch-Drop Envelope + Dark Noise + Rectifier Octave Fuzz + Comb!
+pub fn SynthParams.preset_industrial_piston() -> SynthParams {
+    SynthParams {
+        preset_name: "Industrial Piston Slam",
+        timbre_morph: 0.22,
+        even_odd: -0.35,
+        harmonic_slope: 0.76,
+        pluck: 0.40,
+        filter_cutoff: 1800.0,
+        filter_resonance: 0.52,
+        filter_env_amt: 3.20,
+        filter_decay: 0.16,
+        filter_mode: 4u8,
+        unison_voices: 3u8,
+        unison_detune: 15.0,
+        unison_pan: 0.58,
+        attack: 0.002,
+        decay: 0.30,
+        sustain: 0.35,
+        release: 0.22,
+        drive: 0.86,
+        reverb_mix: 0.24,
+        reverb_size: 0.84,
+        sub_level: 0.76,
+        sub_oct2: true,
+        sub_shape: 0.35,
+        noise_mix: 0.38,
+        noise_color: 0.18,
+        pitch_env_st: -22.0,
+        pitch_env_decay: 0.085,
+        dist_mode: 4u8, // Rectifier Octave Fuzz!
+        doom_feedback: 0.40,
+        doom_fb_freq: 420.0,
+        comb_mix: 0.34,
+        comb_freq: 145.0,
+        comb_fb: 0.68,
+        ott_mix: 0.65,
+        eq_low_db: 3.2,
+    }
+}
+
+/// Iconic Blade Runner / Vangelis CS-80 Brass-Lead: Expressive Mono Glide + Tape Wobble Delay + Cathedral Shimmer!
+pub fn SynthParams.preset_vangelis_cs80() -> SynthParams {
+    SynthParams {
+        preset_name: "Vangelis CS-80 Brass",
+        timbre_morph: 0.12,
+        even_odd: 0.20,
+        harmonic_slope: 0.94,
+        harmonizer: 0.24,
+        filter_cutoff: 1450.0,
+        filter_resonance: 0.32,
+        filter_env_amt: 2.50,
+        filter_decay: 0.85,
+        unison_voices: 5u8,
+        unison_detune: 16.5,
+        unison_pan: 0.74,
+        attack: 0.085,
+        decay: 0.70,
+        sustain: 0.86,
+        release: 0.85,
+        drive: 0.18,
+        chorus_mix: 0.34,
+        reverb_mix: 0.52,
+        reverb_size: 0.90,
+        shimmer_amt: 0.42,
+        glide_secs: 0.11,
+        lfo1_rate: 4.8,
+        lfo1_to_pitch: 0.14,
+        delay_mix: 0.26,
+        delay_time: 0.38,
+        delay_fb: 0.45,
+        delay_wobble: 0.35,
+        eq_high_db: 1.8,
+        stereo_width: 1.22,
+    }
+}
+
+/// Massive 7-Voice Hyper-Saw Trance / VGM Finale Lead with OTT Smash & Ping-Pong Delay!
+pub fn SynthParams.preset_hypersaw_anthem() -> SynthParams {
+    SynthParams {
+        preset_name: "Hyper-Saw Anthem",
+        timbre_morph: 0.04,
+        even_odd: 0.08,
+        harmonic_slope: 0.84,
+        harmonizer: 0.36,
+        filter_cutoff: 5400.0,
+        filter_resonance: 0.18,
+        filter_env_amt: 1.60,
+        filter_decay: 0.30,
+        unison_voices: 7u8,
+        unison_detune: 24.0,
+        unison_pan: 0.80,
+        attack: 0.005,
+        decay: 0.28,
+        sustain: 0.88,
+        release: 0.32,
+        drive: 0.24,
+        chorus_mix: 0.36,
+        reverb_mix: 0.34,
+        reverb_size: 0.82,
+        shimmer_amt: 0.38,
+        sub_level: 0.32,
+        delay_mix: 0.24,
+        delay_time: 0.24,
+        delay_fb: 0.38,
+        ott_mix: 0.62,
+        eq_high_db: 2.5,
+        stereo_width: 1.28,
+    }
+}
+
+/// Cyberpunk 2077 Acid 303: Mono Legato + Slide Glide + Polivoks Squelch + Saw-Down LFO + Overdrive!
+pub fn SynthParams.preset_cyberpunk_acid303() -> SynthParams {
+    SynthParams {
+        preset_name: "Cyberpunk Acid 303",
+        timbre_morph: 0.32,
+        even_odd: -0.25,
+        harmonic_slope: 0.82,
+        filter_cutoff: 520.0,
+        filter_resonance: 0.78,
+        filter_env_amt: 3.40,
+        filter_decay: 0.18,
+        filter_mode: 4u8, // Polivoks Acid!
+        unison_voices: 1u8,
+        unison_detune: 0.0,
+        unison_pan: 0.0,
+        attack: 0.002,
+        decay: 0.18,
+        sustain: 0.45,
+        release: 0.08,
+        drive: 0.72,
+        reverb_mix: 0.14,
+        mono_mode: true,
+        glide_secs: 0.075,
+        sub_level: 0.42,
+        sub_shape: 0.60,
+        lfo1_rate: 4.5,
+        lfo1_shape: 2u8, // SawDown
+        lfo1_to_cutoff: 0.95,
+        dist_mode: 6u8, // Polivoks OD
+        delay_mix: 0.22,
+        delay_time: 0.19,
+        delay_fb: 0.40,
+        ott_mix: 0.42,
+    }
+}
+
+/// Apocalyptic Boss Phase 3 Nuke: -2 Oct Seismic Sub + Hard-Sync Scream + Argent Feedback + Metallic Comb!
+pub fn SynthParams.preset_boss_phase3_nuke() -> SynthParams {
+    SynthParams {
+        preset_name: "Boss Phase 3 Nuke",
+        timbre_morph: 0.16,
+        even_odd: -0.28,
+        harmonic_slope: 0.75,
+        harmonizer: 0.30,
+        filter_cutoff: 1500.0,
+        filter_resonance: 0.56,
+        filter_env_amt: 2.80,
+        filter_decay: 0.50,
+        filter_mode: 4u8,
+        unison_voices: 5u8,
+        unison_detune: 21.0,
+        unison_pan: 0.76,
+        attack: 0.015,
+        decay: 0.45,
+        sustain: 0.95,
+        release: 0.65,
+        drive: 0.90,
+        chorus_mix: 0.20,
+        reverb_mix: 0.36,
+        reverb_size: 0.94,
+        shimmer_amt: 0.55,
+        sub_level: 0.80,
+        sub_oct2: true,
+        sub_shape: 0.50,
+        sync_ratio: 4.2,
+        sync_env: 0.72,
+        noise_mix: 0.18,
+        noise_color: 0.30,
+        dist_mode: 2u8, // HM-2 Chainsaw
+        wavefold: 0.36,
+        sub_oct_fuzz: 0.52,
+        doom_feedback: 0.64,
+        doom_fb_freq: 640.0,
+        doom_fb_chaos: 0.48,
+        comb_mix: 0.26,
+        comb_freq: 165.0,
+        comb_fb: 0.60,
+        ott_mix: 0.74,
+        eq_low_db: 2.8,
+        eq_mid_db: 2.0,
+        eq_high_db: 1.8,
+    }
+}
+
+/// Ethereal Frozen Astral Choir: Morphing Choir Vowels + 82% Shimmering Cathedral + Tape Wobble Delay!
+pub fn SynthParams.preset_astral_choir() -> SynthParams {
+    SynthParams {
+        preset_name: "Frozen Astral Choir",
+        timbre_morph: 0.40,
+        even_odd: 0.32,
+        harmonic_slope: 1.15,
+        harmonizer: 0.48,
+        filter_cutoff: 3600.0,
+        filter_resonance: 0.22,
+        filter_env_amt: 1.20,
+        filter_decay: 1.50,
+        unison_voices: 6u8,
+        unison_detune: 17.0,
+        unison_pan: 0.76,
+        attack: 0.34,
+        decay: 0.90,
+        sustain: 0.92,
+        release: 1.45,
+        drive: 0.06,
+        chorus_mix: 0.40,
+        reverb_mix: 0.62,
+        reverb_size: 0.96,
+        shimmer_amt: 0.82,
+        formant_mix: 0.72,
+        formant_vowel: 0.2,
+        lfo1_rate: 0.22,
+        lfo1_shape: 0u8,
+        lfo1_to_formant: 0.55,
+        delay_mix: 0.24,
+        delay_time: 0.42,
+        delay_fb: 0.48,
+        delay_wobble: 0.30,
+        eq_high_db: 2.2,
+        stereo_width: 1.25,
+    }
+}
+
+/// 8-Bit Ring-Mod Arcade Boss: NES Metallic LFSR Noise + Ring Mod + Bit-Crusher + Fast S&H Shimmer!
+pub fn SynthParams.preset_8bit_ring_boss() -> SynthParams {
+    SynthParams {
+        preset_name: "8-Bit Ring-Mod Boss",
+        timbre_morph: 0.86,
+        even_odd: -0.52,
+        harmonic_slope: 0.78,
+        filter_cutoff: 8500.0,
+        filter_resonance: 0.24,
+        filter_env_amt: 0.80,
+        filter_decay: 0.18,
+        unison_voices: 2u8,
+        unison_detune: 7.0,
+        unison_pan: 0.45,
+        attack: 0.002,
+        decay: 0.16,
+        sustain: 0.82,
+        release: 0.08,
+        drive: 0.55,
+        reverb_mix: 0.14,
+        fm_amount: 0.35,
+        fm_ratio: 4.0,
+        noise_mix: 0.16,
+        noise_color: 0.95, // Metallic 8-Bit LFSR!
+        ring_mix: 0.48,
+        ring_ratio: 3.0,
+        lfo1_rate: 14.0,
+        lfo1_shape: 3u8, // Square chip arp
+        lfo1_to_pitch: 0.20,
+        dist_mode: 5u8, // Atari Fuzz
+        crush_mix: 0.65,
+        crush_bits: 5.0,
+        crush_rate: 4.0,
+        delay_mix: 0.20,
+        delay_time: 0.16,
+        delay_fb: 0.36,
+        ott_mix: 0.45,
+    }
+}
+
 pub fn SynthParams.presets() -> Vec<SynthParams> {
     [
         SynthParams.preset_cyber_lead(),
@@ -1232,6 +1998,21 @@ pub fn SynthParams.presets() -> Vec<SynthParams> {
         SynthParams.preset_obsidian_brass(),
         SynthParams.preset_aether_harp(),
         SynthParams.preset_sovereign_16bit_lead(),
+        // Argent Metal & Experimental Sound-Design Suite (indices 20..33)
+        SynthParams.preset_bfg_chainsaw(),
+        SynthParams.preset_argent_djent(),
+        SynthParams.preset_polivoks_demon(),
+        SynthParams.preset_data_corrupter(),
+        SynthParams.preset_bode_horror_siren(),
+        SynthParams.preset_serge_wavefolder(),
+        SynthParams.preset_neuro_talking_bass(),
+        SynthParams.preset_industrial_piston(),
+        SynthParams.preset_vangelis_cs80(),
+        SynthParams.preset_hypersaw_anthem(),
+        SynthParams.preset_cyberpunk_acid303(),
+        SynthParams.preset_boss_phase3_nuke(),
+        SynthParams.preset_astral_choir(),
+        SynthParams.preset_8bit_ring_boss(),
     ]
 }
 
@@ -2257,6 +3038,85 @@ pub fn write_synth_json(mut w: std.json.Writer, s: SynthParams) {
         w.field_f32("fm_amount", s.fm_amount)
         w.field_f32("fm_ratio", s.fm_ratio)
     }
+    if s.sub_level > 0.001 {
+        w.field_f32("sub_level", s.sub_level)
+        if s.sub_oct2 { w.field_bool("sub_oct2", true) }
+        if s.sub_shape > 0.001 { w.field_f32("sub_shape", s.sub_shape) }
+    }
+    if s.sync_ratio > 1.01 || s.sync_env > 0.001 {
+        w.field_f32("sync_ratio", s.sync_ratio)
+        w.field_f32("sync_env", s.sync_env)
+    }
+    if s.noise_mix > 0.001 {
+        w.field_f32("noise_mix", s.noise_mix)
+        w.field_f32("noise_color", s.noise_color)
+    }
+    if s.ring_mix > 0.001 {
+        w.field_f32("ring_mix", s.ring_mix)
+        w.field_f32("ring_ratio", s.ring_ratio)
+    }
+    if std.f32.abs(s.pitch_env_st) > 0.05 {
+        w.field_f32("pitch_env_st", s.pitch_env_st)
+        w.field_f32("pitch_env_decay", s.pitch_env_decay)
+    }
+    if s.mono_mode { w.field_bool("mono_mode", true) }
+    if s.glide_secs > 0.001 { w.field_f32("glide_secs", s.glide_secs) }
+    if s.filter_mode > 0u8 { w.field_u64("filter_mode", s.filter_mode.to_u64()) }
+    if s.formant_mix > 0.001 {
+        w.field_f32("formant_mix", s.formant_mix)
+        w.field_f32("formant_vowel", s.formant_vowel)
+        w.field_f32("formant_shift", s.formant_shift)
+    }
+    if std.f32.abs(s.lfo1_to_cutoff) > 0.005 || s.lfo1_to_pitch > 0.005 || s.lfo1_to_formant > 0.005 {
+        w.field_f32("lfo1_rate", s.lfo1_rate)
+        w.field_u64("lfo1_shape", s.lfo1_shape.to_u64())
+        w.field_f32("lfo1_to_cutoff", s.lfo1_to_cutoff)
+        w.field_f32("lfo1_to_pitch", s.lfo1_to_pitch)
+        w.field_f32("lfo1_to_formant", s.lfo1_to_formant)
+    }
+    if s.lfo2_to_fm > 0.005 || s.lfo2_to_fold > 0.005 || s.lfo2_to_pan > 0.005 {
+        w.field_f32("lfo2_rate", s.lfo2_rate)
+        w.field_u64("lfo2_shape", s.lfo2_shape.to_u64())
+        w.field_f32("lfo2_to_fm", s.lfo2_to_fm)
+        w.field_f32("lfo2_to_fold", s.lfo2_to_fold)
+        w.field_f32("lfo2_to_pan", s.lfo2_to_pan)
+    }
+    if s.dist_mode > 0u8 { w.field_u64("dist_mode", s.dist_mode.to_u64()) }
+    if s.wavefold > 0.001 { w.field_f32("wavefold", s.wavefold) }
+    if s.sub_oct_fuzz > 0.001 { w.field_f32("sub_oct_fuzz", s.sub_oct_fuzz) }
+    if s.doom_feedback > 0.001 {
+        w.field_f32("doom_feedback", s.doom_feedback)
+        w.field_f32("doom_fb_freq", s.doom_fb_freq)
+        w.field_f32("doom_fb_chaos", s.doom_fb_chaos)
+    }
+    if s.freq_shift_mix > 0.001 {
+        w.field_f32("freq_shift_hz", s.freq_shift_hz)
+        w.field_f32("freq_shift_mix", s.freq_shift_mix)
+    }
+    if s.comb_mix > 0.001 {
+        w.field_f32("comb_mix", s.comb_mix)
+        w.field_f32("comb_freq", s.comb_freq)
+        w.field_f32("comb_fb", s.comb_fb)
+    }
+    if s.crush_mix > 0.001 {
+        w.field_f32("crush_mix", s.crush_mix)
+        w.field_f32("crush_bits", s.crush_bits)
+        w.field_f32("crush_rate", s.crush_rate)
+    }
+    if s.delay_mix > 0.001 {
+        w.field_f32("delay_mix", s.delay_mix)
+        w.field_f32("delay_time", s.delay_time)
+        w.field_f32("delay_fb", s.delay_fb)
+        w.field_f32("delay_wobble", s.delay_wobble)
+    }
+    if std.f32.abs(s.reverb_size - 0.72) > 0.01 { w.field_f32("reverb_size", s.reverb_size) }
+    if std.f32.abs(s.shimmer_amt - 0.35) > 0.01 { w.field_f32("shimmer_amt", s.shimmer_amt) }
+    if s.reverb_freeze { w.field_bool("reverb_freeze", true) }
+    if s.ott_mix > 0.001 { w.field_f32("ott_mix", s.ott_mix) }
+    if std.f32.abs(s.eq_low_db) > 0.05 { w.field_f32("eq_low_db", s.eq_low_db) }
+    if std.f32.abs(s.eq_mid_db) > 0.05 { w.field_f32("eq_mid_db", s.eq_mid_db) }
+    if std.f32.abs(s.eq_high_db) > 0.05 { w.field_f32("eq_high_db", s.eq_high_db) }
+    if std.f32.abs(s.stereo_width - 1.0) > 0.01 { w.field_f32("stereo_width", s.stereo_width) }
     w.end_object()
 }
 
@@ -2587,6 +3447,59 @@ pub fn decode_synth_value(v: std.json.Value) -> SynthParams {
         reverb_mix: j_f32(v, "reverb_mix", 0.08),
         fm_amount: j_f32(v, "fm_amount", 0.0),
         fm_ratio: j_f32(v, "fm_ratio", 2.0),
+        sub_level: j_f32(v, "sub_level", 0.0),
+        sub_oct2: j_bool(v, "sub_oct2", false),
+        sub_shape: j_f32(v, "sub_shape", 0.0),
+        sync_ratio: j_f32(v, "sync_ratio", 1.0),
+        sync_env: j_f32(v, "sync_env", 0.0),
+        noise_mix: j_f32(v, "noise_mix", 0.0),
+        noise_color: j_f32(v, "noise_color", 0.5),
+        ring_mix: j_f32(v, "ring_mix", 0.0),
+        ring_ratio: j_f32(v, "ring_ratio", 2.0),
+        pitch_env_st: j_f32(v, "pitch_env_st", 0.0),
+        pitch_env_decay: j_f32(v, "pitch_env_decay", 0.06),
+        mono_mode: j_bool(v, "mono_mode", false),
+        glide_secs: j_f32(v, "glide_secs", 0.0),
+        filter_mode: (j_u64(v, "filter_mode", 0u64) % 5u64).to_u8(),
+        formant_mix: j_f32(v, "formant_mix", 0.0),
+        formant_vowel: j_f32(v, "formant_vowel", 0.0),
+        formant_shift: j_f32(v, "formant_shift", 0.0),
+        lfo1_rate: j_f32(v, "lfo1_rate", 2.5),
+        lfo1_shape: (j_u64(v, "lfo1_shape", 0u64) % 5u64).to_u8(),
+        lfo1_to_cutoff: j_f32(v, "lfo1_to_cutoff", 0.0),
+        lfo1_to_pitch: j_f32(v, "lfo1_to_pitch", 0.0),
+        lfo1_to_formant: j_f32(v, "lfo1_to_formant", 0.0),
+        lfo2_rate: j_f32(v, "lfo2_rate", 0.8),
+        lfo2_shape: (j_u64(v, "lfo2_shape", 0u64) % 5u64).to_u8(),
+        lfo2_to_fm: j_f32(v, "lfo2_to_fm", 0.0),
+        lfo2_to_fold: j_f32(v, "lfo2_to_fold", 0.0),
+        lfo2_to_pan: j_f32(v, "lfo2_to_pan", 0.0),
+        dist_mode: (j_u64(v, "dist_mode", 0u64) % 8u64).to_u8(),
+        wavefold: j_f32(v, "wavefold", 0.0),
+        sub_oct_fuzz: j_f32(v, "sub_oct_fuzz", 0.0),
+        doom_feedback: j_f32(v, "doom_feedback", 0.0),
+        doom_fb_freq: j_f32(v, "doom_fb_freq", 620.0),
+        doom_fb_chaos: j_f32(v, "doom_fb_chaos", 0.0),
+        freq_shift_hz: j_f32(v, "freq_shift_hz", 0.0),
+        freq_shift_mix: j_f32(v, "freq_shift_mix", 0.0),
+        comb_mix: j_f32(v, "comb_mix", 0.0),
+        comb_freq: j_f32(v, "comb_freq", 220.0),
+        comb_fb: j_f32(v, "comb_fb", 0.65),
+        crush_mix: j_f32(v, "crush_mix", 0.0),
+        crush_bits: j_f32(v, "crush_bits", 8.0),
+        crush_rate: j_f32(v, "crush_rate", 4.0),
+        delay_mix: j_f32(v, "delay_mix", 0.0),
+        delay_time: j_f32(v, "delay_time", 0.28),
+        delay_fb: j_f32(v, "delay_fb", 0.42),
+        delay_wobble: j_f32(v, "delay_wobble", 0.15),
+        reverb_size: j_f32(v, "reverb_size", 0.72),
+        shimmer_amt: j_f32(v, "shimmer_amt", 0.35),
+        reverb_freeze: j_bool(v, "reverb_freeze", false),
+        ott_mix: j_f32(v, "ott_mix", 0.0),
+        eq_low_db: j_f32(v, "eq_low_db", 0.0),
+        eq_mid_db: j_f32(v, "eq_mid_db", 0.0),
+        eq_high_db: j_f32(v, "eq_high_db", 0.0),
+        stereo_width: j_f32(v, "stereo_width", 1.0),
     }
 }
 

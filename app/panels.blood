@@ -810,6 +810,28 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                         v.text("s_fm", "16-BIT GENESIS FM SYNTH", sec_st)
                         draw_param_row(mut v, "p_fma", "FM Depth", fmt_f2(params.fm_amount), params.fm_amount, c_crimson_hi(), .FmAmount)
                         draw_param_row(mut v, "p_fmr", "FM Ratio", fmt_f1(params.fm_ratio), (params.fm_ratio - 0.5) / 5.5, c_amber(), .FmRatio)
+
+                        v.text("s_arg", "ARGENT / DOOM FX QUICK MACROS", sec_st)
+                        v.row("arg_m1", ui.Box { gap: 4.0 }) { mut v =>
+                            draw_pill(mut v, "arg_fm", "Filt: ${requiem_core.synth_filter_mode_label(params.filter_mode)}", params.filter_mode > 0u8, c_emerald(), .ToggleSynth { which: .FilterModeCycle })
+                            draw_pill(mut v, "arg_dm", "Dist: ${requiem_core.synth_dist_mode_label(params.dist_mode)}", params.dist_mode > 0u8, c_crimson_hi(), .ToggleSynth { which: .DistModeCycle })
+                        }
+                        v.row("arg_m2", ui.Box { gap: 4.0 }) { mut v =>
+                            draw_pill(mut v, "arg_rnd", "CHAOS GEN", true, c_amber(), .ToggleSynth { which: .RandomizeArgent })
+                            draw_pill(mut v, "arg_frz", if params.reverb_freeze { "FREEZE: ON" } else { "Freeze" }, params.reverb_freeze, c_emerald(), .ToggleSynth { which: .ReverbFreeze })
+                        }
+                        draw_param_row(mut v, "p_sub", "Sub-Bass", fmt_f2(params.sub_level), params.sub_level, c_crimson_hi(), .SubLevel)
+                        draw_param_row(mut v, "p_syn", "Hard-Sync", fmt_f1(params.sync_ratio), (params.sync_ratio - 1.0) / 7.0, c_amber(), .SyncRatio)
+                        draw_param_row(mut v, "p_rng", "Ring Mod", fmt_f2(params.ring_mix), params.ring_mix, c_amber(), .RingMix)
+                        draw_param_row(mut v, "p_fmt", "Formant", requiem_core.synth_vowel_label(params.formant_vowel), params.formant_mix, c_emerald(), .FormantMix)
+                        draw_param_row(mut v, "p_wfl", "Wavefold", fmt_f2(params.wavefold), params.wavefold, c_crimson_hi(), .Wavefold)
+                        draw_param_row(mut v, "p_oc2", "OC-2 SubFuzz", fmt_f2(params.sub_oct_fuzz), params.sub_oct_fuzz, c_crimson_hi(), .SubOctFuzz)
+                        draw_param_row(mut v, "p_dfb", "DOOM Feedbk", fmt_f2(params.doom_feedback), params.doom_feedback, c_crimson_hi(), .DoomFeedback)
+                        draw_param_row(mut v, "p_fsh", "Freq Shift", "${params.freq_shift_hz.to_i32()}Hz", params.freq_shift_mix, c_amber(), .FreqShiftMix)
+                        draw_param_row(mut v, "p_cmb", "Comb Res", fmt_f2(params.comb_mix), params.comb_mix, c_emerald(), .CombMix)
+                        draw_param_row(mut v, "p_ott", "OTT Smash", fmt_f2(params.ott_mix), params.ott_mix, c_crimson_hi(), .OttMix)
+                        draw_param_row(mut v, "p_dly", "Tape Delay", fmt_f2(params.delay_mix), params.delay_mix, c_amber(), .DelayMix)
+                        draw_param_row(mut v, "p_shm", "Shimmer", fmt_f2(params.shimmer_amt), params.shimmer_amt, c_emerald(), .ShimmerAmt)
                     }
                     .Sampler { params } => {
                         v.text("sm_tag", "SAMPLER / METAL DRUM KIT", sec_st)
@@ -1104,7 +1126,7 @@ pub fn draw_mixer(s: DawState, mut v: ui.View<Msg>) {
 }
 
 // ============================================================================
-// 5. HARMOR-INSPIRED REQUIEM SYNTH RACK OVERLAY (Knobs, Levers, 3-Octave Keys)
+// 5. REQUIEM SYNTH — ARGENT HYPER-ENGINE 4-TAB STUDIO RACK OVERLAY
 // ============================================================================
 
 pub fn draw_synth_rack_overlay(s: DawState, mut v: ui.View<Msg>) {
@@ -1117,7 +1139,7 @@ pub fn draw_synth_rack_overlay(s: DawState, mut v: ui.View<Msg>) {
     }
 
     let backdrop_st = v.style(ui.Style {
-        bg: .Some(ui.Color.srgb(6u8, 7u8, 10u8, 0.78)),
+        bg: .Some(ui.Color.srgb(6u8, 7u8, 10u8, 0.82)),
     })
     let chassis_st = v.style(ui.Style {
         bg: .Some(c_rack_bg()),
@@ -1138,158 +1160,374 @@ pub fn draw_synth_rack_overlay(s: DawState, mut v: ui.View<Msg>) {
     let ttl_st = v.style(ui.Style { color: .Some(c_text_pri()), font: f_brand() })
 
     v.col("synth_rack_bg", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
-        v.col("synth_rack_card", ui.Box { w: .Fixed { pt: 860.0 }, h: .Hug, gap: 10.0, style: chassis_st }) { mut v =>
-            // Rack Header
+        v.col("synth_rack_card", ui.Box { w: .Fixed { pt: 940.0 }, h: .Hug, gap: 9.0, style: chassis_st }) { mut v =>
+            // Rack Header + 4 Studio Tabs + Chaos Generator!
             v.row("rk_hdr", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
                 v.row("rk_l", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
                     v.text("rk_t", "REQUIEM SYNTH  -  ${tr.name} (${params.preset_name})", ttl_st)
-                    v.text("rk_sub", "64-Partial Additive & Spectral Engine", dim_st)
                 }
-                v.row("rk_r", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                    draw_pill(mut v, "rk_wav", "Load WAV Resynth...", false, c_crimson(), .LoadWavResynth)
-                    draw_pill(mut v, "rk_save", "Save Preset", false, c_crimson(), .SaveCurrentPreset)
+                v.row("rk_r", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                    draw_pill(mut v, "rk_chaos", "CHAOS GEN", true, c_amber(), .ToggleSynth { which: .RandomizeArgent })
+                    draw_pill(mut v, "rk_init", "Init", false, c_crimson(), .ToggleSynth { which: .InitClean })
+                    draw_pill(mut v, "rk_wav", "WAV Resynth", false, c_crimson(), .LoadWavResynth)
+                    draw_pill(mut v, "rk_save", "Save", false, c_emerald(), .SaveCurrentPreset)
                     draw_pill(mut v, "rk_close", "Close", true, c_crimson(), .ToggleSynthRack)
                 }
             }
 
-            // Row 1: Timbre + Spectral Filter
-            v.row("rk_row1", ui.Box { gap: 10.0 }) { mut v =>
-                v.col("mod_timbre", ui.Box { w: .Fill, gap: 8.0, style: module_st }) { mut v =>
-                    v.text("t1", "TIMBRE & ADDITIVE SHAPING", sec_st)
-                    v.row("k1", ui.Box { gap: 14.0, align: .Center }) { mut v =>
-                        draw_rotary_knob(mut v, "k_mix", "SAW/SQR", 42.0, params.timbre_morph, c_crimson_hi()) { vn => .SetSynthParam { param: .TimbreMorph, norm: vn } }
-                        draw_rotary_knob(mut v, "k_eo", "EVEN/ODD", 42.0, (params.even_odd + 1.0) * 0.5, c_amber()) { vn => .SetSynthParam { param: .EvenOdd, norm: vn } }
-                        draw_rotary_knob(mut v, "k_sl", "SLOPE", 42.0, (params.harmonic_slope - 0.4) / 2.2, c_amber()) { vn => .SetSynthParam { param: .HarmonicSlope, norm: vn } }
-                        draw_rotary_knob(mut v, "k_pr", "PRISM", 42.0, (params.prism + 1.0) * 0.5, c_crimson_hi()) { vn => .SetSynthParam { param: .Prism, norm: vn } }
-                        draw_rotary_knob(mut v, "k_hm", "HARM", 42.0, params.harmonizer, c_crimson_hi()) { vn => .SetSynthParam { param: .Harmonizer, norm: vn } }
-                        draw_rotary_knob(mut v, "k_pl", "PLUCK", 42.0, params.pluck, c_amber()) { vn => .SetSynthParam { param: .Pluck, norm: vn } }
-                    }
+            // 4-Tab Navigation Bar
+            v.row("rk_tabs", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                v.row("rk_tl", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                    draw_pill(mut v, "rt_osc", "1. OSC & CHAOS", s.synth_rack_tab == .OscTimbre, c_crimson(), .SetSynthRackTab { tab: .OscTimbre })
+                    draw_pill(mut v, "rt_flt", "2. FILTER & LFO", s.synth_rack_tab == .FilterMod, c_emerald(), .SetSynthRackTab { tab: .FilterMod })
+                    draw_pill(mut v, "rt_afx", "3. ARGENT & FX", s.synth_rack_tab == .ArgentFx, c_amber(), .SetSynthRackTab { tab: .ArgentFx })
+                    draw_pill(mut v, "rt_pre", "4. PRESETS (34)", s.synth_rack_tab == .Presets, c_crimson_hi(), .SetSynthRackTab { tab: .Presets })
                 }
-                v.col("mod_filt", ui.Box { w: .Fixed { pt: 310.0 }, gap: 8.0, style: module_st }) { mut v =>
-                    v.text("t2", "SPECTRAL LOWPASS FILTER", sec_st)
-                    let cut_n = std.f32.clamp(std.f32.log2(std.f32.max(params.filter_cutoff, 80.0) / 80.0) / 7.8, 0.0, 1.0)
-                    v.row("k2", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-                        draw_rotary_knob(mut v, "k_fc", "FREQ", 42.0, cut_n, c_emerald()) { vn => .SetSynthParam { param: .FilterCutoff, norm: vn } }
-                        draw_rotary_knob(mut v, "k_fr", "RES", 42.0, params.filter_resonance, c_crimson_hi()) { vn => .SetSynthParam { param: .FilterResonance, norm: vn } }
-                        draw_rotary_knob(mut v, "k_fe", "ENV", 42.0, (params.filter_env_amt + 4.0) / 10.0, c_emerald()) { vn => .SetSynthParam { param: .FilterEnvAmt, norm: vn } }
-                        draw_rotary_knob(mut v, "k_fd", "DECAY", 42.0, (params.filter_decay - 0.02) / 1.98, c_emerald()) { vn => .SetSynthParam { param: .FilterDecay, norm: vn } }
-                    }
-                }
+                let readout = "Filt: ${requiem_core.synth_filter_mode_label(params.filter_mode)} (${params.filter_cutoff.to_u64()}Hz)  |  Dist: ${requiem_core.synth_dist_mode_label(params.dist_mode)}  |  DOOM FB: ${(params.doom_feedback * 100.0).to_u64()}%  |  OTT: ${(params.ott_mix * 100.0).to_u64()}%"
+                v.text("rk_stat", readout, dim_st)
             }
 
-            // Row 2: Unison + Phaser + Live 64-Partial Spectrum
-            v.row("rk_row2", ui.Box { gap: 10.0 }) { mut v =>
-                v.col("mod_uni", ui.Box { w: .Fixed { pt: 210.0 }, gap: 8.0, style: module_st }) { mut v =>
-                    v.text("t3", "UNISON (${params.unison_voices}x)", sec_st)
-                    v.row("u_body", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-                        v.col("u_ord", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
-                            draw_pill(mut v, "rk_up", "+", false, c_crimson(), .StepUnisonVoices { delta: 1 })
-                            v.text("rk_uv", "${params.unison_voices}", ttl_st)
-                            draw_pill(mut v, "rk_um", "-", false, c_crimson(), .StepUnisonVoices { delta: -1 })
+            match s.synth_rack_tab {
+                .OscTimbre => {
+                    // Row 1: Additive Timbre + Live 64-Partial Spectrum
+                    v.row("t1_r1", ui.Box { gap: 10.0 }) { mut v =>
+                        v.col("m_timb", ui.Box { w: .Fixed { pt: 470.0 }, gap: 8.0, style: module_st }) { mut v =>
+                            v.text("h", "64-PARTIAL ADDITIVE & SPECTRAL SHAPING", sec_st)
+                            v.row("k", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+                                draw_rotary_knob(mut v, "k_mix", "SAW/SQR", 42.0, params.timbre_morph, c_crimson_hi()) { vn => .SetSynthParam { param: .TimbreMorph, norm: vn } }
+                                draw_rotary_knob(mut v, "k_eo", "EVEN/ODD", 42.0, (params.even_odd + 1.0) * 0.5, c_amber()) { vn => .SetSynthParam { param: .EvenOdd, norm: vn } }
+                                draw_rotary_knob(mut v, "k_sl", "SLOPE", 42.0, (params.harmonic_slope - 0.4) / 2.2, c_amber()) { vn => .SetSynthParam { param: .HarmonicSlope, norm: vn } }
+                                draw_rotary_knob(mut v, "k_pr", "PRISM", 42.0, (params.prism + 1.0) * 0.5, c_crimson_hi()) { vn => .SetSynthParam { param: .Prism, norm: vn } }
+                                draw_rotary_knob(mut v, "k_hm", "HARM", 42.0, params.harmonizer, c_crimson_hi()) { vn => .SetSynthParam { param: .Harmonizer, norm: vn } }
+                                draw_rotary_knob(mut v, "k_pl", "PLUCK", 42.0, params.pluck, c_amber()) { vn => .SetSynthParam { param: .Pluck, norm: vn } }
+                            }
                         }
-                        v.col("u_pan", ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
-                            draw_v_fader(mut v, "uf_pan", 22.0, 58.0, params.unison_pan, c_amber()) { vn => .SetSynthParam { param: .UnisonPan, norm: vn } }
-                            v.text("up_l", "PAN", dim_st)
-                        }
-                        v.col("u_det", ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
-                            draw_v_fader(mut v, "uf_det", 22.0, 58.0, params.unison_detune / 60.0, c_crimson_hi()) { vn => .SetSynthParam { param: .UnisonDetune, norm: vn } }
-                            v.text("ud_l", "DET", dim_st)
+                        v.col("m_spec", ui.Box { w: .Fill, gap: 6.0, style: module_st }) { mut v =>
+                            v.text("h", "LIVE 64-PARTIAL SPECTRUM", sec_st)
+                            let spec = requiem_dsp.compute_preview_spectrum(params, s.phaser_ui_phase)
+                            draw_spectrum_graph(mut v, "rk_spec", 408.0, 68.0, spec.view_of())
                         }
                     }
-                }
-                v.col("mod_ph", ui.Box { w: .Fixed { pt: 240.0 }, gap: 8.0, style: module_st }) { mut v =>
-                    v.text("t4", "SPECTRAL PHASER", sec_st)
-                    v.row("ph_k", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-                        draw_rotary_knob(mut v, "k_pm", "MIX", 40.0, params.phaser_mix, c_emerald()) { vn => .SetSynthParam { param: .PhaserMix, norm: vn } }
-                        draw_rotary_knob(mut v, "k_pw", "WIDTH", 40.0, (params.phaser_width - 0.5) / 5.5, c_amber()) { vn => .SetSynthParam { param: .PhaserWidth, norm: vn } }
-                        draw_rotary_knob(mut v, "k_ps", "SPEED", 40.0, (params.phaser_rate - 0.05) / 4.95, c_crimson_hi()) { vn => .SetSynthParam { param: .PhaserRate, norm: vn } }
-                    }
-                }
-                v.col("mod_spec", ui.Box { w: .Fill, gap: 6.0, style: module_st }) { mut v =>
-                    v.text("t5", "64-PARTIAL SPECTRUM", sec_st)
-                    let spec = requiem_dsp.compute_preview_spectrum(params, s.phaser_ui_phase)
-                    draw_spectrum_graph(mut v, "rk_spec", 336.0, 74.0, spec.view_of())
-                }
-            }
 
-            // Row 3: Amp ADSR Levers + FX Levers + Presets
-            v.row("rk_row3", ui.Box { gap: 10.0 }) { mut v =>
-                v.col("mod_adsr", ui.Box { w: .Fixed { pt: 230.0 }, gap: 6.0, style: module_st }) { mut v =>
-                    v.text("t6", "AMP ENVELOPE (ADSR)", sec_st)
-                    v.row("adsr_f", ui.Box { gap: 18.0, align: .Center }) { mut v =>
-                        v.col("fa", ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
-                            draw_v_fader(mut v, "f_a", 22.0, 56.0, std.f32.sqrt(std.f32.clamp(params.attack / 1.2, 0.0, 1.0)), c_crimson_hi()) { vn => .SetSynthParam { param: .Attack, norm: vn } }
-                            v.text("la", "ATK", dim_st)
+                    // Row 2: 4-Op Genesis FM + Sub-Bass Sculptor + Hard-Sync + Ring Mod
+                    v.row("t1_r2", ui.Box { gap: 10.0 }) { mut v =>
+                        v.col("m_fm", ui.Box { w: .Fixed { pt: 175.0 }, gap: 8.0, style: module_st }) { mut v =>
+                            v.text("h", "4-OP GENESIS FM", sec_st)
+                            v.row("k", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+                                draw_rotary_knob(mut v, "k_fma", "DEPTH", 40.0, params.fm_amount, c_crimson_hi()) { vn => .SetSynthParam { param: .FmAmount, norm: vn } }
+                                draw_rotary_knob(mut v, "k_fmr", "RATIO", 40.0, (params.fm_ratio - 0.5) / 5.5, c_amber()) { vn => .SetSynthParam { param: .FmRatio, norm: vn } }
+                            }
                         }
-                        v.col("fd", ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
-                            draw_v_fader(mut v, "f_d", 22.0, 56.0, (params.decay - 0.02) / 1.98, c_crimson_hi()) { vn => .SetSynthParam { param: .Decay, norm: vn } }
-                            v.text("ld", "DEC", dim_st)
+                        v.col("m_sub", ui.Box { w: .Fixed { pt: 235.0 }, gap: 6.0, style: module_st }) { mut v =>
+                            v.row("sh", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                                v.text("h", "SUB-BASS SCULPTOR", sec_st)
+                                draw_pill(mut v, "sub_o2", if params.sub_oct2 { "-2 OCT" } else { "-1 OCT" }, params.sub_oct2, c_crimson_hi(), .ToggleSynth { which: .SubOct2 })
+                            }
+                            v.row("k", ui.Box { gap: 18.0, align: .Center }) { mut v =>
+                                draw_rotary_knob(mut v, "k_slv", "LEVEL", 40.0, params.sub_level, c_crimson_hi()) { vn => .SetSynthParam { param: .SubLevel, norm: vn } }
+                                draw_rotary_knob(mut v, "k_ssh", "SHAPE", 40.0, params.sub_shape, c_amber()) { vn => .SetSynthParam { param: .SubShape, norm: vn } }
+                            }
                         }
-                        v.col("fs", ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
-                            draw_v_fader(mut v, "f_s", 22.0, 56.0, params.sustain, c_crimson_hi()) { vn => .SetSynthParam { param: .Sustain, norm: vn } }
-                            v.text("ls", "SUS", dim_st)
+                        v.col("m_sync", ui.Box { w: .Fixed { pt: 195.0 }, gap: 8.0, style: module_st }) { mut v =>
+                            v.text("h", "ANALOG HARD-SYNC", sec_st)
+                            v.row("k", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+                                draw_rotary_knob(mut v, "k_syr", "RATIO", 40.0, (params.sync_ratio - 1.0) / 7.0, c_crimson_hi()) { vn => .SetSynthParam { param: .SyncRatio, norm: vn } }
+                                draw_rotary_knob(mut v, "k_sye", "SWEEP", 40.0, params.sync_env, c_amber()) { vn => .SetSynthParam { param: .SyncEnv, norm: vn } }
+                            }
                         }
-                        v.col("fr", ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
-                            draw_v_fader(mut v, "f_r", 22.0, 56.0, std.f32.sqrt(std.f32.clamp(params.release / 2.0, 0.0, 1.0)), c_crimson_hi()) { vn => .SetSynthParam { param: .Release, norm: vn } }
-                            v.text("lr", "REL", dim_st)
+                        v.col("m_ring", ui.Box { w: .Fill, gap: 8.0, style: module_st }) { mut v =>
+                            v.text("h", "RING MODULATOR (CYBER-CLANG)", sec_st)
+                            v.row("k", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+                                draw_rotary_knob(mut v, "k_rmx", "MIX", 40.0, params.ring_mix, c_emerald()) { vn => .SetSynthParam { param: .RingMix, norm: vn } }
+                                draw_rotary_knob(mut v, "k_rrt", "RATIO", 40.0, (params.ring_ratio - 0.25) / 6.75, c_amber()) { vn => .SetSynthParam { param: .RingRatio, norm: vn } }
+                            }
+                        }
+                    }
+
+                    // Row 3: Industrial/LFSR Noise + Pitch-Drop Env + Unison + Mono/Glide
+                    v.row("t1_r3", ui.Box { gap: 10.0 }) { mut v =>
+                        v.col("m_nz", ui.Box { w: .Fixed { pt: 215.0 }, gap: 8.0, style: module_st }) { mut v =>
+                            v.text("h", "NOISE / 8-BIT LFSR", sec_st)
+                            v.row("k", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+                                draw_rotary_knob(mut v, "k_nzm", "MIX", 40.0, params.noise_mix, c_amber()) { vn => .SetSynthParam { param: .NoiseMix, norm: vn } }
+                                draw_rotary_knob(mut v, "k_nzc", "COLOR", 40.0, params.noise_color, c_emerald()) { vn => .SetSynthParam { param: .NoiseColor, norm: vn } }
+                            }
+                        }
+                        v.col("m_penv", ui.Box { w: .Fixed { pt: 225.0 }, gap: 8.0, style: module_st }) { mut v =>
+                            v.text("h", "PITCH-DROP ENVELOPE", sec_st)
+                            v.row("k", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+                                draw_rotary_knob(mut v, "k_pst", "SEMI", 40.0, (params.pitch_env_st + 24.0) / 48.0, c_crimson_hi()) { vn => .SetSynthParam { param: .PitchEnvSt, norm: vn } }
+                                draw_rotary_knob(mut v, "k_pdc", "DECAY", 40.0, std.f32.sqrt(std.f32.clamp((params.pitch_env_decay - 0.008) / 0.592, 0.0, 1.0)), c_amber()) { vn => .SetSynthParam { param: .PitchEnvDecay, norm: vn } }
+                            }
+                        }
+                        v.col("m_uni", ui.Box { w: .Fixed { pt: 235.0 }, gap: 6.0, style: module_st }) { mut v =>
+                            v.text("h", "UNISON (${params.unison_voices}x)", sec_st)
+                            v.row("u_body", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+                                v.col("u_ord", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                                    draw_pill(mut v, "rk_up", "+", false, c_crimson(), .StepUnisonVoices { delta: 1 })
+                                    v.text("rk_uv", "${params.unison_voices}", ttl_st)
+                                    draw_pill(mut v, "rk_um", "-", false, c_crimson(), .StepUnisonVoices { delta: -1 })
+                                }
+                                draw_rotary_knob(mut v, "k_udt", "DETUNE", 40.0, params.unison_detune / 60.0, c_crimson_hi()) { vn => .SetSynthParam { param: .UnisonDetune, norm: vn } }
+                                draw_rotary_knob(mut v, "k_upn", "PAN", 40.0, params.unison_pan, c_amber()) { vn => .SetSynthParam { param: .UnisonPan, norm: vn } }
+                            }
+                        }
+                        v.col("m_gld", ui.Box { w: .Fill, gap: 6.0, style: module_st }) { mut v =>
+                            v.row("gh", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                                v.text("h", "PORTAMENTO", sec_st)
+                                draw_pill(mut v, "m_tog", if params.mono_mode { "MONO: ON" } else { "POLY" }, params.mono_mode, c_emerald(), .ToggleSynth { which: .MonoMode })
+                            }
+                            v.row("k", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+                                draw_rotary_knob(mut v, "k_gld", "GLIDE", 40.0, std.f32.sqrt(std.f32.clamp(params.glide_secs / 0.60, 0.0, 1.0)), c_emerald()) { vn => .SetSynthParam { param: .GlideSecs, norm: vn } }
+                                v.text("gl_v", "${(params.glide_secs * 1000.0).to_u64()} ms", dim_st)
+                            }
                         }
                     }
                 }
-                v.col("mod_fx", ui.Box { w: .Fixed { pt: 190.0 }, gap: 6.0, style: module_st }) { mut v =>
-                    v.text("t7", "FX RACK", sec_st)
-                    v.row("fx_f", ui.Box { gap: 18.0, align: .Center }) { mut v =>
-                        v.col("fdv", ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
-                            draw_v_fader(mut v, "f_dv", 22.0, 56.0, params.drive, c_amber()) { vn => .SetSynthParam { param: .Drive, norm: vn } }
-                            v.text("ldv", "DRV", dim_st)
+
+                .FilterMod => {
+                    // Row 1: 5-Mode ZDF/Polivoks Filter + Morphing 3-Band Vowel Formant Filter + Spectral Phaser
+                    v.row("t2_r1", ui.Box { gap: 10.0 }) { mut v =>
+                        v.col("m_flt", ui.Box { w: .Fixed { pt: 340.0 }, gap: 6.0, style: module_st }) { mut v =>
+                            v.row("fh", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                                v.text("h", "ZDF / POLIVOKS FILTER", sec_st)
+                                draw_pill(mut v, "flt_m", requiem_core.synth_filter_mode_label(params.filter_mode), params.filter_mode == 4u8, c_emerald(), .ToggleSynth { which: .FilterModeCycle })
+                            }
+                            let cut_n = std.f32.clamp(std.f32.log2(std.f32.max(params.filter_cutoff, 80.0) / 80.0) / 7.8, 0.0, 1.0)
+                            v.row("k", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+                                draw_rotary_knob(mut v, "k_fc", "FREQ", 42.0, cut_n, c_emerald()) { vn => .SetSynthParam { param: .FilterCutoff, norm: vn } }
+                                draw_rotary_knob(mut v, "k_fr", "RES", 42.0, params.filter_resonance, c_crimson_hi()) { vn => .SetSynthParam { param: .FilterResonance, norm: vn } }
+                                draw_rotary_knob(mut v, "k_fe", "ENV", 42.0, (params.filter_env_amt + 4.0) / 10.0, c_emerald()) { vn => .SetSynthParam { param: .FilterEnvAmt, norm: vn } }
+                                draw_rotary_knob(mut v, "k_fd", "DECAY", 42.0, (params.filter_decay - 0.02) / 1.98, c_emerald()) { vn => .SetSynthParam { param: .FilterDecay, norm: vn } }
+                            }
                         }
-                        v.col("fch", ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
-                            draw_v_fader(mut v, "f_ch", 22.0, 56.0, params.chorus_mix, c_amber()) { vn => .SetSynthParam { param: .ChorusMix, norm: vn } }
-                            v.text("lch", "CHR", dim_st)
+                        v.col("m_fmt", ui.Box { w: .Fixed { pt: 280.0 }, gap: 6.0, style: module_st }) { mut v =>
+                            v.row("vh", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                                v.text("h", "VOWEL FORMANT BANK", sec_st)
+                                v.text("vv", requiem_core.synth_vowel_label(params.formant_vowel), dim_st)
+                            }
+                            v.row("k", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+                                draw_rotary_knob(mut v, "k_fmm", "MIX", 42.0, params.formant_mix, c_crimson_hi()) { vn => .SetSynthParam { param: .FormantMix, norm: vn } }
+                                draw_rotary_knob(mut v, "k_fmv", "VOWEL", 42.0, params.formant_vowel / 4.0, c_amber()) { vn => .SetSynthParam { param: .FormantVowel, norm: vn } }
+                                draw_rotary_knob(mut v, "k_fms", "SHIFT", 42.0, (params.formant_shift + 1.0) * 0.5, c_emerald()) { vn => .SetSynthParam { param: .FormantShift, norm: vn } }
+                            }
                         }
-                        v.col("frv", ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
-                            draw_v_fader(mut v, "f_rv", 22.0, 56.0, params.reverb_mix, c_emerald()) { vn => .SetSynthParam { param: .ReverbMix, norm: vn } }
-                            v.text("lrv", "REV", dim_st)
+                        v.col("m_ph", ui.Box { w: .Fill, gap: 8.0, style: module_st }) { mut v =>
+                            v.text("h", "SPECTRAL PHASER", sec_st)
+                            v.row("k", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+                                draw_rotary_knob(mut v, "k_pm", "MIX", 40.0, params.phaser_mix, c_emerald()) { vn => .SetSynthParam { param: .PhaserMix, norm: vn } }
+                                draw_rotary_knob(mut v, "k_pw", "WIDTH", 40.0, (params.phaser_width - 0.5) / 5.5, c_amber()) { vn => .SetSynthParam { param: .PhaserWidth, norm: vn } }
+                                draw_rotary_knob(mut v, "k_ps", "SPEED", 40.0, (params.phaser_rate - 0.05) / 4.95, c_crimson_hi()) { vn => .SetSynthParam { param: .PhaserRate, norm: vn } }
+                            }
+                        }
+                    }
+
+                    // Row 2: Amp ADSR + LFO 1 (Wobble/Pitch/Vowel) + LFO 2 (FM/Fold/Auto-Pan)
+                    v.row("t2_r2", ui.Box { gap: 10.0 }) { mut v =>
+                        v.col("m_adsr", ui.Box { w: .Fixed { pt: 220.0 }, gap: 6.0, style: module_st }) { mut v =>
+                            v.text("h", "AMP ENVELOPE (ADSR)", sec_st)
+                            v.row("adsr_f", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+                                v.col("fa", ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
+                                    draw_v_fader(mut v, "f_a", 22.0, 62.0, std.f32.sqrt(std.f32.clamp(params.attack / 1.2, 0.0, 1.0)), c_crimson_hi()) { vn => .SetSynthParam { param: .Attack, norm: vn } }
+                                    v.text("la", "ATK", dim_st)
+                                }
+                                v.col("fd", ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
+                                    draw_v_fader(mut v, "f_d", 22.0, 62.0, (params.decay - 0.02) / 1.98, c_crimson_hi()) { vn => .SetSynthParam { param: .Decay, norm: vn } }
+                                    v.text("ld", "DEC", dim_st)
+                                }
+                                v.col("fs", ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
+                                    draw_v_fader(mut v, "f_s", 22.0, 62.0, params.sustain, c_crimson_hi()) { vn => .SetSynthParam { param: .Sustain, norm: vn } }
+                                    v.text("ls", "SUS", dim_st)
+                                }
+                                v.col("fr", ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
+                                    draw_v_fader(mut v, "f_r", 22.0, 62.0, std.f32.sqrt(std.f32.clamp(params.release / 2.0, 0.0, 1.0)), c_crimson_hi()) { vn => .SetSynthParam { param: .Release, norm: vn } }
+                                    v.text("lr", "REL", dim_st)
+                                }
+                            }
+                        }
+                        v.col("m_lfo1", ui.Box { w: .Fixed { pt: 340.0 }, gap: 6.0, style: module_st }) { mut v =>
+                            v.row("lh", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                                v.text("h", "LFO 1 (${fmt_f1(params.lfo1_rate)} Hz)", sec_st)
+                                draw_pill(mut v, "l1_sh", requiem_core.synth_lfo_shape_label(params.lfo1_shape), params.lfo1_shape == 4u8, c_amber(), .ToggleSynth { which: .Lfo1ShapeCycle })
+                            }
+                            let l1_n = std.f32.clamp(std.f32.log2(std.f32.max(params.lfo1_rate, 0.08) / 0.08) / 8.45, 0.0, 1.0)
+                            v.row("k", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+                                draw_rotary_knob(mut v, "k_l1r", "RATE", 42.0, l1_n, c_amber()) { vn => .SetSynthParam { param: .Lfo1Rate, norm: vn } }
+                                draw_rotary_knob(mut v, "k_l1c", "->CUT", 42.0, (params.lfo1_to_cutoff + 3.0) / 6.0, c_emerald()) { vn => .SetSynthParam { param: .Lfo1ToCutoff, norm: vn } }
+                                draw_rotary_knob(mut v, "k_l1p", "->PIT", 42.0, std.f32.sqrt(std.f32.clamp(params.lfo1_to_pitch / 12.0, 0.0, 1.0)), c_crimson_hi()) { vn => .SetSynthParam { param: .Lfo1ToPitch, norm: vn } }
+                                draw_rotary_knob(mut v, "k_l1f", "->VWL", 42.0, params.lfo1_to_formant, c_amber()) { vn => .SetSynthParam { param: .Lfo1ToFormant, norm: vn } }
+                            }
+                        }
+                        v.col("m_lfo2", ui.Box { w: .Fill, gap: 6.0, style: module_st }) { mut v =>
+                            v.row("lh", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                                v.text("h", "LFO 2 (${fmt_f1(params.lfo2_rate)} Hz)", sec_st)
+                                draw_pill(mut v, "l2_sh", requiem_core.synth_lfo_shape_label(params.lfo2_shape), params.lfo2_shape == 4u8, c_amber(), .ToggleSynth { which: .Lfo2ShapeCycle })
+                            }
+                            let l2_n = std.f32.clamp(std.f32.log2(std.f32.max(params.lfo2_rate, 0.08) / 0.08) / 8.45, 0.0, 1.0)
+                            v.row("k", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+                                draw_rotary_knob(mut v, "k_l2r", "RATE", 42.0, l2_n, c_amber()) { vn => .SetSynthParam { param: .Lfo2Rate, norm: vn } }
+                                draw_rotary_knob(mut v, "k_l2fm", "->FM", 42.0, params.lfo2_to_fm, c_crimson_hi()) { vn => .SetSynthParam { param: .Lfo2ToFm, norm: vn } }
+                                draw_rotary_knob(mut v, "k_l2fd", "->FOLD", 42.0, params.lfo2_to_fold, c_crimson_hi()) { vn => .SetSynthParam { param: .Lfo2ToFold, norm: vn } }
+                                draw_rotary_knob(mut v, "k_l2pn", "->PAN", 42.0, params.lfo2_to_pan, c_emerald()) { vn => .SetSynthParam { param: .Lfo2ToPan, norm: vn } }
+                            }
                         }
                     }
                 }
-                v.col("mod_pr", ui.Box { w: .Fill, gap: 6.0, style: module_st }) { mut v =>
-                    v.text("t8", "QUICK FACTORY PRESETS", sec_st)
+
+                .ArgentFx => {
+                    // Row 1: 8-Mode Distortion/Wavefold/OC-2 + Mick Gordon DOOM Feedback Matrix + Hilbert Freq Shifter
+                    v.row("t3_r1", ui.Box { gap: 10.0 }) { mut v =>
+                        v.col("m_dist", ui.Box { w: .Fixed { pt: 310.0 }, gap: 6.0, style: module_st }) { mut v =>
+                            v.row("dh", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                                v.text("h", "8-MODE DIST & WAVEFOLD", sec_st)
+                                draw_pill(mut v, "dst_m", requiem_core.synth_dist_mode_label(params.dist_mode), params.dist_mode >= 2u8, c_crimson_hi(), .ToggleSynth { which: .DistModeCycle })
+                            }
+                            v.row("k", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+                                draw_rotary_knob(mut v, "k_drv", "DRIVE", 40.0, params.drive, c_crimson_hi()) { vn => .SetSynthParam { param: .Drive, norm: vn } }
+                                draw_rotary_knob(mut v, "k_wfd", "FOLD", 40.0, params.wavefold, c_amber()) { vn => .SetSynthParam { param: .Wavefold, norm: vn } }
+                                draw_rotary_knob(mut v, "k_oc2", "OC-2", 40.0, params.sub_oct_fuzz, c_crimson_hi()) { vn => .SetSynthParam { param: .SubOctFuzz, norm: vn } }
+                                draw_rotary_knob(mut v, "k_ott", "OTT", 40.0, params.ott_mix, c_emerald()) { vn => .SetSynthParam { param: .OttMix, norm: vn } }
+                            }
+                        }
+                        v.col("m_doom", ui.Box { w: .Fixed { pt: 300.0 }, gap: 6.0, style: module_st }) { mut v =>
+                            v.text("h", "DOOM ARGENT FEEDBACK MATRIX", sec_st)
+                            let fbf_n = std.f32.clamp(std.f32.log2(std.f32.max(params.doom_fb_freq, 120.0) / 120.0) / 4.8, 0.0, 1.0)
+                            v.row("k", ui.Box { gap: 18.0, align: .Center }) { mut v =>
+                                draw_rotary_knob(mut v, "k_dfb", "FEEDBK", 40.0, params.doom_feedback, c_crimson_hi()) { vn => .SetSynthParam { param: .DoomFeedback, norm: vn } }
+                                draw_rotary_knob(mut v, "k_dff", "TUNE", 40.0, fbf_n, c_amber()) { vn => .SetSynthParam { param: .DoomFbFreq, norm: vn } }
+                                draw_rotary_knob(mut v, "k_dfc", "CHAOS", 40.0, params.doom_fb_chaos, c_crimson_hi()) { vn => .SetSynthParam { param: .DoomFbChaos, norm: vn } }
+                            }
+                        }
+                        v.col("m_fsh", ui.Box { w: .Fill, gap: 6.0, style: module_st }) { mut v =>
+                            v.text("h", "HILBERT FREQ SHIFTER (BODE)", sec_st)
+                            v.row("k", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+                                draw_rotary_knob(mut v, "k_fsm", "MIX", 40.0, params.freq_shift_mix, c_emerald()) { vn => .SetSynthParam { param: .FreqShiftMix, norm: vn } }
+                                draw_rotary_knob(mut v, "k_fshz", "SHIFT Hz", 40.0, (params.freq_shift_hz + 400.0) / 800.0, c_amber()) { vn => .SetSynthParam { param: .FreqShiftHz, norm: vn } }
+                                v.text("fsh_v", "${params.freq_shift_hz.to_i32()} Hz", dim_st)
+                            }
+                        }
+                    }
+
+                    // Row 2: Metallic Comb Resonator + Industrial Bit-Crusher + Tape Ping-Pong Delay
+                    v.row("t3_r2", ui.Box { gap: 10.0 }) { mut v =>
+                        v.col("m_cmb", ui.Box { w: .Fixed { pt: 265.0 }, gap: 6.0, style: module_st }) { mut v =>
+                            v.text("h", "METALLIC COMB RESONATOR", sec_st)
+                            let cf_n = std.f32.clamp(std.f32.log2(std.f32.max(params.comb_freq, 60.0) / 60.0) / 4.55, 0.0, 1.0)
+                            v.row("k", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+                                draw_rotary_knob(mut v, "k_cm", "MIX", 38.0, params.comb_mix, c_emerald()) { vn => .SetSynthParam { param: .CombMix, norm: vn } }
+                                draw_rotary_knob(mut v, "k_cf", "FREQ", 38.0, cf_n, c_amber()) { vn => .SetSynthParam { param: .CombFreq, norm: vn } }
+                                draw_rotary_knob(mut v, "k_cb", "FEEDBK", 38.0, (params.comb_fb + 0.92) / 1.84, c_crimson_hi()) { vn => .SetSynthParam { param: .CombFb, norm: vn } }
+                            }
+                        }
+                        v.col("m_crsh", ui.Box { w: .Fixed { pt: 265.0 }, gap: 6.0, style: module_st }) { mut v =>
+                            v.text("h", "INDUSTRIAL BIT-CRUSHER", sec_st)
+                            v.row("k", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+                                draw_rotary_knob(mut v, "k_bm", "MIX", 38.0, params.crush_mix, c_amber()) { vn => .SetSynthParam { param: .CrushMix, norm: vn } }
+                                draw_rotary_knob(mut v, "k_bb", "BITS", 38.0, (params.crush_bits - 2.0) / 14.0, c_crimson_hi()) { vn => .SetSynthParam { param: .CrushBits, norm: vn } }
+                                draw_rotary_knob(mut v, "k_br", "RATE", 38.0, (params.crush_rate - 1.0) / 31.0, c_amber()) { vn => .SetSynthParam { param: .CrushRate, norm: vn } }
+                            }
+                        }
+                        v.col("m_dly", ui.Box { w: .Fill, gap: 6.0, style: module_st }) { mut v =>
+                            v.text("h", "TAPE PING-PONG DELAY & BBD CHORUS", sec_st)
+                            v.row("k", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                                draw_rotary_knob(mut v, "k_chr", "CHORUS", 38.0, params.chorus_mix, c_emerald()) { vn => .SetSynthParam { param: .ChorusMix, norm: vn } }
+                                draw_rotary_knob(mut v, "k_dm", "DELAY", 38.0, params.delay_mix, c_amber()) { vn => .SetSynthParam { param: .DelayMix, norm: vn } }
+                                draw_rotary_knob(mut v, "k_dt", "TIME", 38.0, (params.delay_time - 0.04) / 0.71, c_amber()) { vn => .SetSynthParam { param: .DelayTime, norm: vn } }
+                                draw_rotary_knob(mut v, "k_dfb2", "FB", 38.0, params.delay_fb / 0.85, c_crimson_hi()) { vn => .SetSynthParam { param: .DelayFb, norm: vn } }
+                                draw_rotary_knob(mut v, "k_dw", "WOBBLE", 38.0, params.delay_wobble, c_emerald()) { vn => .SetSynthParam { param: .DelayWobble, norm: vn } }
+                            }
+                        }
+                    }
+
+                    // Row 3: Cathedral Shimmer & Freeze Reverb + 3-Band Tone EQ & Stereo Width
+                    v.row("t3_r3", ui.Box { gap: 10.0 }) { mut v =>
+                        v.col("m_rev", ui.Box { w: .Fixed { pt: 440.0 }, gap: 6.0, style: module_st }) { mut v =>
+                            v.row("rh", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                                v.text("h", "8-LINE FDN CATHEDRAL SHIMMER REVERB", sec_st)
+                                draw_pill(mut v, "rev_frz", if params.reverb_freeze { "INFINITE FREEZE: ON" } else { "Freeze Tail" }, params.reverb_freeze, c_emerald(), .ToggleSynth { which: .ReverbFreeze })
+                            }
+                            v.row("k", ui.Box { gap: 22.0, align: .Center }) { mut v =>
+                                draw_rotary_knob(mut v, "k_rv", "MIX", 38.0, params.reverb_mix, c_emerald()) { vn => .SetSynthParam { param: .ReverbMix, norm: vn } }
+                                draw_rotary_knob(mut v, "k_rsz", "SIZE", 38.0, (params.reverb_size - 0.25) / 0.75, c_emerald()) { vn => .SetSynthParam { param: .ReverbSize, norm: vn } }
+                                draw_rotary_knob(mut v, "k_rsh", "SHIMMER", 38.0, params.shimmer_amt, c_amber()) { vn => .SetSynthParam { param: .ShimmerAmt, norm: vn } }
+                            }
+                        }
+                        v.col("m_eq", ui.Box { w: .Fill, gap: 6.0, style: module_st }) { mut v =>
+                            v.text("h", "3-BAND TONE SCULPTOR & STEREO WIDTH", sec_st)
+                            v.row("k", ui.Box { gap: 18.0, align: .Center }) { mut v =>
+                                draw_rotary_knob(mut v, "k_eql", "LOW", 38.0, (params.eq_low_db + 9.0) / 18.0, c_crimson_hi()) { vn => .SetSynthParam { param: .EqLowDb, norm: vn } }
+                                draw_rotary_knob(mut v, "k_eqm", "MID", 38.0, (params.eq_mid_db + 9.0) / 18.0, c_amber()) { vn => .SetSynthParam { param: .EqMidDb, norm: vn } }
+                                draw_rotary_knob(mut v, "k_eqh", "HIGH", 38.0, (params.eq_high_db + 9.0) / 18.0, c_emerald()) { vn => .SetSynthParam { param: .EqHighDb, norm: vn } }
+                                draw_rotary_knob(mut v, "k_stw", "WIDTH", 38.0, params.stereo_width / 1.6, c_emerald()) { vn => .SetSynthParam { param: .StereoWidth, norm: vn } }
+                            }
+                        }
+                    }
+                }
+
+                .Presets => {
                     let presets = requiem_core.SynthParams.presets()
-                    v.row("pr_r1", ui.Box { gap: 5.0 }) { mut v =>
-                        for i in 0..4u64 {
-                            draw_pill(mut v, "rkp_${i}", presets[i].preset_name, params.preset_name == presets[i].preset_name, c_crimson(), .ApplySynthPreset { preset_idx: i })
+                    v.col("m_pr_all", ui.Box { w: .Fill, gap: 8.0, style: module_st }) { mut v =>
+                        v.text("h1", "ARGENT METAL & EXPERIMENTAL SOUND-DESIGN (MICK GORDON EDITION)", sec_st)
+                        v.row("pr_arg1", ui.Box { gap: 5.0 }) { mut v =>
+                            for i in 20..25u64 {
+                                if i < presets.len() { draw_pill(mut v, "rkp_${i}", presets[i].preset_name, params.preset_name == presets[i].preset_name, c_amber(), .ApplySynthPreset { preset_idx: i }) }
+                            }
+                        }
+                        v.row("pr_arg2", ui.Box { gap: 5.0 }) { mut v =>
+                            for i in 25..30u64 {
+                                if i < presets.len() { draw_pill(mut v, "rkp_${i}", presets[i].preset_name, params.preset_name == presets[i].preset_name, c_crimson_hi(), .ApplySynthPreset { preset_idx: i }) }
+                            }
+                        }
+                        v.row("pr_arg3", ui.Box { gap: 5.0 }) { mut v =>
+                            for i in 30..34u64 {
+                                if i < presets.len() { draw_pill(mut v, "rkp_${i}", presets[i].preset_name, params.preset_name == presets[i].preset_name, c_crimson_hi(), .ApplySynthPreset { preset_idx: i }) }
+                            }
+                        }
+                        v.text("h2", "MAJESTIC CATHEDRAL, 16-BIT/8-BIT VGM & STUDIO CLASSICS", sec_st)
+                        v.row("pr_c1", ui.Box { gap: 5.0 }) { mut v =>
+                            for i in 16..20u64 {
+                                draw_pill(mut v, "rkp_${i}", presets[i].preset_name, params.preset_name == presets[i].preset_name, c_emerald(), .ApplySynthPreset { preset_idx: i })
+                            }
+                        }
+                        v.row("pr_c2", ui.Box { gap: 5.0 }) { mut v =>
+                            for i in 0..6u64 {
+                                draw_pill(mut v, "rkp_${i}", presets[i].preset_name, params.preset_name == presets[i].preset_name, c_crimson(), .ApplySynthPreset { preset_idx: i })
+                            }
+                        }
+                        v.row("pr_c3", ui.Box { gap: 5.0 }) { mut v =>
+                            for i in 6..12u64 {
+                                draw_pill(mut v, "rkp_${i}", presets[i].preset_name, params.preset_name == presets[i].preset_name, c_crimson(), .ApplySynthPreset { preset_idx: i })
+                            }
+                        }
+                        v.row("pr_c4", ui.Box { gap: 5.0 }) { mut v =>
+                            for i in 12..16u64 {
+                                draw_pill(mut v, "rkp_${i}", presets[i].preset_name, params.preset_name == presets[i].preset_name, c_crimson(), .ApplySynthPreset { preset_idx: i })
+                            }
                         }
                     }
-                    v.row("pr_r2", ui.Box { gap: 5.0 }) { mut v =>
-                        for i in 4..8u64 {
-                            draw_pill(mut v, "rkp_${i}", presets[i].preset_name, params.preset_name == presets[i].preset_name, c_crimson(), .ApplySynthPreset { preset_idx: i })
-                        }
-                    }
-                    v.text("rk_read", "Cutoff: ${params.filter_cutoff.to_u64()} Hz  |  Unison: ${params.unison_voices}x (${fmt_f1(params.unison_detune)} ct)  |  Click keys below to audition", dim_st)
                 }
             }
 
             // 3-Octave Interactive Audition Keyboard (C3 = 48 .. C6 = 84)
             let kb_st = v.style(ui.Style { bg: .Some(c_well()), border: .Some(c_border()), border_w: 1.0, radius: 4.0 })
-            v.row("rk_keys", ui.Box { w: .Fill, h: .Fixed { pt: 64.0 }, style: kb_st }) { mut v =>
+            v.row("rk_keys", ui.Box { w: .Fill, h: .Fixed { pt: 62.0 }, style: kb_st }) { mut v =>
                 let white_pitches = [
                     48u8, 50u8, 52u8, 53u8, 55u8, 57u8, 59u8,
                     60u8, 62u8, 64u8, 65u8, 67u8, 69u8, 71u8,
                     72u8, 74u8, 76u8, 77u8, 79u8, 81u8, 83u8, 84u8,
                 ]
-                let kw: f32 = 830.0 / 22.0
+                let kw: f32 = 910.0 / 22.0
                 for wi in 0..white_pitches.len() {
                     let wp = white_pitches[wi]
                     let is_a = if s.audition_pitch is .Some(ap) { ap == wp } else { false }
                     let _ = v.paint_rect(ui.PaintRect {
-                        at: ui.Rect { x: wi.to_f32() * kw + 1.0, y: 1.0, w: kw - 2.0, h: 61.0 },
+                        at: ui.Rect { x: wi.to_f32() * kw + 1.0, y: 1.0, w: kw - 2.0, h: 59.0 },
                         fill: if is_a { c_crimson_hi() } else { ui.Color.srgb(232u8, 234u8, 242u8, 1.0) },
                         radius: 2.0,
                         border_w: 1.0,
                         border_color: c_well(),
                     })
                 }
-                // Black keys overlay
                 let bk_offsets: [(f32, u8)] = [
                     (0.65, 49u8), (1.65, 51u8), (3.65, 54u8), (4.65, 56u8), (5.65, 58u8),
                     (7.65, 61u8), (8.65, 63u8), (10.65, 66u8), (11.65, 68u8), (12.65, 70u8),
@@ -1298,7 +1536,7 @@ pub fn draw_synth_rack_overlay(s: DawState, mut v: ui.View<Msg>) {
                 for bk in bk_offsets {
                     let is_a = if s.audition_pitch is .Some(ap) { ap == bk.1 } else { false }
                     let _ = v.paint_rect(ui.PaintRect {
-                        at: ui.Rect { x: bk.0 * kw, y: 1.0, w: kw * 0.68, h: 38.0 },
+                        at: ui.Rect { x: bk.0 * kw, y: 1.0, w: kw * 0.68, h: 37.0 },
                         fill: if is_a { c_crimson() } else { ui.Color.srgb(20u8, 22u8, 28u8, 1.0) },
                         radius: 2.0,
                         border_w: 1.0,
@@ -1309,7 +1547,7 @@ pub fn draw_synth_rack_overlay(s: DawState, mut v: ui.View<Msg>) {
                     match ev.kind {
                         .Down { button: .Left, .. } => {
                             let hit_p: Option<u8> = .None
-                            if ev.y <= 39.0 {
+                            if ev.y <= 38.0 {
                                 for bk in bk_offsets {
                                     let bx = bk.0 * kw
                                     if ev.x >= bx && ev.x <= bx + kw * 0.68 {
