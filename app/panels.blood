@@ -145,12 +145,15 @@ pub fn draw_open_menu(s: DawState, mut v: ui.View<Msg>) {
                 draw_pill(mut v, "f_packs", "Verified Free Packs...", false, c_emerald(), .OpenPacksModal)
                 draw_pill(mut v, "f_boss", "Boss Metal Demo", false, c_crimson(), .LoadBossMetal)
                 draw_pill(mut v, "f_cyber", "Cyberspace", false, c_crimson(), .LoadCyberspace)
+                draw_pill(mut v, "f_cyb16", "Cyberspace 16-Bit", false, c_emerald(), .LoadCyberspace16Bit)
                 draw_pill(mut v, "f_cyb8", "Cyberspace 8/16-Bit", false, c_amber(), .LoadCyberspaceRetro)
                 draw_pill(mut v, "f_close", "x", false, c_crimson(), .SetMenu { menu: .None })
             }
             .Add => {
                 draw_pill(mut v, "a_kit", "+ Metal Drum Kit", true, c_crimson_hi(), .AddDrumKitTrack)
                 draw_pill(mut v, "a_aud", "+ Audio Track", false, c_emerald(), .AddAudioTrack)
+                draw_pill(mut v, "a_ely", "+ Cathedral Elysium", false, c_amber(), .AddSynthTrack { preset_idx: 16u64 })
+                draw_pill(mut v, "a_sov", "+ Sovereign 16-Bit", false, c_crimson_hi(), .AddSynthTrack { preset_idx: 19u64 })
                 draw_pill(mut v, "a_chug", "+ Metal Chug", false, c_crimson(), .AddSynthTrack { preset_idx: 2u64 })
                 draw_pill(mut v, "a_org", "+ Boss Organ", false, c_crimson(), .AddSynthTrack { preset_idx: 3u64 })
                 draw_pill(mut v, "a_shred", "+ Shred Lead", false, c_crimson(), .AddSynthTrack { preset_idx: 4u64 })

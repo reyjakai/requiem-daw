@@ -1082,6 +1082,134 @@ pub fn SynthParams.preset_bloodlines_fm_lead() -> SynthParams {
     }
 }
 
+/// Breathtaking symphonic brass-choir-string hybrid pad with liquid BBD chorus & FDN cathedral shimmer!
+pub fn SynthParams.preset_cathedral_elysium() -> SynthParams {
+    SynthParams {
+        preset_name: "Cathedral Elysium",
+        timbre_morph: 0.14,
+        even_odd: 0.24,
+        harmonic_slope: 1.02,
+        prism: 0.03,
+        harmonizer: 0.44,
+        pluck: 0.0,
+        filter_cutoff: 2750.0,
+        filter_resonance: 0.28,
+        filter_env_amt: 2.10,
+        filter_decay: 1.45,
+        phaser_mix: 0.12,
+        phaser_rate: 0.14,
+        phaser_width: 2.8,
+        unison_voices: 7u8,
+        unison_detune: 19.0,
+        unison_pan: 0.72,
+        attack: 0.28,
+        decay: 0.95,
+        sustain: 0.90,
+        release: 1.25,
+        drive: 0.08,
+        chorus_mix: 0.34,
+        reverb_mix: 0.46,
+        fm_amount: 0.10,
+        fm_ratio: 2.0,
+    }
+}
+
+/// Massive CS-80 / Prophet-10 majestic swelling analog brass!
+pub fn SynthParams.preset_obsidian_brass() -> SynthParams {
+    SynthParams {
+        preset_name: "Obsidian Analog Brass",
+        timbre_morph: 0.08,
+        even_odd: 0.18,
+        harmonic_slope: 0.88,
+        prism: 0.0,
+        harmonizer: 0.18,
+        pluck: 0.04,
+        filter_cutoff: 1350.0,
+        filter_resonance: 0.32,
+        filter_env_amt: 2.65,
+        filter_decay: 0.55,
+        phaser_mix: 0.04,
+        phaser_rate: 0.20,
+        phaser_width: 2.4,
+        unison_voices: 5u8,
+        unison_detune: 15.0,
+        unison_pan: 0.68,
+        attack: 0.060,
+        decay: 0.45,
+        sustain: 0.82,
+        release: 0.36,
+        drive: 0.20,
+        chorus_mix: 0.22,
+        reverb_mix: 0.34,
+        fm_amount: 0.08,
+        fm_ratio: 1.0,
+    }
+}
+
+/// Sparkling DX7 / Chrono-Trigger-grade 4-Op FM crystalline harp-bell with gossamer cathedral shimmer!
+pub fn SynthParams.preset_aether_harp() -> SynthParams {
+    SynthParams {
+        preset_name: "Aether Crystal Harp",
+        timbre_morph: 0.22,
+        even_odd: 0.32,
+        harmonic_slope: 1.12,
+        prism: 0.05,
+        harmonizer: 0.28,
+        pluck: 0.58,
+        filter_cutoff: 8200.0,
+        filter_resonance: 0.16,
+        filter_env_amt: 1.15,
+        filter_decay: 0.45,
+        phaser_mix: 0.0,
+        phaser_rate: 0.25,
+        phaser_width: 2.0,
+        unison_voices: 3u8,
+        unison_detune: 8.5,
+        unison_pan: 0.66,
+        attack: 0.002,
+        decay: 0.65,
+        sustain: 0.22,
+        release: 0.78,
+        drive: 0.03,
+        chorus_mix: 0.26,
+        reverb_mix: 0.44,
+        fm_amount: 0.52,
+        fm_ratio: 3.0,
+    }
+}
+
+/// Screaming, liquid 4-Op Sega Genesis / Mega Man X hero lead built for expressive slides & solos!
+pub fn SynthParams.preset_sovereign_16bit_lead() -> SynthParams {
+    SynthParams {
+        preset_name: "Sovereign 16-Bit Lead",
+        timbre_morph: 0.26,
+        even_odd: -0.10,
+        harmonic_slope: 0.84,
+        prism: 0.02,
+        harmonizer: 0.22,
+        pluck: 0.08,
+        filter_cutoff: 6200.0,
+        filter_resonance: 0.26,
+        filter_env_amt: 1.65,
+        filter_decay: 0.28,
+        phaser_mix: 0.06,
+        phaser_rate: 0.35,
+        phaser_width: 2.2,
+        unison_voices: 4u8,
+        unison_detune: 12.5,
+        unison_pan: 0.64,
+        attack: 0.004,
+        decay: 0.22,
+        sustain: 0.88,
+        release: 0.20,
+        drive: 0.30,
+        chorus_mix: 0.20,
+        reverb_mix: 0.26,
+        fm_amount: 0.54,
+        fm_ratio: 2.0,
+    }
+}
+
 pub fn SynthParams.presets() -> Vec<SynthParams> {
     [
         SynthParams.preset_cyber_lead(),
@@ -1100,6 +1228,10 @@ pub fn SynthParams.presets() -> Vec<SynthParams> {
         SynthParams.preset_nocturne_pad(),
         SynthParams.preset_chiptune_square(),
         SynthParams.preset_cathedral_bell(),
+        SynthParams.preset_cathedral_elysium(),
+        SynthParams.preset_obsidian_brass(),
+        SynthParams.preset_aether_harp(),
+        SynthParams.preset_sovereign_16bit_lead(),
     ]
 }
 

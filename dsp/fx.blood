@@ -825,20 +825,32 @@ pub fn BusGlueState.process_block(mut g: BusGlueState, glue: f32, vol: f32, mut 
     }
 }
 
-/// Shared Scoring-Stage Aux Return Processor (Hall Reverb + Tempo-Synced Ping-Pong Delay).
+/// Shared Aux Bus Return Processor: Modulated 4-Line Householder FDN Scoring-Stage Hall Reverb
+/// (with 140 Hz mud-blocker HPF & cascaded Allpass Diffusers) + Tempo-Synced Stereo Ping-Pong Delay.
 pub struct AuxReturnProcessor {
     sample_rate: f32
     dly_l: Vec<f32>
     dly_r: Vec<f32>
     dly_idx: u64 = 0u64
-    rev_l0: Vec<f32>
-    rev_l1: Vec<f32>
-    rev_r0: Vec<f32>
-    rev_r1: Vec<f32>
-    rev_i0: u64 = 0u64
-    rev_i1: u64 = 0u64
-    rev_lp_l: f32 = 0.0
-    rev_lp_r: f32 = 0.0
+    hp_l: f32 = 0.0
+    hp_r: f32 = 0.0
+    ap_l: Vec<f32>
+    ap_r: Vec<f32>
+    ap_il: u64 = 0u64
+    ap_ir: u64 = 0u64
+    d0: Vec<f32>
+    d1: Vec<f32>
+    d2: Vec<f32>
+    d3: Vec<f32>
+    w0: u64 = 0u64
+    w1: u64 = 0u64
+    w2: u64 = 0u64
+    w3: u64 = 0u64
+    lp0: f32 = 0.0
+    lp1: f32 = 0.0
+    lp2: f32 = 0.0
+    lp3: f32 = 0.0
+    mod_ph: f32 = 0.0
 }
 
 pub fn AuxReturnProcessor.new(sr_in: f32) -> AuxReturnProcessor {
@@ -849,22 +861,37 @@ pub fn AuxReturnProcessor.new(sr_in: f32) -> AuxReturnProcessor {
         sample_rate,
         dly_l: Vec.filled(dly_len, 0.0f32),
         dly_r: Vec.filled(dly_len, 0.0f32),
-        rev_l0: Vec.filled(std.num.max((1613.0 * sc).to_u64(), 256u64), 0.0f32),
-        rev_l1: Vec.filled(std.num.max((2089.0 * sc).to_u64(), 256u64), 0.0f32),
-        rev_r0: Vec.filled(std.num.max((1697.0 * sc).to_u64(), 256u64), 0.0f32),
-        rev_r1: Vec.filled(std.num.max((2161.0 * sc).to_u64(), 256u64), 0.0f32),
+        ap_l: Vec.filled(std.num.max((241.0 * sc).to_u64(), 32u64), 0.0f32),
+        ap_r: Vec.filled(std.num.max((317.0 * sc).to_u64(), 32u64), 0.0f32),
+        d0: Vec.filled(std.num.max((1613.0 * sc).to_u64(), 256u64), 0.0f32),
+        d1: Vec.filled(std.num.max((2089.0 * sc).to_u64(), 256u64), 0.0f32),
+        d2: Vec.filled(std.num.max((2579.0 * sc).to_u64(), 256u64), 0.0f32),
+        d3: Vec.filled(std.num.max((3067.0 * sc).to_u64(), 256u64), 0.0f32),
     }
 }
 
 pub fn AuxReturnProcessor.reset(mut a: AuxReturnProcessor) {
     for x in mut a.dly_l { x = 0.0 }
     for x in mut a.dly_r { x = 0.0 }
-    for x in mut a.rev_l0 { x = 0.0 }
-    for x in mut a.rev_l1 { x = 0.0 }
-    for x in mut a.rev_r0 { x = 0.0 }
-    for x in mut a.rev_r1 { x = 0.0 }
-    a.rev_lp_l = 0.0
-    a.rev_lp_r = 0.0
+    for x in mut a.ap_l { x = 0.0 }
+    for x in mut a.ap_r { x = 0.0 }
+    for x in mut a.d0 { x = 0.0 }
+    for x in mut a.d1 { x = 0.0 }
+    for x in mut a.d2 { x = 0.0 }
+    for x in mut a.d3 { x = 0.0 }
+    a.hp_l = 0.0; a.hp_r = 0.0
+    a.lp0 = 0.0; a.lp1 = 0.0; a.lp2 = 0.0; a.lp3 = 0.0
+    a.mod_ph = 0.0
+}
+
+priv fn aux_read_mod(buf: [f32], w: u64, off_f: f32) -> f32 {
+    let len = buf.len()
+    let lf = len.to_f32()
+    let pos = std.f32.rem_euclid(w.to_f32() + 16.0 + off_f, lf)
+    let i0 = pos.to_u64() % len
+    let i1 = (i0 + 1u64) % len
+    let fr = pos - std.f32.floor(pos)
+    buf[i0] + (buf[i1] - buf[i0]) * fr
 }
 
 pub fn AuxReturnProcessor.process_and_sum(
@@ -880,34 +907,67 @@ pub fn AuxReturnProcessor.process_and_sum(
     mut out_l: [f32],
     mut out_r: [f32],
 ) {
-    let n = out_l.len()
-    let sr = a.sample_rate
+    let n = std.num.min(out_l.len(), out_r.len())
+    let sr = std.f32.max(a.sample_rate, 8000.0)
     let beat_sec = 60.0 / std.f64.max(bpm, 30.0)
     let div_mult: f64 = match dly_div { 0u8 => 0.5, 1u8 => 0.75, 2u8 => 1.0, _ => 2.0 }
     let dly_len = a.dly_l.len()
     let dly_samps = std.num.clamp((beat_sec * div_mult * sr.to_f64()).to_u64(), 64u64, dly_len - 2u64)
     let dly_fb = std.f32.clamp(dly_fb_in, 0.0, 0.84)
-    let rev_fb = 0.58 + std.f32.clamp(rev_size, 0.1, 1.0) * 0.34
-    let l0_len = a.rev_l0.len()
-    let l1_len = a.rev_l1.len()
-    let r0_len = a.rev_r0.len()
-    let r1_len = a.rev_r1.len()
+    let rev_fb = 0.68 + std.f32.clamp(rev_size, 0.1, 1.0) * 0.22
+    let hp_c = std.f32.clamp(2.0 * std.f32.PI * 150.0 / sr, 0.004, 0.22)
+    let damp: f32 = 0.22
 
     for i in 0..n {
-        // Shared Scoring-Stage Hall Reverb
-        let mono = (rev_in_l[i] + rev_in_r[i]) * 0.38
-        let ol = (a.rev_l0[a.rev_i0 % l0_len] + a.rev_l1[a.rev_i1 % l1_len]) * 0.5
-        let or_v = (a.rev_r0[a.rev_i0 % r0_len] + a.rev_r1[a.rev_i1 % r1_len]) * 0.5
-        a.rev_lp_l = ol * 0.70 + a.rev_lp_l * 0.30
-        a.rev_lp_r = or_v * 0.70 + a.rev_lp_r * 0.30
-        a.rev_l0[a.rev_i0 % l0_len] = mono + a.rev_lp_l * rev_fb
-        a.rev_l1[a.rev_i1 % l1_len] = mono - a.rev_lp_r * (rev_fb * 0.94)
-        a.rev_r0[a.rev_i0 % r0_len] = mono + a.rev_lp_r * rev_fb
-        a.rev_r1[a.rev_i1 % r1_len] = mono - a.rev_lp_l * (rev_fb * 0.94)
-        a.rev_i0 += 1u64
-        a.rev_i1 += 1u64
+        // 1. 150 Hz mud-blocker HPF -> Stereo Allpass Diffusers
+        a.hp_l += (rev_in_l[i] - a.hp_l) * hp_c
+        a.hp_r += (rev_in_r[i] - a.hp_r) * hp_c
+        let xl = (rev_in_l[i] - a.hp_l) * 0.55
+        let xr = (rev_in_r[i] - a.hp_r) * 0.55
 
-        // Shared Tempo-Synced Ping-Pong Delay
+        let al_d = a.ap_l[a.ap_il]
+        let al_v = xl + al_d * 0.55
+        a.ap_l[a.ap_il] = al_v
+        a.ap_il = (a.ap_il + 1u64) % a.ap_l.len()
+        let diff_l = al_d - al_v * 0.55
+
+        let ar_d = a.ap_r[a.ap_ir]
+        let ar_v = xr + ar_d * 0.55
+        a.ap_r[a.ap_ir] = ar_v
+        a.ap_ir = (a.ap_ir + 1u64) % a.ap_r.len()
+        let diff_r = ar_d - ar_v * 0.55
+
+        // 2. Modulated 4x4 Householder FDN Hall (zero metallic ringing!)
+        a.mod_ph = std.f32.rem_euclid(a.mod_ph + 0.48 / sr, 1.0)
+        let m_a = std.f32.sin(a.mod_ph * std.f32.TAU) * 6.5
+        let m_b = std.f32.cos(a.mod_ph * std.f32.TAU) * 6.5
+        let y0 = aux_read_mod(a.d0.view_of(), a.w0, m_a)
+        let y1 = aux_read_mod(a.d1.view_of(), a.w1, m_b)
+        let y2 = aux_read_mod(a.d2.view_of(), a.w2, -m_a)
+        let y3 = aux_read_mod(a.d3.view_of(), a.w3, -m_b)
+
+        let hsum = (y0 + y1 + y2 + y3) * 0.5
+        let f0 = diff_l + (y0 - hsum) * rev_fb
+        let f1 = diff_r + (y1 - hsum) * rev_fb
+        let f2 = diff_l + (y2 - hsum) * rev_fb
+        let f3 = diff_r + (y3 - hsum) * rev_fb
+        a.lp0 = f0 * (1.0 - damp) + a.lp0 * damp
+        if std.f32.abs(a.lp0) < 0.00000000000000000001 { a.lp0 = 0.0 }
+        a.lp1 = f1 * (1.0 - damp) + a.lp1 * damp
+        if std.f32.abs(a.lp1) < 0.00000000000000000001 { a.lp1 = 0.0 }
+        a.lp2 = f2 * (1.0 - damp) + a.lp2 * damp
+        if std.f32.abs(a.lp2) < 0.00000000000000000001 { a.lp2 = 0.0 }
+        a.lp3 = f3 * (1.0 - damp) + a.lp3 * damp
+        if std.f32.abs(a.lp3) < 0.00000000000000000001 { a.lp3 = 0.0 }
+        a.d0[a.w0] = a.lp0; a.w0 = (a.w0 + 1u64) % a.d0.len()
+        a.d1[a.w1] = a.lp1; a.w1 = (a.w1 + 1u64) % a.d1.len()
+        a.d2[a.w2] = a.lp2; a.w2 = (a.w2 + 1u64) % a.d2.len()
+        a.d3[a.w3] = a.lp3; a.w3 = (a.w3 + 1u64) % a.d3.len()
+
+        let ol = (y0 + y2 * 0.85 - y1 * 0.35) * 0.45
+        let or_v = (y1 + y3 * 0.85 - y0 * 0.35) * 0.45
+
+        // 3. Shared Tempo-Synced Ping-Pong Delay
         let rpos = (a.dly_idx + dly_len - dly_samps) % dly_len
         let dl = a.dly_l[rpos]
         let dr = a.dly_r[rpos]
@@ -915,7 +975,7 @@ pub fn AuxReturnProcessor.process_and_sum(
         a.dly_r[a.dly_idx] = dly_in_r[i] + dl * dly_fb
         a.dly_idx = (a.dly_idx + 1u64) % dly_len
 
-        out_l[i] += ol * 0.85 + dl * 0.78
-        out_r[i] += or_v * 0.85 + dr * 0.78
+        out_l[i] += ol * 0.82 + dl * 0.78
+        out_r[i] += or_v * 0.82 + dr * 0.78
     }
 }
