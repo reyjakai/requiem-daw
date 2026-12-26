@@ -44,9 +44,9 @@ test "midi export and import round-trip" {
     assert(std.f64.abs(imp.bpm - 136.0) < 1.0)
 }
 
-test "all 20 drums and 16 presets are registered" {
+test "all 20 drums and 20 presets are registered" {
     assert(BuiltinDrum.all().len() == 20u64)
-    assert(SynthParams.presets().len() == 16u64)
+    assert(SynthParams.presets().len() == 20u64)
     assert(note_name(60u8) == "C4")
     assert(is_in_scale(65u8, 4u8, .Phrygian))
 }
@@ -316,6 +316,9 @@ test "8-bit and 16-bit retro suites and cyberspace retro edition load cleanly" {
             "assets/suites/16bit/16bit_ym2612_organ.prismkit",
             "assets/suites/16bit/16bit_snes_strings.prismkit",
             "assets/suites/16bit/16bit_snes_choir.prismkit",
+            "assets/suites/16bit/16bit_snes_dist_guitar.prismkit",
+            "assets/suites/16bit/16bit_snes_harp.prismkit",
+            "assets/suites/16bit/16bit_snes_epiano.prismkit",
             "assets/suites/16bit/16bit_arcade_drum_kit.prismkit",
         ]
         for kp in kits_16 {
@@ -328,5 +331,14 @@ test "8-bit and 16-bit retro suites and cyberspace retro edition load cleanly" {
         assert(proj.name == "Cyberspace (8-Bit & 16-Bit Suite)")
         assert(proj.tracks.len() == 6u64)
         assert(proj.section_markers.len() == 4u64)
+
+        let txt16 = std.sys.Fs.read_text("assets/cyberspace_16bit.requiem.json") catch { _ => "" }
+        assert(txt16.len() > 1000u64)
+        let p16 = decode_project_json(txt16) catch { _ => Project.new_empty() }
+        assert(p16.name == "Cyberspace (Pure 16-Bit Genesis/SNES)")
+        assert(p16.tracks.len() == 5u64)
+        let sl_cnt: u64 = 0u64
+        for n in p16.patterns[0u64].notes { if n.slide { sl_cnt += 1u64 } }
+        assert(sl_cnt == 6u64)
     }
 }

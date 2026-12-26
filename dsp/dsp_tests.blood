@@ -10,9 +10,9 @@ priv fn rms_stereo(l: [f32], r: [f32]) -> f32 {
     std.f64.sqrt(sum / std.f64.max((l.len() * 2u64).to_f64(), 1.0)).to_f32()
 }
 
-test "all 16 synth presets (including 16-bit genesis fm) produce clean stereo audio" {
+test "all 20 synth presets (including majestic hybrid & 4-op fm) produce clean stereo audio" {
     let presets = requiem_core.SynthParams.presets()
-    assert(presets.len() == 16u64)
+    assert(presets.len() == 20u64)
     for pr in presets {
         let synth = RequiemSynth.new(44100.0)
         synth.note_on(60u8, 0.90, pr)
@@ -525,4 +525,48 @@ test "track freeze renders stereo buffer for fast playback and chromatic tuner d
         core.unfreeze_track(0u64)
         assert(!core.project.tracks[0u64].frozen)
     }
+}
+
+test "fl studio polyphonic pitch drop slides held B5 down to F#5 in both RequiemSynth and KitPlayer" {
+    // 1. RequiemSynth: hold B5 (83) for 0.10s, then trigger new B3 (59) + slide drop F#5 (78)!
+    // B5 MUST drop DOWN to F#5 (740 Hz), NOT slide upward +19 semitones from B3!
+    let synth = RequiemSynth.new(44100.0)
+    let pr = requiem_core.SynthParams.preset_sovereign_16bit_lead()
+    synth.note_on(83u8, 0.90, pr)
+    let tmp_l = Vec.filled(4410u64, 0.0f32)
+    let tmp_r = Vec.filled(4410u64, 0.0f32)
+    synth.render_block(pr, mut tmp_l.items.slice_mut(0u64, 4410u64), mut tmp_r.items.slice_mut(0u64, 4410u64), 1.0, 1.0)
+    // Verify initial pitch is B5 (~988 Hz)
+    let hz_before = detect_pitch_hz(tmp_l.view_of()[2000..4048], 44100.0)
+    assert(hz_before > 940.0 && hz_before < 1030.0)
+    // Trigger slide down to F#5 (78) over 80ms -> render 120ms -> pitch must land on F#5 (~740 Hz)!
+    synth.slide_to(78u8, 0.0, 0.90, 0.08)
+    let sl_l = Vec.filled(6144u64, 0.0f32)
+    let sl_r = Vec.filled(6144u64, 0.0f32)
+    synth.render_block(pr, mut sl_l.items.slice_mut(0u64, 6144u64), mut sl_r.items.slice_mut(0u64, 6144u64), 1.0, 1.0)
+    let hz_after = detect_pitch_hz(sl_l.view_of()[4000..6048], 44100.0)
+    assert(hz_after > 710.0 && hz_after < 775.0)
+
+    // 2. KitPlayer (16-Bit / 8-Bit Suite .prismkit): verify pitch slide drop from B5 (83) down to F#5 (78)!
+    let kl = Vec.filled(8192u64, 0.0f32)
+    let kr = Vec.filled(8192u64, 0.0f32)
+    for i in 0..8192u64 {
+        let v = std.f32.sin(i.to_f32() * 987.77 * std.f32.TAU / 44100.0) * 0.65
+        kl[i] = v; kr[i] = v
+    }
+    let kit = requiem_core.RequiemKit {
+        name: "SlideTestKit", source_plugin: "Test", is_drum_kit: false, release_secs: 0.05, ref_velocity: 0.85,
+        regions: [requiem_core.KitRegion { root_note: 83u8, lo_note: 0u8, hi_note: 127u8, lo_vel: 0.0, hi_vel: 1.0, one_shot: false, sample_rate: 44100u32, frame_offset: 0u64, frame_count: 8192u64, loop_start: .Some(0u64), loop_end: .Some(4465u64), free_ring: false }],
+        left: move kl, right: move kr,
+    }
+    let kp = KitPlayer.new(44100.0)
+    kp.set_kit(.Some(move kit))
+    kp.note_on(83u8, 0.90)
+    let k1_l = Vec.filled(2048u64, 0.0f32); let k1_r = Vec.filled(2048u64, 0.0f32)
+    kp.render_block(mut k1_l.items.slice_mut(0u64, 2048u64), mut k1_r.items.slice_mut(0u64, 2048u64), 1.0, 1.0)
+    kp.slide_to(78u8, 0.0, 0.90, 0.06)
+    let k2_l = Vec.filled(6144u64, 0.0f32); let k2_r = Vec.filled(6144u64, 0.0f32)
+    kp.render_block(mut k2_l.items.slice_mut(0u64, 6144u64), mut k2_r.items.slice_mut(0u64, 6144u64), 1.0, 1.0)
+    let khz = detect_pitch_hz(k2_l.view_of()[4000..6048], 44100.0)
+    assert(khz > 710.0 && khz < 775.0)
 }

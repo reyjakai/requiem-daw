@@ -29,6 +29,7 @@ pub enum PendingSongAction {
     NewProject
     LoadBossMetal
     LoadCyberspace
+    LoadCyberspace16Bit
     LoadCyberspaceRetro
     LoadStarterBeat
     LoadPath { path: str }
@@ -264,6 +265,7 @@ pub enum Msg {
     NewProject
     LoadBossMetal
     LoadCyberspace
+    LoadCyberspace16Bit
     LoadCyberspaceRetro
     LoadStarterBeat
     OpenFile
@@ -583,6 +585,23 @@ pub fn load_cyberspace_project() -> requiem_core.Project needs { std.sys.Fs } {
         }
     }
     requiem_core.Project.boss_battle_metal()
+}
+
+pub fn load_cyberspace_16bit_project() -> requiem_core.Project needs { std.sys.Fs } {
+    let paths = [
+        "assets/cyberspace_16bit.requiem.json",
+        "../assets/cyberspace_16bit.requiem.json",
+    ]
+    for p in paths {
+        let text = std.sys.Fs.read_text(p) catch { _ => "" }
+        if text.len() > 500u64 {
+            let parsed = requiem_core.decode_project_json(text) catch { _ => requiem_core.Project.default_starter_beat() }
+            if parsed.tracks.len() > 0u64 {
+                return parsed
+            }
+        }
+    }
+    load_cyberspace_project()
 }
 
 pub fn load_cyberspace_retro_project() -> requiem_core.Project needs { std.sys.Fs } {
@@ -1573,6 +1592,11 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             s.ctx_menu = .None
             s.request_song_action(.LoadCyberspace)
         }
+        .LoadCyberspace16Bit => {
+            s.open_menu = .None
+            s.ctx_menu = .None
+            s.request_song_action(.LoadCyberspace16Bit)
+        }
         .LoadCyberspaceRetro => {
             s.open_menu = .None
             s.ctx_menu = .None
@@ -1612,6 +1636,7 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 else if kind == 1u8 { s.request_song_action(.LoadStarterBeat) }
                 else if kind == 3u8 { s.request_song_action(.LoadBossMetal) }
                 else if kind == 5u8 { s.request_song_action(.LoadCyberspaceRetro) }
+                else if kind == 6u8 { s.request_song_action(.LoadCyberspace16Bit) }
                 else { s.request_song_action(.LoadPath { path: move path }) }
             } else {
                 s.status_msg = "Selected '${name}' — double-click or right-click -> Load to open"
@@ -3629,6 +3654,20 @@ priv fn DawState.execute_song_action(mut s: DawState, move action: PendingSongAc
             s.project_dirty = false
             s.autosave_dirty = false
             s.status_msg = "Loaded ${nm}"
+        }
+        .LoadCyberspace16Bit => {
+            s.core.playing = false
+            s.core.panic()
+            let p = load_cyberspace_16bit_project()
+            let nm = p.name.clone()
+            s.core.set_project(move p)
+            s.queue_track_loads()
+            s.core.seek_beat(0.0)
+            s.selected_track = 0u64
+            s.reset_view_for_project()
+            s.project_dirty = false
+            s.autosave_dirty = false
+            s.status_msg = "Loaded ${nm} (Pure 16-Bit Genesis/SNES + FL Slide Drops!)"
         }
         .LoadCyberspaceRetro => {
             s.core.playing = false

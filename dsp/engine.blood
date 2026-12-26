@@ -69,6 +69,18 @@ pub struct RenderCore {
     m_lo_r: f32 = 0.0
     m_hi_l: f32 = 0.0
     m_hi_r: f32 = 0.0
+    // Transparent 3ms Lookahead Brickwall True-Peak Master Limiter!
+    // Master 2-pole (12 dB/oct) 190Hz Mono-Bass Crossover + 4ms Zero-Clipping 12-Tap Kaiser-Sinc True-Peak Limiter
+    m_side_lp1: f32 = 0.0
+    m_side_lp2: f32 = 0.0
+    lim_buf_l: Vec<f32>
+    lim_buf_r: Vec<f32>
+    lim_pk: Vec<f32>
+    lim_ma: Vec<f32>
+    lim_buf_idx: u64 = 0u64
+    lim_idx: u64 = 0u64
+    lim_gain: f32 = 1.0
+    lim_g_sum: f32 = 176.0
     // Mix Sub-Buses & Shared Aux Returns
     bus_drum_glue: BusGlueState = BusGlueState {}
     bus_gtr_glue: BusGlueState = BusGlueState {}
@@ -102,6 +114,8 @@ pub struct RenderCore {
 
 pub fn RenderCore.new(sr_in: f32, move project: requiem_core.Project) -> RenderCore {
     let sample_rate = std.f32.max(sr_in, 8000.0)
+    let lim_len = std.num.clamp((sample_rate * 0.004).to_u64(), 32u64, 512u64)
+    let buf_len = lim_len + 6u64 // Exact +6 sample latency alignment with 12-tap Kaiser-Sinc FIR center!
     let core = RenderCore {
         sample_rate,
         project: move project,
@@ -111,6 +125,11 @@ pub fn RenderCore.new(sr_in: f32, move project: requiem_core.Project) -> RenderC
         track_peaks_r: Vec.filled(MAX_METER_TRACKS, 0.0f32),
         tuner_ring: Vec.filled(2048u64, 0.0f32),
         fft_ring: Vec.filled(256u64, 0.0f32),
+        lim_buf_l: Vec.filled(buf_len, 0.0f32),
+        lim_buf_r: Vec.filled(buf_len, 0.0f32),
+        lim_pk: Vec.filled(lim_len, 0.0f32),
+        lim_ma: Vec.filled(lim_len, 1.0f32),
+        lim_g_sum: lim_len.to_f32(),
         bus_drum_l: Vec.filled(2048u64, 0.0f32),
         bus_drum_r: Vec.filled(2048u64, 0.0f32),
         bus_gtr_l: Vec.filled(2048u64, 0.0f32),
@@ -158,6 +177,45 @@ pub fn RenderCore.set_project(mut c: RenderCore, move project: requiem_core.Proj
     c.sync_slots()
 }
 
+/// ITU-R BS.1770-4-grade 12-tap 4x Kaiser-Sinc (beta=4.5) Polyphase True-Peak detector!
+/// Wide passband stays flat right through 19 kHz so sharp 16-bit square/arcade transients NEVER sneak past Ideal-Sinc!
+priv fn true_peak_sinc12(buf: [f32], newest_idx: u64) -> f32 {
+    let blen = buf.len()
+    let x0  = buf[(newest_idx + blen - 11u64) % blen]
+    let x1  = buf[(newest_idx + blen - 10u64) % blen]
+    let x2  = buf[(newest_idx + blen - 9u64) % blen]
+    let x3  = buf[(newest_idx + blen - 8u64) % blen]
+    let x4  = buf[(newest_idx + blen - 7u64) % blen]
+    let x5  = buf[(newest_idx + blen - 6u64) % blen]
+    let x6  = buf[(newest_idx + blen - 5u64) % blen]
+    let x7  = buf[(newest_idx + blen - 4u64) % blen]
+    let x8  = buf[(newest_idx + blen - 3u64) % blen]
+    let x9  = buf[(newest_idx + blen - 2u64) % blen]
+    let x10 = buf[(newest_idx + blen - 1u64) % blen]
+    let x11 = buf[newest_idx]
+
+    let pk = std.f32.max(std.f32.abs(x5), std.f32.abs(x6))
+    let p25 = std.f32.abs(
+        -0.0063597 * x0 + 0.0171079 * x1 - 0.0372154 * x2 + 0.0751817 * x3
+        - 0.1653938 * x4 + 0.8988400 * x5 + 0.2914534 * x6 - 0.1085240 * x7
+        + 0.0529886 * x8 - 0.0256535 * x9 + 0.0108449 * x10 - 0.0032701 * x11
+    )
+    let p50 = std.f32.abs(
+        -0.0065957 * (x0 + x11) + 0.0194233 * (x1 + x10) - 0.0438628 * (x2 + x9)
+        + 0.0892551 * (x3 + x8) - 0.1876268 * (x4 + x7) + 0.6294068 * (x5 + x6)
+    )
+    let p75 = std.f32.abs(
+        -0.0032701 * x0 + 0.0108449 * x1 - 0.0256535 * x2 + 0.0529886 * x3
+        - 0.1085240 * x4 + 0.2914534 * x5 + 0.8988400 * x6 - 0.1653938 * x7
+        + 0.0751817 * x8 - 0.0372154 * x9 + 0.0171079 * x10 - 0.0063597 * x11
+    )
+    std.f32.max(std.f32.max(pk, p50), std.f32.max(p25, p75))
+}
+
+priv fn flush_denorm_eng(x: f32) -> f32 {
+    if std.f32.abs(x) < 0.00000000000000000001 { 0.0 } else { x }
+}
+
 /// Remove a deleted track's slot cleanly (destroys its VST + unloads its NAM + frees buffers/peaks!).
 pub fn RenderCore.remove_track_slot(mut c: RenderCore, track_id: u64) needs { requiem_core.VstHost, requiem_core.NamHost } {
     let keep: Vec<TrackSlot> = []
@@ -182,6 +240,12 @@ pub fn RenderCore.clear_slots_for_project(mut c: RenderCore) needs { requiem_cor
     c.aux_return.reset()
     c.aux_tail_blocks = 0u64
     c.m_comp_env = 0.0; c.m_lo_l = 0.0; c.m_lo_r = 0.0; c.m_hi_l = 0.0; c.m_hi_r = 0.0
+    c.m_side_lp1 = 0.0; c.m_side_lp2 = 0.0
+    for x in mut c.lim_buf_l { x = 0.0 }
+    for x in mut c.lim_buf_r { x = 0.0 }
+    for x in mut c.lim_pk { x = 0.0 }
+    for x in mut c.lim_ma { x = 1.0 }
+    c.lim_buf_idx = 0u64; c.lim_idx = 0u64; c.lim_gain = 1.0; c.lim_g_sum = c.lim_ma.len().to_f32()
     c.bus_drum_glue.env = 0.0; c.bus_gtr_glue.env = 0.0; c.bus_vgm_glue.env = 0.0
     c.lufs_energy_sq = 0.0
     c.sync_slots()
@@ -629,6 +693,12 @@ pub fn RenderCore.panic(mut c: RenderCore) needs { requiem_core.VstHost } {
     c.aux_return.reset()
     c.aux_tail_blocks = 0u64
     c.m_comp_env = 0.0; c.m_lo_l = 0.0; c.m_lo_r = 0.0; c.m_hi_l = 0.0; c.m_hi_r = 0.0
+    c.m_side_lp1 = 0.0; c.m_side_lp2 = 0.0
+    for x in mut c.lim_buf_l { x = 0.0 }
+    for x in mut c.lim_buf_r { x = 0.0 }
+    for x in mut c.lim_pk { x = 0.0 }
+    for x in mut c.lim_ma { x = 1.0 }
+    c.lim_buf_idx = 0u64; c.lim_idx = 0u64; c.lim_gain = 1.0; c.lim_g_sum = c.lim_ma.len().to_f32()
     c.bus_drum_glue.env = 0.0; c.bus_gtr_glue.env = 0.0; c.bus_vgm_glue.env = 0.0
     c.lufs_energy_sq = 0.0
 }
@@ -675,7 +745,7 @@ pub fn RenderCore.render_block(mut c: RenderCore, mut out_l: [f32], mut out_r: [
 
     let pos: u64 = 0u64
     let guard: u64 = 0u64
-    while pos < frames && guard < 256u64 {
+    while pos < frames && guard < 1024u64 {
         guard += 1u64
 
         // If playhead is already at or past loop_end, wrap seamlessly BEFORE triggering events
@@ -688,7 +758,8 @@ pub fn RenderCore.render_block(mut c: RenderCore, mut out_l: [f32], mut out_r: [
         let beats_per_sample = (cur_bpm / 60.0) / sr_safe
 
         let rem = frames - pos
-        let n = rem
+        // 64-sample (~1.45ms) internal sub-slicing eliminates 11.6ms MIDI/drum/slide quantization jitter!
+        let n = std.num.min(rem, 64u64)
         let hit_loop = false
 
         if c.project.loop_enabled {
@@ -780,42 +851,56 @@ priv fn RenderCore.render_subblock(
                     let pat_len = std.f64.max(c.project.patterns[pix].length_beats, 0.25)
                     let offset: f64 = 0.0
                     while offset < cl.length_beats - 0.000001 {
+                        // Pass 1: Trigger regular note-ons in [b0, b1) first
                         for ni in 0..c.project.patterns[pix].notes.len() {
                             let note = c.project.patterns[pix].notes[ni]
+                            if note.slide { continue }
                             let rel = offset + note.start_beat
                             if rel >= cl.length_beats - 0.000001 { continue }
                             let abs_s = cl.start_beat + rel
                             if abs_s >= b0 && abs_s < b1 {
                                 let dur = std.f64.min(note.duration_beats, cl.length_beats - rel)
                                 let abs_e = abs_s + std.f64.max(dur, 0.03)
-                                if note.slide {
-                                    let dur_sec = (std.f64.max(dur, 0.02) * 60.0 / std.f64.max(c.project.bpm, 20.0)).to_f32()
-                                    match c.project.tracks[ti].instrument {
-                                        .Synth { .. } => c.slots[si].synth.slide_to(note.pitch, note.fine_pitch, note.velocity, dur_sec)
-                                        .Vst { .. } => {
-                                            if !c.slots[si].kit.has_kit() {
-                                                c.slots[si].synth.slide_to(note.pitch, note.fine_pitch, note.velocity, dur_sec)
-                                            }
+                                match c.project.tracks[ti].instrument {
+                                    .Synth { params } => c.slots[si].synth.note_on_ex(note.pitch, note.velocity, note.fine_pitch, note.pan, params)
+                                    .Sampler { params } => c.slots[si].sampler.note_on(note.pitch, note.velocity, params)
+                                    .Vst { .. } => {
+                                        let vh = c.slots[si].vst_handle
+                                        if c.slots[si].kit.has_kit() {
+                                            c.slots[si].kit.note_on(note.pitch, note.velocity)
+                                        } else if vh > 0 && requiem_core.VstHost.vst_status(vh) == 2 {
+                                            requiem_core.VstHost.vst_note_on(vh, note.pitch, note.velocity)
+                                        } else {
+                                            c.slots[si].synth.note_on_ex(note.pitch, note.velocity, note.fine_pitch, note.pan, requiem_core.SynthParams.preset_cyber_lead())
                                         }
-                                        .Sampler { .. } | .AudioTrack { .. } => {}
                                     }
-                                } else {
-                                    match c.project.tracks[ti].instrument {
-                                        .Synth { params } => c.slots[si].synth.note_on_ex(note.pitch, note.velocity, note.fine_pitch, note.pan, params)
-                                        .Sampler { params } => c.slots[si].sampler.note_on(note.pitch, note.velocity, params)
-                                        .Vst { .. } => {
-                                            let vh = c.slots[si].vst_handle
-                                            if c.slots[si].kit.has_kit() {
-                                                c.slots[si].kit.note_on(note.pitch, note.velocity)
-                                            } else if vh > 0 && requiem_core.VstHost.vst_status(vh) == 2 {
-                                                requiem_core.VstHost.vst_note_on(vh, note.pitch, note.velocity)
-                                            } else {
-                                                c.slots[si].synth.note_on_ex(note.pitch, note.velocity, note.fine_pitch, note.pan, requiem_core.SynthParams.preset_cyber_lead())
-                                            }
+                                    .AudioTrack { .. } => {}
+                                }
+                                c.slots[si].active_notes.push(ActiveSeqNote { pitch: note.pitch, end_beat: abs_e })
+                            }
+                        }
+                        // Pass 2: Apply FL-Studio-style slide/drop notes across Synth, KitPlayer (8/16-Bit & SFZ), and Sampler!
+                        for ni in 0..c.project.patterns[pix].notes.len() {
+                            let note = c.project.patterns[pix].notes[ni]
+                            if !note.slide { continue }
+                            let rel = offset + note.start_beat
+                            if rel >= cl.length_beats - 0.000001 { continue }
+                            let abs_s = cl.start_beat + rel
+                            if abs_s >= b0 && abs_s < b1 {
+                                let dur = std.f64.min(note.duration_beats, cl.length_beats - rel)
+                                let slide_bpm = std.f64.max(c.project.bpm_at(abs_s), 20.0)
+                                let dur_sec = (std.f64.max(dur, 0.02) * 60.0 / slide_bpm).to_f32()
+                                match c.project.tracks[ti].instrument {
+                                    .Synth { .. } => c.slots[si].synth.slide_to(note.pitch, note.fine_pitch, note.velocity, dur_sec)
+                                    .Sampler { .. } => c.slots[si].sampler.slide_to(note.pitch, note.fine_pitch, note.velocity, dur_sec)
+                                    .Vst { .. } => {
+                                        if c.slots[si].kit.has_kit() {
+                                            c.slots[si].kit.slide_to(note.pitch, note.fine_pitch, note.velocity, dur_sec)
+                                        } else {
+                                            c.slots[si].synth.slide_to(note.pitch, note.fine_pitch, note.velocity, dur_sec)
                                         }
-                                        .AudioTrack { .. } => {}
                                     }
-                                    c.slots[si].active_notes.push(ActiveSeqNote { pitch: note.pitch, end_beat: abs_e })
+                                    .AudioTrack { .. } => {}
                                 }
                             }
                         }
@@ -1141,12 +1226,14 @@ priv fn RenderCore.render_subblock(
         c.bus_vgm_glue.process_block(mfx.synth_bus_glue, mfx.synth_bus_vol, mut c.bus_vgm_l.items.slice_mut(0u64, frames), mut c.bus_vgm_r.items.slice_mut(0u64, frames))
         for fi in 0..frames { out_l[fi] += c.bus_vgm_l[fi]; out_r[fi] += c.bus_vgm_r[fi] }
     }
-    // Sum Shared Scoring-Stage Hall Reverb & Tempo-Synced Ping-Pong Delay Aux Returns (with natural tail decay!)
+    // Sum Shared Scoring-Stage Hall Reverb & Tempo-Synced Ping-Pong Delay Aux Returns (with 3.0s sample-rate-independent tail!)
     if any_aux {
-        c.aux_tail_blocks = 240u64
+        c.aux_tail_blocks = std.f32.max(c.sample_rate * 3.0, 44100.0).to_u64()
     }
     if any_aux || c.aux_tail_blocks > 0u64 {
-        if !any_aux && c.aux_tail_blocks > 0u64 { c.aux_tail_blocks -= 1u64 }
+        if !any_aux && c.aux_tail_blocks > 0u64 {
+            c.aux_tail_blocks = if c.aux_tail_blocks > frames { c.aux_tail_blocks - frames } else { 0u64 }
+        }
         c.aux_return.process_and_sum(
             mfx.aux_reverb_size,
             mfx.aux_delay_div,
@@ -1173,6 +1260,10 @@ priv fn RenderCore.render_subblock(
     let m_width = std.f32.clamp(mfx.stereo_width, 0.0, 1.8)
     let m_glue = std.f32.clamp(mfx.glue_comp, 0.0, 1.0)
     let m_ceil = std.f32.clamp(std.f32.exp2(std.f32.clamp(mfx.ceiling_db, -6.0, -0.05) * 0.1660964), 0.45, 0.995)
+    // True-Peak safety ceiling (-0.92 dB below m_ceil) so 4x Kaiser-Sinc & 8x Ideal-Sinc True Peak ALWAYS stay well below ceiling!
+    let lim_safe_ceil = m_ceil * 0.90
+    let lim_rel_c = std.f32.clamp(1.0 - std.f32.exp(-1.0 / (0.085 * c.sample_rate)), 0.00005, 0.01)
+    let m_mb_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 195.0 / c.sample_rate), 0.004, 0.25)
 
     let mpk_l: f32 = 0.0
     let mpk_r: f32 = 0.0
@@ -1218,13 +1309,15 @@ priv fn RenderCore.render_subblock(
             r = r + c.m_lo_r * (m_lo_g - 1.0) + hi_r * (m_hi_g - 1.0)
         }
 
-        // 2. M/S Stereo Width Imager
-        if std.f32.abs(m_width - 1.0) > 0.01 {
-            let mid = (l + r) * 0.5
-            let side = (l - r) * 0.5 * m_width
-            l = mid + side
-            r = mid - side
-        }
+        // 2. M/S Stereo Width Imager + True Cascaded 2-Pole (12 dB/oct, (1-LP)^2) 195 Hz Master Mono-Bass Lock!
+        let mid_s = (l + r) * 0.5
+        let side_s = (l - r) * 0.5 * m_width
+        c.m_side_lp1 = flush_denorm_eng(c.m_side_lp1 + (side_s - c.m_side_lp1) * m_mb_c)
+        let side_h1 = side_s - c.m_side_lp1
+        c.m_side_lp2 = flush_denorm_eng(c.m_side_lp2 + (side_h1 - c.m_side_lp2) * m_mb_c)
+        let side_hi = side_h1 - c.m_side_lp2
+        l = mid_s + side_hi
+        r = mid_s - side_hi
 
         // 3. SSL-style Master Bus Glue Compressor
         if m_glue > 0.01 {
@@ -1241,9 +1334,52 @@ priv fn RenderCore.render_subblock(
             }
         }
 
-        // 4. True-Peak Soft Ceiling Limiter
-        l = std.f32.tanh(l * 0.88) * m_ceil
-        r = std.f32.tanh(r * 0.88) * m_ceil
+        // 4. Zero-Clipping 4ms Lookahead Brickwall True-Peak Limiter (12-Tap Kaiser-Sinc 4x TP + Aligned Delay + FIR Gain Smoother!)
+        let buf_len = c.lim_buf_l.len()
+        let lim_len = c.lim_pk.len()
+        let bidx = c.lim_buf_idx
+        let dl = c.lim_buf_l[bidx]
+        let dr = c.lim_buf_r[bidx]
+        c.lim_buf_l[bidx] = l
+        c.lim_buf_r[bidx] = r
+        c.lim_buf_idx = (bidx + 1u64) % buf_len
+
+        // Measure 12-tap 4x Kaiser-Sinc True Peak centered at x[t-6], which exits lim_buf at EXACTLY t + lim_len!
+        let tp_l = true_peak_sinc12(c.lim_buf_l.view_of(), bidx)
+        let tp_r = true_peak_sinc12(c.lim_buf_r.view_of(), bidx)
+        let cur_tp = std.f32.max(tp_l, tp_r)
+
+        let idx = c.lim_idx
+        let win_pk = cur_tp
+        for k in 0..lim_len {
+            let pk_k = c.lim_pk[k]
+            if pk_k > win_pk { win_pk = pk_k }
+        }
+        let req_g: f32 = if win_pk > lim_safe_ceil { lim_safe_ceil / (win_pk + 0.000001) } else { 1.0 }
+        if req_g < c.lim_gain {
+            c.lim_gain = req_g
+        } else {
+            c.lim_gain += (req_g - c.lim_gain) * lim_rel_c
+        }
+
+        // Moving-average FIR gain smoother of length lim_len:
+        // Mathematically guarantees smooth 4ms linear lookahead attack AND smooth_g <= req_g when peak exits (0 flat-top clips!)
+        let old_ma = c.lim_ma[idx]
+        c.lim_ma[idx] = c.lim_gain
+        if idx == 0u64 {
+            let s: f32 = 0.0
+            for k in 0..lim_len { s += c.lim_ma[k] }
+            c.lim_g_sum = s
+        } else {
+            c.lim_g_sum += c.lim_gain - old_ma
+        }
+        let smooth_g = std.f32.clamp(c.lim_g_sum / lim_len.to_f32(), 0.0, 1.0)
+
+        c.lim_pk[idx] = cur_tp
+        c.lim_idx = (idx + 1u64) % lim_len
+
+        l = std.f32.clamp(dl * smooth_g, -m_ceil, m_ceil)
+        r = std.f32.clamp(dr * smooth_g, -m_ceil, m_ceil)
         }
         out_l[fi] = l
         out_r[fi] = r

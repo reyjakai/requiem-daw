@@ -94,13 +94,14 @@ pub fn draw_browser(s: DawState, mut v: ui.View<Msg>) {
 
         v.scroll("br_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
             // 1. Example Songs (Double-Click or Right-Click -> Load; single click only selects!)
-            let ex_lbl = if s.sec_examples { "v  Example Songs (4)" } else { ">  Example Songs (4)" }
+            let ex_lbl = if s.sec_examples { "v  Example Songs (5)" } else { ">  Example Songs (5)" }
             v.button_styled("sec_ex", ex_lbl, sec_st, .ToggleBrowserSec { sec: 0u8 })
             if s.sec_examples {
                 v.text("ex_hint", "Dbl-click or R-click -> Load", hint_st)
                 let ex_items: [(u8, str, str)] = [
                     (3u8, "Crimson Citadel", "Crimson Citadel Boss (180 BPM)"),
                     (0u8, "Cyberspace (DP3Softworks)", "Cyberspace (DP3Softworks)"),
+                    (6u8, "Cyberspace (Pure 16-Bit)", "Cyberspace (Pure 16-Bit Genesis/SNES)"),
                     (5u8, "Cyberspace (8/16-Bit Suite)", "Cyberspace (8-Bit & 16-Bit Suite)"),
                     (1u8, "Nocturne Starter Beat", "Nocturne Starter Beat"),
                 ]
@@ -375,6 +376,8 @@ pub fn draw_browser(s: DawState, mut v: ui.View<Msg>) {
                         draw_pill(mut v, "ctx_ld", "Load Song", true, c_emerald(), .LoadBossMetal)
                     } else if ctx.kind == 5u8 {
                         draw_pill(mut v, "ctx_ld", "Load Song", true, c_emerald(), .LoadCyberspaceRetro)
+                    } else if ctx.kind == 6u8 {
+                        draw_pill(mut v, "ctx_ld", "Load Song", true, c_emerald(), .LoadCyberspace16Bit)
                     } else if ctx.kind == 4u8 {
                         draw_pill(mut v, "ctx_ld", "Use", true, c_emerald(), .LoadKitPath { path: ctx.path.clone() })
                         draw_pill(mut v, "ctx_add", "+Track", false, c_crimson(), .AddKitTrackPath { path: ctx.path.clone() })

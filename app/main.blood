@@ -127,6 +127,168 @@ pub fn main() -> u8 {
                 let _ = std.sys.Stdio.write_out(std.bytes.of_str("Rendered Cyberspace 8/16-Bit Suite WAV: ${out_path}\n").view_of()) catch { _ => () }
                 return 0u8
             }
+            if args[i] == "--render-16bit-cyberspace" && i + 1u64 < args.len() {
+                let out_path = args[i + 1u64]
+                let proj = load_cyberspace_16bit_project()
+                proj.loop_enabled = false
+                let core = requiem_dsp.RenderCore.new(44100.0, move proj)
+                for ti in 0..core.project.tracks.len() {
+                    let tid = core.project.tracks[ti].id
+                    if core.project.tracks[ti].instrument is .Vst { params } {
+                        if params.kit_path is .Some(kp) {
+                            if load_kit_resolved(kp) is .Some(kit) {
+                                core.set_track_kit(tid, .Some(move kit))
+                            }
+                        }
+                    }
+                }
+                // Render beats 32..72 (17.1s @ 140 BPM) right across the iconic beat 48.75 B5 -> F#5 FL Slide Drop!
+                core.seek_beat(32.0)
+                core.playing = true
+                let total_f: u64 = 44100u64 * 18u64
+                let l = Vec.filled(total_f, 0.0f32)
+                let r = Vec.filled(total_f, 0.0f32)
+                let pos: u64 = 0u64
+                while pos < total_f {
+                    let n = std.num.min(512u64, total_f - pos)
+                    core.render_block(mut l.items.slice_mut(pos, pos + n), mut r.items.slice_mut(pos, pos + n))
+                    pos += n
+                }
+                // Gentle excerpt fade-in (120ms) and smooth 750ms cosine fade-out to silence
+                let fin_n: u64 = 5292u64
+                for fi in 0..fin_n {
+                    let g = fi.to_f32() / fin_n.to_f32()
+                    l[fi] *= g; r[fi] *= g
+                }
+                let fout_n: u64 = 33075u64
+                for fi in 0..fout_n {
+                    let t = fi.to_f32() / fout_n.to_f32()
+                    let g = 0.5 + 0.5 * std.f32.cos(t * std.f32.PI)
+                    let ix = total_f - fout_n + fi
+                    l[ix] *= g; r[ix] *= g
+                }
+                let wav = requiem_dsp.encode_wav_pcm16(l.view_of(), r.view_of(), 44100u32)
+                let _ = std.sys.Fs.write(out_path, wav) catch { _ => return 1u8 }
+                let _ = std.sys.Stdio.write_out(std.bytes.of_str("Rendered Pure 16-Bit Cyberspace (beats 32..72 w/ Slide Drop): ${out_path}\n").view_of()) catch { _ => () }
+                return 0u8
+            }
+            if args[i] == "--render-majestic" && i + 1u64 < args.len() {
+                let out_path = args[i + 1u64]
+                // 23-second Majestic Cathedral Synth Showcase: Cathedral Elysium + Obsidian Brass + Aether Crystal Harp + Sovereign 16-Bit Lead w/ Slide Drop!
+                let p = requiem_core.Project {
+                    name: "Cathedral Elysium — RequiemSynth Showcase",
+                    bpm: 96.0,
+                    loop_enabled: false,
+                    loop_end_beat: 36.0,
+                    master_volume: 0.72,
+                    master_fx: requiem_core.MasterFxParams {
+                        glue_comp: 0.22, low_db: 0.6, high_db: 2.2, stereo_width: 1.14, ceiling_db: -0.8,
+                        aux_reverb_size: 0.86, aux_delay_div: 1u8, aux_delay_fb: 0.36,
+                    },
+                }
+                // Progression (8 bars @ 96 BPM = 20s): Em9 -> Cmaj9 -> Gmaj7 -> Dadd9 -> Em9 -> Cmaj7 -> Am9 -> B7sus4->B7 -> Em!
+                let pad_pid = p.alloc_id()
+                let pad_pat = requiem_core.Pattern.new(pad_pid, "Elysium Pad", 32.0)
+                let chords: [(f64, f64, [u8])] = [
+                    (0.0, 4.0, [40u8, 52u8, 59u8, 62u8, 66u8, 67u8]),  // Em9
+                    (4.0, 4.0, [36u8, 48u8, 55u8, 59u8, 62u8, 64u8]),  // Cmaj9
+                    (8.0, 4.0, [43u8, 55u8, 59u8, 62u8, 66u8]),        // Gmaj7
+                    (12.0, 4.0, [38u8, 50u8, 57u8, 62u8, 64u8, 66u8]), // Dadd9
+                    (16.0, 4.0, [40u8, 52u8, 59u8, 64u8, 67u8, 71u8]), // Em (soaring)
+                    (20.0, 4.0, [36u8, 48u8, 55u8, 60u8, 64u8, 71u8]), // Cmaj7
+                    (24.0, 2.0, [45u8, 52u8, 60u8, 64u8, 71u8]),       // Am9
+                    (26.0, 2.0, [47u8, 54u8, 59u8, 63u8, 66u8]),       // B7
+                    (28.0, 4.0, [40u8, 52u8, 59u8, 64u8, 67u8, 76u8]), // Em Finale!
+                ]
+                for ch in chords {
+                    for pt in ch.2 {
+                        let nid = p.alloc_id()
+                        pad_pat.notes.push(requiem_core.Note { id: nid, pitch: pt, start_beat: ch.0, duration_beats: ch.1 - 0.05, velocity: 0.76 })
+                    }
+                }
+                p.patterns.push(move pad_pat)
+
+                // Track 2: Obsidian Analog Brass majestic low swells on bars 5-8
+                let br_pid = p.alloc_id()
+                let br_pat = requiem_core.Pattern.new(br_pid, "Obsidian Brass", 32.0)
+                let br_chords: [(f64, f64, [u8])] = [
+                    (16.0, 3.9, [40u8, 47u8, 52u8, 55u8]),
+                    (20.0, 3.9, [36u8, 43u8, 48u8, 52u8]),
+                    (24.0, 1.9, [45u8, 52u8, 57u8]),
+                    (26.0, 1.9, [47u8, 54u8, 59u8, 63u8]),
+                    (28.0, 3.9, [40u8, 47u8, 52u8, 59u8]),
+                ]
+                for bc in br_chords {
+                    for pt in bc.2 {
+                        let nid = p.alloc_id()
+                        br_pat.notes.push(requiem_core.Note { id: nid, pitch: pt, start_beat: bc.0, duration_beats: bc.1, velocity: 0.84 })
+                    }
+                }
+                p.patterns.push(move br_pat)
+
+                // Track 3: Aether Crystal Harp cascading 8th-note arpeggios
+                let hp_pid = p.alloc_id()
+                let hp_pat = requiem_core.Pattern.new(hp_pid, "Aether Harp", 32.0)
+                let arp_seq: [[u8]] = [
+                    [64u8, 67u8, 71u8, 74u8, 78u8, 74u8, 71u8, 67u8],
+                    [60u8, 64u8, 67u8, 71u8, 74u8, 71u8, 67u8, 64u8],
+                    [67u8, 71u8, 74u8, 78u8, 83u8, 78u8, 74u8, 71u8],
+                    [62u8, 66u8, 69u8, 74u8, 76u8, 74u8, 69u8, 66u8],
+                ]
+                for bar in 0..7u64 {
+                    let row = arp_seq[bar % 4u64]
+                    for s in 0..8u64 {
+                        let nid = p.alloc_id()
+                        hp_pat.notes.push(requiem_core.Note { id: nid, pitch: row[s], start_beat: bar.to_f64() * 4.0 + s.to_f64() * 0.5, duration_beats: 0.75, velocity: 0.62 + (s % 2u64).to_f32() * 0.10 })
+                    }
+                }
+                p.patterns.push(move hp_pat)
+
+                // Track 4: Sovereign 16-Bit Lead soaring melody + expressive FL Slide Drop at climax (beat 26.5 -> 27.5)!
+                let ld_pid = p.alloc_id()
+                let ld_pat = requiem_core.Pattern.new(ld_pid, "Sovereign Lead", 32.0)
+                let mel: [(f64, f64, u8, bool)] = [
+                    (8.0, 1.5, 71u8, false), (9.5, 0.5, 74u8, false), (10.0, 2.0, 76u8, false),
+                    (12.0, 1.5, 74u8, false), (13.5, 0.5, 71u8, false), (14.0, 2.0, 69u8, false),
+                    (16.0, 1.5, 76u8, false), (17.5, 0.5, 79u8, false), (18.0, 2.0, 83u8, false),
+                    (20.0, 1.5, 79u8, false), (21.5, 0.5, 76u8, false), (22.0, 2.0, 74u8, false),
+                    (24.0, 1.0, 72u8, false), (25.0, 1.0, 76u8, false),
+                    (26.0, 2.0, 83u8, false), (27.0, 0.85, 75u8, true), // Expressive B5 -> D#5 FL Slide Drop!
+                    (28.0, 3.8, 76u8, false),
+                ]
+                for mn in mel {
+                    let nid = p.alloc_id()
+                    ld_pat.notes.push(requiem_core.Note { id: nid, pitch: mn.2, start_beat: mn.0, duration_beats: mn.1, velocity: 0.88, slide: mn.3 })
+                }
+                p.patterns.push(move ld_pat)
+
+                let tid1 = p.alloc_id(); let cid1 = p.alloc_id()
+                p.tracks.push(requiem_core.Track { id: tid1, name: "Cathedral Elysium", color: requiem_core.track_palette(0u64), instrument: .Synth { params: requiem_core.SynthParams.preset_cathedral_elysium() }, volume: 0.74, clips: [requiem_core.PlaylistClip { id: cid1, pattern_id: pad_pid, start_beat: 0.0, length_beats: 32.0 }] })
+                let tid2 = p.alloc_id(); let cid2 = p.alloc_id()
+                p.tracks.push(requiem_core.Track { id: tid2, name: "Obsidian Brass", color: requiem_core.track_palette(1u64), instrument: .Synth { params: requiem_core.SynthParams.preset_obsidian_brass() }, volume: 0.70, clips: [requiem_core.PlaylistClip { id: cid2, pattern_id: br_pid, start_beat: 0.0, length_beats: 32.0 }] })
+                let tid3 = p.alloc_id(); let cid3 = p.alloc_id()
+                p.tracks.push(requiem_core.Track { id: tid3, name: "Aether Harp", color: requiem_core.track_palette(2u64), instrument: .Synth { params: requiem_core.SynthParams.preset_aether_harp() }, volume: 0.68, clips: [requiem_core.PlaylistClip { id: cid3, pattern_id: hp_pid, start_beat: 0.0, length_beats: 32.0 }] })
+                let tid4 = p.alloc_id(); let cid4 = p.alloc_id()
+                p.tracks.push(requiem_core.Track { id: tid4, name: "Sovereign Lead", color: requiem_core.track_palette(3u64), instrument: .Synth { params: requiem_core.SynthParams.preset_sovereign_16bit_lead() }, volume: 0.74, clips: [requiem_core.PlaylistClip { id: cid4, pattern_id: ld_pid, start_beat: 0.0, length_beats: 32.0 }] })
+
+                let core = requiem_dsp.RenderCore.new(44100.0, move p)
+                let rendered = core.render_offline_stereo(24.0, false)
+                let ml = rendered.0
+                let mr = rendered.1
+                let mlen = std.num.min(ml.len(), mr.len())
+                // Graceful 1.2s cosine cathedral reverb tail fade-out to silence
+                let mf_n = std.num.min(52920u64, mlen / 4u64)
+                for fi in 0..mf_n {
+                    let t = fi.to_f32() / mf_n.to_f32()
+                    let g = 0.5 + 0.5 * std.f32.cos(t * std.f32.PI)
+                    let ix = mlen - mf_n + fi
+                    ml[ix] *= g; mr[ix] *= g
+                }
+                let wav = requiem_dsp.encode_wav_pcm16(ml.view_of(), mr.view_of(), 44100u32)
+                let _ = std.sys.Fs.write(out_path, wav) catch { _ => return 1u8 }
+                let _ = std.sys.Stdio.write_out(std.bytes.of_str("Rendered Majestic Synth Showcase WAV: ${out_path}\n").view_of()) catch { _ => () }
+                return 0u8
+            }
             if args[i] == "--render-boss" && i + 1u64 < args.len() {
                 let out_path = args[i + 1u64]
                 let proj = requiem_core.Project.boss_battle_metal()
