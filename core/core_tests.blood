@@ -447,3 +447,35 @@ test "idempotent swing quantize, scale snap, chord stamper, and metal riff gener
     stamp_metal_riff(mut p, 0u64, 4u8, .Phrygian, .DjentSyncopated)
     assert(p.patterns[0u64].notes.len() >= 32u64)
 }
+
+test "Piano Roll Reverse/Flip/DoubleTime/HalfTime tools, AudioClip reversed JSON, and odd-meter templates" {
+    let p = Project.new_empty()
+    p.patterns[0u64].notes = [
+        Note { id: 1u64, pitch: 60u8, start_beat: 0.0, duration_beats: 1.0, velocity: 0.9 },
+        Note { id: 2u64, pitch: 72u8, start_beat: 1.0, duration_beats: 1.0, velocity: 0.9 },
+    ]
+    let sel: [u64] = []
+    assert(apply_pr_tool(mut p, 0u64, sel, .Reverse) == 2u64)
+    assert(std.f64.abs(p.patterns[0u64].notes[0u64].start_beat - 1.0) < 0.01)
+    assert(std.f64.abs(p.patterns[0u64].notes[1u64].start_beat - 0.0) < 0.01)
+    assert(apply_pr_tool(mut p, 0u64, sel, .FlipVertical) == 2u64)
+    assert(p.patterns[0u64].notes[0u64].pitch == 72u8 && p.patterns[0u64].notes[1u64].pitch == 60u8)
+    assert(apply_pr_tool(mut p, 0u64, sel, .DoubleTime) == 2u64)
+    assert(std.f64.abs(p.patterns[0u64].notes[0u64].duration_beats - 0.5) < 0.01)
+    assert(apply_pr_tool(mut p, 0u64, sel, .HalfTime) == 2u64)
+    assert(std.f64.abs(p.patterns[0u64].notes[0u64].duration_beats - 1.0) < 0.01)
+
+    // AudioClip reversed & norm_gain JSON round-trip + Project.total_beats includes audio_clips!
+    p.tracks[0u64].audio_clips.push(AudioClip { id: 77u64, sample_idx: 0u64, start_beat: 0.0, length_beats: 24.0, norm_gain: 2.5, reversed: true })
+    assert(p.total_beats() >= 24.0)
+    let dec = decode_project_json(encode_project_json(p)) catch { _ => Project.new_empty() }
+    assert(dec.tracks[0u64].audio_clips.len() == 1u64 && dec.tracks[0u64].audio_clips[0u64].reversed && std.f32.abs(dec.tracks[0u64].audio_clips[0u64].norm_gain - 2.5) < 0.01)
+
+    // 3 New Odd-Meter & Chiptune Starter Templates
+    let dj = Project.prog_djent_7_8()
+    assert(dj.time_sig_num == 7u8 && dj.time_sig_den == 8u8 && dj.tracks.len() == 3u64)
+    let nes = Project.nes_castlevania_arp()
+    assert(nes.tracks.len() == 4u64 && nes.bpm > 150.0)
+    let b54 = Project.orchestral_boss_5_4()
+    assert(b54.time_sig_num == 5u8 && b54.time_sig_den == 4u8 && b54.tracks.len() == 3u64)
+}

@@ -89,13 +89,17 @@ pub struct RenderCore {
     m_lo_r: f32 = 0.0
     m_hi_l: f32 = 0.0
     m_hi_r: f32 = 0.0
-    // Transparent 3ms Lookahead Brickwall True-Peak Master Limiter!
-    // Master 2-pole (12 dB/oct) 190Hz Mono-Bass Crossover + 4ms Zero-Clipping 12-Tap Kaiser-Sinc True-Peak Limiter
+    // O(1) Monotonic-Deque 4ms Zero-Clipping 12-Tap Kaiser-Sinc True-Peak Lookahead Master Limiter!
     m_side_lp1: f32 = 0.0
     m_side_lp2: f32 = 0.0
     lim_buf_l: Vec<f32>
     lim_buf_r: Vec<f32>
-    lim_pk: Vec<f32>
+    lim_dq_val: Vec<f32>
+    lim_dq_pos: Vec<u64>
+    lim_dq_head: u64 = 0u64
+    lim_dq_tail: u64 = 0u64
+    lim_dq_mask: u64 = 255u64
+    lim_sample_ctr: u64 = 0u64
     lim_ma: Vec<f32>
     lim_buf_idx: u64 = 0u64
     lim_idx: u64 = 0u64
@@ -137,6 +141,8 @@ pub fn RenderCore.new(sr_in: f32, move project: requiem_core.Project) -> RenderC
     let sample_rate = std.f32.max(sr_in, 8000.0)
     let lim_len = std.num.clamp((sample_rate * 0.004).to_u64(), 32u64, 512u64)
     let buf_len = lim_len + 6u64 // Exact +6 sample latency alignment with 12-tap Kaiser-Sinc FIR center!
+    let dq_cap: u64 = 64u64
+    while dq_cap < lim_len + 4u64 { dq_cap = dq_cap << 1u64 }
     let core = RenderCore {
         sample_rate,
         project: move project,
@@ -150,7 +156,9 @@ pub fn RenderCore.new(sr_in: f32, move project: requiem_core.Project) -> RenderC
         fft_ring: Vec.filled(256u64, 0.0f32),
         lim_buf_l: Vec.filled(buf_len, 0.0f32),
         lim_buf_r: Vec.filled(buf_len, 0.0f32),
-        lim_pk: Vec.filled(lim_len, 0.0f32),
+        lim_dq_val: Vec.filled(dq_cap, 0.0f32),
+        lim_dq_pos: Vec.filled(dq_cap, 0u64),
+        lim_dq_mask: dq_cap - 1u64,
         lim_ma: Vec.filled(lim_len, 1.0f32),
         lim_g_sum: lim_len.to_f32(),
         bus_drum_l: Vec.filled(2048u64, 0.0f32),
@@ -266,7 +274,7 @@ pub fn RenderCore.clear_slots_for_project(mut c: RenderCore) needs { requiem_cor
     c.m_side_lp1 = 0.0; c.m_side_lp2 = 0.0
     for x in mut c.lim_buf_l { x = 0.0 }
     for x in mut c.lim_buf_r { x = 0.0 }
-    for x in mut c.lim_pk { x = 0.0 }
+    c.lim_dq_head = 0u64; c.lim_dq_tail = 0u64; c.lim_sample_ctr = 0u64
     for x in mut c.lim_ma { x = 1.0 }
     c.lim_buf_idx = 0u64; c.lim_idx = 0u64; c.lim_gain = 1.0; c.lim_g_sum = c.lim_ma.len().to_f32()
     c.bus_drum_glue.env = 0.0; c.bus_gtr_glue.env = 0.0; c.bus_vgm_glue.env = 0.0
@@ -504,6 +512,122 @@ pub fn RenderCore.preview_note_on(mut c: RenderCore, track_id: u64, pitch: u8, v
     }
 }
 
+/// Bounce a single track cleanly (zero-latency, pre-master) into stereo float buffers + exact beat length for "Bounce -> Audio Track"!
+pub fn RenderCore.bounce_track_to_stereo(mut c: RenderCore, track_idx: u64) -> Option<(Vec<f32>, Vec<f32>, f64)> needs { requiem_core.VstHost, requiem_core.NamHost } {
+    if track_idx >= c.project.tracks.len() { return .None }
+    let was_frozen = c.project.tracks[track_idx].frozen
+    let saved_frozen: Option<LoadedSample> = if was_frozen {
+        if c.slot_index(c.project.tracks[track_idx].id) is .Some(psi) { c.slots[psi].frozen_sample.clone() } else { .None }
+    } else { .None }
+    let end_beat = std.f64.max(c.project.loop_end_beat, 4.0)
+    for cl in c.project.tracks[track_idx].clips {
+        if cl.start_beat + cl.length_beats > end_beat { end_beat = cl.start_beat + cl.length_beats }
+    }
+    for ac in c.project.tracks[track_idx].audio_clips {
+        if ac.start_beat + ac.length_beats > end_beat { end_beat = ac.start_beat + ac.length_beats }
+    }
+    if !c.freeze_track(track_idx) { return .None }
+    let tid = c.project.tracks[track_idx].id
+    let .Some(si) = c.slot_index(tid) else { return .None }
+    let out: Option<(Vec<f32>, Vec<f32>, f64)> = if c.slots[si].frozen_sample is .Some(smp) {
+        let tail_beats = (1.5 * c.project.bpm_at(end_beat)) / 60.0
+        .Some((smp.left.clone(), smp.right.clone(), end_beat + tail_beats))
+    } else { .None }
+    if !was_frozen {
+        c.project.tracks[track_idx].frozen = false
+        c.slots[si].frozen_sample = .None
+    } else {
+        c.slots[si].frozen_sample = move saved_frozen
+    }
+    out
+}
+
+/// Measure peak linear amplitude of an AudioTrack's loaded clip buffer (read-only for non-destructive per-clip normalization!).
+pub fn RenderCore.audio_clip_peak_linear(c: RenderCore, track_id: u64, sample_idx: u64) -> f32 {
+    let .Some(si) = c.slot_index(track_id) else { return 0.0 }
+    if sample_idx >= c.slots[si].audio_samples.len() { return 0.0 }
+    let pk: f32 = 0.0
+    let n = std.num.min(c.slots[si].audio_samples[sample_idx].left.len(), c.slots[si].audio_samples[sample_idx].right.len())
+    for i in 0..n {
+        let a = std.f32.max(std.f32.abs(c.slots[si].audio_samples[sample_idx].left[i]), std.f32.abs(c.slots[si].audio_samples[sample_idx].right[i]))
+        if a > pk { pk = a }
+    }
+    pk
+}
+
+/// Measure duration in seconds of an AudioTrack's loaded clip buffer (for UI offset slider scaling).
+pub fn RenderCore.audio_clip_duration_sec(c: RenderCore, track_id: u64, sample_idx: u64) -> f64 {
+    let .Some(si) = c.slot_index(track_id) else { return 8.0 }
+    if sample_idx >= c.slots[si].audio_samples.len() { return 8.0 }
+    let smp = c.slots[si].audio_samples[sample_idx]
+    std.f64.max(smp.left.len().to_f64() / std.f64.clamp(smp.sample_rate.to_f64(), 8000.0, 384000.0), 0.25)
+}
+
+/// Normalize an AudioTrack's loaded clip buffer cleanly to -1.0 dBFS (0.891) peak (helper retained for offline tools/tests).
+pub fn RenderCore.normalize_audio_clip(mut c: RenderCore, track_id: u64, sample_idx: u64) -> bool {
+    let pk = c.audio_clip_peak_linear(track_id, sample_idx)
+    if pk < 0.0001 { return false }
+    let .Some(si) = c.slot_index(track_id) else { return false }
+    let n = std.num.min(c.slots[si].audio_samples[sample_idx].left.len(), c.slots[si].audio_samples[sample_idx].right.len())
+    let scale = 0.89125 / pk
+    for i in 0..n {
+        c.slots[si].audio_samples[sample_idx].left[i] = std.f32.clamp(c.slots[si].audio_samples[sample_idx].left[i] * scale, -0.99, 0.99)
+        c.slots[si].audio_samples[sample_idx].right[i] = std.f32.clamp(c.slots[si].audio_samples[sample_idx].right[i] * scale, -0.99, 0.99)
+    }
+    true
+}
+
+/// Real-time Hardware MIDI Pitch-Bend (`norm` in [-1.0..1.0]) routed to RequiemSynth & live VST2/VST3 plugins!
+pub fn RenderCore.preview_pitch_bend(mut c: RenderCore, track_id: u64, norm: f32, d1: u32, d2: u32) needs { requiem_core.VstHost } {
+    let .Some(si) = c.slot_index(track_id) else { return }
+    for ti in 0..c.project.tracks.len() {
+        if c.project.tracks[ti].id == track_id {
+            match c.project.tracks[ti].instrument {
+                .Synth { .. } => c.slots[si].synth.set_pitch_bend(norm)
+                .Vst { .. } => {
+                    let vh = c.slots[si].vst_handle
+                    if vh > 0 && requiem_core.VstHost.vst_status(vh) == 2 {
+                        requiem_core.VstHost.vst_midi(vh, 0xE0u32, d1, d2)
+                    } else {
+                        c.slots[si].synth.set_pitch_bend(norm)
+                    }
+                }
+                _ => {}
+            }
+            return
+        }
+    }
+}
+
+/// Real-time Hardware MIDI CC (`CC1` Mod-Wheel, `CC64` Sustain Pedal, `CC74` Cutoff, plus raw VST forwarding)!
+pub fn RenderCore.preview_midi_cc(mut c: RenderCore, track_id: u64, cc: u8, val: u8) needs { requiem_core.VstHost } {
+    let .Some(si) = c.slot_index(track_id) else { return }
+    let norm = std.f32.clamp(val.to_f32() / 127.0, 0.0, 1.0)
+    for ti in 0..c.project.tracks.len() {
+        if c.project.tracks[ti].id == track_id {
+            match c.project.tracks[ti].instrument {
+                .Synth { .. } => {
+                    if cc == 1u8 { c.slots[si].synth.set_mod_wheel(norm) }
+                    else if cc == 64u8 { c.slots[si].synth.set_sustain(val >= 64u8) }
+                    else if cc == 74u8 { c.slots[si].synth.set_cc_cutoff(norm) }
+                }
+                .Vst { .. } => {
+                    let vh = c.slots[si].vst_handle
+                    if vh > 0 && requiem_core.VstHost.vst_status(vh) == 2 {
+                        requiem_core.VstHost.vst_midi(vh, 0xB0u32, cc.to_u32(), val.to_u32())
+                    } else {
+                        if cc == 1u8 { c.slots[si].synth.set_mod_wheel(norm) }
+                        else if cc == 64u8 { c.slots[si].synth.set_sustain(val >= 64u8) }
+                        else if cc == 74u8 { c.slots[si].synth.set_cc_cutoff(norm) }
+                    }
+                }
+                _ => {}
+            }
+            return
+        }
+    }
+}
+
 pub fn RenderCore.preview_note_off(mut c: RenderCore, track_id: u64, pitch: u8) needs { requiem_core.VstHost } {
     let .Some(si) = c.slot_index(track_id) else { return }
     for ti in 0..c.project.tracks.len() {
@@ -662,6 +786,58 @@ pub fn RenderCore.feed_live_input(mut c: RenderCore, left: [f32], right: [f32]) 
 }
 
 /// Downsample peak amplitudes of a loaded AudioTrack clip for crisp Playlist waveform drawing.
+pub fn RenderCore.audio_clip_peaks_ex(
+    c: RenderCore,
+    track_id: u64,
+    ac: requiem_core.AudioClip,
+    buckets: u64,
+) -> Vec<f32> {
+    let out = Vec.filled(std.num.max(buckets, 1u64), 0.0f32)
+    let .Some(si) = c.slot_index(track_id) else { return out }
+    if ac.sample_idx >= c.slots[si].audio_samples.len() { return out }
+    let smp = c.slots[si].audio_samples[ac.sample_idx]
+    let total = std.num.min(smp.left.len(), smp.right.len())
+    if total < 2u64 { return out }
+    let sr_scale = std.f64.clamp(smp.sample_rate.to_f64(), 8000.0, 384000.0)
+    let sample_dur = (total - 1u64).to_f64() / sr_scale
+    let clip_dur = std.f64.max(c.project.beat_to_seconds(ac.start_beat + ac.length_beats) - c.project.beat_to_seconds(ac.start_beat), 0.01)
+    let fin = std.f32.max(ac.fade_in_sec, 0.002).to_f64()
+    let fout = std.f32.max(ac.fade_out_sec, 0.002).to_f64()
+    if fin + fout > clip_dur {
+        let sc = clip_dur / (fin + fout)
+        fin *= sc
+        fout *= sc
+    }
+    let rev_anchor = std.f64.max(sample_dur - std.f64.clamp(ac.offset_sec, 0.0, sample_dur), 0.0)
+    let nb = out.len()
+    let gain_vis = std.f32.clamp(ac.gain * ac.norm_gain, 0.0, 2.0)
+    for bi in 0..nb {
+        let t0 = (bi.to_f64() / nb.to_f64()) * clip_dur
+        let t1 = ((bi + 1u64).to_f64() / nb.to_f64()) * clip_dur
+        let tm = (t0 + t1) * 0.5
+        let env: f32 = 1.0
+        if tm < fin { env *= (tm / fin).to_f32() }
+        if clip_dur - tm < fout { env *= ((clip_dur - tm) / fout).to_f32() }
+        let sec_a = if ac.reversed { rev_anchor - t1 } else { ac.offset_sec + t0 }
+        let sec_b = if ac.reversed { rev_anchor - t0 } else { ac.offset_sec + t1 }
+        if sec_b <= 0.0 || sec_a >= sample_dur { continue }
+        let ca = std.f64.clamp(sec_a, 0.0, sample_dur)
+        let cb = std.f64.clamp(sec_b, 0.0, sample_dur)
+        let s0 = std.num.min((ca * sr_scale).to_u64(), total - 1u64)
+        let s1 = std.num.min(std.num.max((cb * sr_scale).to_u64(), s0 + 1u64), total)
+        let stride = std.num.max((s1 - s0) / 16u64, 1u64)
+        let pk: f32 = 0.0
+        let k = s0
+        while k < s1 {
+            let a = std.f32.max(std.f32.abs(smp.left[k]), std.f32.abs(smp.right[k]))
+            if a > pk { pk = a }
+            k += stride
+        }
+        out[bi] = std.f32.clamp(pk * env * gain_vis, 0.0, 1.0)
+    }
+    out
+}
+
 pub fn RenderCore.audio_clip_peaks(c: RenderCore, track_id: u64, sample_idx: u64, buckets: u64) -> Vec<f32> {
     let out = Vec.filled(std.num.max(buckets, 1u64), 0.0f32)
     let .Some(si) = c.slot_index(track_id) else { return out }
@@ -694,7 +870,7 @@ pub fn RenderCore.release_all_seq_notes(mut c: RenderCore) needs { requiem_core.
             let vh = c.slots[si].vst_handle
             for an in c.slots[si].active_notes {
                 match c.project.tracks[ti].instrument {
-                    .Synth { .. } => c.slots[si].synth.note_off(an.pitch)
+                    .Synth { .. } => c.slots[si].synth.note_off_immediate(an.pitch)
                     .Sampler { params } => c.slots[si].sampler.note_off(an.pitch, params)
                     .Vst { .. } => {
                         if c.slots[si].kit.has_kit() {
@@ -702,7 +878,7 @@ pub fn RenderCore.release_all_seq_notes(mut c: RenderCore) needs { requiem_core.
                         } else if vh > 0 && requiem_core.VstHost.vst_status(vh) == 2 {
                             requiem_core.VstHost.vst_note_off(vh, an.pitch)
                         } else {
-                            c.slots[si].synth.note_off(an.pitch)
+                            c.slots[si].synth.note_off_immediate(an.pitch)
                         }
                     }
                     .AudioTrack { .. } => {}
@@ -735,7 +911,7 @@ pub fn RenderCore.panic(mut c: RenderCore) needs { requiem_core.VstHost } {
     c.chk_hp = 0.0; c.chk_lp = 0.0
     for x in mut c.lim_buf_l { x = 0.0 }
     for x in mut c.lim_buf_r { x = 0.0 }
-    for x in mut c.lim_pk { x = 0.0 }
+    c.lim_dq_head = 0u64; c.lim_dq_tail = 0u64; c.lim_sample_ctr = 0u64
     for x in mut c.lim_ma { x = 1.0 }
     c.lim_buf_idx = 0u64; c.lim_idx = 0u64; c.lim_gain = 1.0; c.lim_g_sum = c.lim_ma.len().to_f32()
     c.bus_drum_glue.env = 0.0; c.bus_gtr_glue.env = 0.0; c.bus_vgm_glue.env = 0.0
@@ -1260,25 +1436,35 @@ priv fn RenderCore.render_subblock(
                         let sec_ac_end = c.project.beat_to_seconds(ac.start_beat + ac.length_beats)
                         let clip_dur_sec = std.f64.max(sec_ac_end - sec_ac_start, 0.01)
                         let sr_scale = std.f64.clamp(smp.sample_rate.to_f64(), 8000.0, 384000.0)
+                        let sample_dur = (slen - 1u64).to_f64() / sr_scale
+                        let rev_anchor = std.f64.max(sample_dur - std.f64.clamp(ac.offset_sec, 0.0, sample_dur), 0.0)
+                        let fin = std.f32.max(ac.fade_in_sec, 0.002).to_f64()
+                        let fout = std.f32.max(ac.fade_out_sec, 0.002).to_f64()
+                        if fin + fout > clip_dur_sec {
+                            let sc = clip_dur_sec / (fin + fout)
+                            fin *= sc
+                            fout *= sc
+                        }
                         let base_t = sec_b0 - sec_ac_start
                         for fi in 0..frames {
                             let rel_sec = base_t + (fi.to_f64() / sr_f)
                             if rel_sec < 0.0 || rel_sec >= clip_dur_sec { continue }
-                            let src_sec = rel_sec + ac.offset_sec
-                            if src_sec < 0.0 { continue }
-                            let pos_f = src_sec * sr_scale
-                            let i0 = pos_f.to_u64()
-                            if i0 + 1u64 >= slen { continue }
-                            let frac = (pos_f - i0.to_f64()).to_f32()
+                            let src_sec = if ac.reversed {
+                                rev_anchor - rel_sec
+                            } else {
+                                rel_sec + ac.offset_sec
+                            }
+                            if src_sec < 0.0 || src_sec > sample_dur { continue }
+                            let pos_f = std.f64.min(src_sec * sr_scale, (slen - 1u64).to_f64() - 0.0001)
+                            let i0 = std.num.min(pos_f.to_u64(), slen - 2u64)
+                            let frac = std.f32.clamp((pos_f - i0.to_f64()).to_f32(), 0.0, 1.0)
                             let l = smp.left[i0] + (smp.left[i0 + 1u64] - smp.left[i0]) * frac
                             let r = smp.right[i0] + (smp.right[i0 + 1u64] - smp.right[i0]) * frac
-                            // Smooth fade-in and fade-out envelope
+                            // Smooth proportional fade-in and fade-out envelope (never collapses when fin + fout > clip_dur!)
                             let env: f32 = 1.0
-                            let fin = std.f32.max(ac.fade_in_sec, 0.002).to_f64()
-                            let fout = std.f32.max(ac.fade_out_sec, 0.002).to_f64()
                             if rel_sec < fin { env *= (rel_sec / fin).to_f32() }
                             if clip_dur_sec - rel_sec < fout { env *= ((clip_dur_sec - rel_sec) / fout).to_f32() }
-                            let g = env * ac.gain
+                            let g = env * ac.gain * ac.norm_gain
                             c.scratch_l[fi] += l * g
                             c.scratch_r[fi] += r * g
                         }
@@ -1542,9 +1728,9 @@ priv fn RenderCore.render_subblock(
             }
         }
 
-        // 4. Zero-Clipping 4ms Lookahead Brickwall True-Peak Limiter (12-Tap Kaiser-Sinc 4x TP + Aligned Delay + FIR Gain Smoother!)
+        // 4. O(1) Monotonic-Deque 4ms Lookahead Brickwall True-Peak Limiter (12-Tap Kaiser-Sinc 4x TP + Aligned Delay + FIR Gain Smoother!)
         let buf_len = c.lim_buf_l.len()
-        let lim_len = c.lim_pk.len()
+        let lim_len = c.lim_ma.len()
         let bidx = c.lim_buf_idx
         let dl = c.lim_buf_l[bidx]
         let dr = c.lim_buf_r[bidx]
@@ -1557,12 +1743,33 @@ priv fn RenderCore.render_subblock(
         let tp_r = true_peak_sinc12(c.lim_buf_r.view_of(), bidx)
         let cur_tp = std.f32.max(tp_l, tp_r)
 
-        let idx = c.lim_idx
-        let win_pk = cur_tp
-        for k in 0..lim_len {
-            let pk_k = c.lim_pk[k]
-            if pk_k > win_pk { win_pk = pk_k }
+        // Amortized O(1) sliding-window maximum over the last (lim_len + 1) samples — bit-identical to O(lim_len) scan!
+        let dq_mask = c.lim_dq_mask
+        let sctr = c.lim_sample_ctr
+        let head = c.lim_dq_head
+        let tail = c.lim_dq_tail
+        // Evict entries older than window [sctr - lim_len .. sctr]
+        while head != tail && c.lim_dq_pos[head] + lim_len < sctr {
+            head = (head + 1u64) & dq_mask
         }
+        // Maintain strictly decreasing deque invariant
+        while head != tail {
+            let back = (tail + dq_mask) & dq_mask
+            if c.lim_dq_val[back] <= cur_tp {
+                tail = back
+            } else {
+                break
+            }
+        }
+        c.lim_dq_val[tail] = cur_tp
+        c.lim_dq_pos[tail] = sctr
+        tail = (tail + 1u64) & dq_mask
+        c.lim_dq_head = head
+        c.lim_dq_tail = tail
+        c.lim_sample_ctr = sctr + 1u64
+        let win_pk = c.lim_dq_val[head]
+
+        let idx = c.lim_idx
         let req_g: f32 = if win_pk > lim_safe_ceil { lim_safe_ceil / (win_pk + 0.000001) } else { 1.0 }
         if req_g < c.lim_gain {
             c.lim_gain = req_g
@@ -1584,7 +1791,6 @@ priv fn RenderCore.render_subblock(
         let smooth_g = std.f32.clamp(c.lim_g_sum / lim_len.to_f32(), 0.0, 1.0)
         if smooth_g < min_smooth_g { min_smooth_g = smooth_g }
 
-        c.lim_pk[idx] = cur_tp
         c.lim_idx = (idx + 1u64) % lim_len
 
         l = std.f32.clamp(dl * smooth_g, -m_ceil, m_ceil)

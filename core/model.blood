@@ -9,6 +9,7 @@ pub service VstHost default VstHost.Null {
     fn vst_note_on(handle: i32, pitch: u8, velocity: f32)
     fn vst_note_off(handle: i32, pitch: u8)
     fn vst_all_notes_off(handle: i32)
+    fn vst_midi(handle: i32, status: u32, data1: u32, data2: u32)
     fn vst_destroy(handle: i32)
     fn vst_destroy_all()
     fn vst_process(handle: i32, bpm: f64, beat: f64, playing: bool, mut out_l: [f32], mut out_r: [f32]) -> bool
@@ -20,6 +21,7 @@ pub layer VstHost.Null: VstHost {
     fn vst_note_on(handle: i32, pitch: u8, velocity: f32) {}
     fn vst_note_off(handle: i32, pitch: u8) {}
     fn vst_all_notes_off(handle: i32) {}
+    fn vst_midi(handle: i32, status: u32, data1: u32, data2: u32) {}
     fn vst_destroy(handle: i32) {}
     fn vst_destroy_all() {}
     fn vst_process(handle: i32, bpm: f64, beat: f64, playing: bool, mut out_l: [f32], mut out_r: [f32]) -> bool { false }
@@ -86,8 +88,10 @@ pub struct AudioClip {
     pub length_beats: f64
     pub offset_sec: f64 = 0.0
     pub gain: f32 = 1.0
+    pub norm_gain: f32 = 1.0
     pub fade_in_sec: f32 = 0.01
     pub fade_out_sec: f32 = 0.01
+    pub reversed: bool = false
 }
 
 @derive(Copy)
@@ -301,6 +305,10 @@ pub enum PrToolKind {
     Humanize
     Legato
     PowerChord
+    Reverse
+    FlipVertical
+    DoubleTime
+    HalfTime
 }
 
 pub fn PrToolKind.label(t: PrToolKind) -> str {
@@ -310,6 +318,10 @@ pub fn PrToolKind.label(t: PrToolKind) -> str {
         .Humanize => "Humanize (Ctrl+Shift+R)"
         .Legato => "Legato (Ctrl+L)"
         .PowerChord => "Power Chord (Ctrl+Shift+P)"
+        .Reverse => "Reverse Retrograde"
+        .FlipVertical => "Flip Pitch Inversion"
+        .DoubleTime => "Double-Time (2x)"
+        .HalfTime => "Half-Time (1/2x)"
     }
 }
 
@@ -586,6 +598,97 @@ pub fn apply_pr_tool(mut proj: Project, pat_idx: u64, selected: [u64], kind: PrT
             }
             proj.patterns[pat_idx].notes = move out
             created
+        }
+        .Reverse => {
+            let min_b: f64 = 999999.0
+            let max_b: f64 = 0.0
+            let cnt: u64 = 0u64
+            for n in proj.patterns[pat_idx].notes {
+                if !use_all && !selected_has(selected, n.id) { continue }
+                if n.start_beat < min_b { min_b = n.start_beat }
+                if n.start_beat + n.duration_beats > max_b { max_b = n.start_beat + n.duration_beats }
+                cnt += 1u64
+            }
+            if cnt == 0u64 || max_b <= min_b { return 0u64 }
+            for ni in 0..proj.patterns[pat_idx].notes.len() {
+                let n = proj.patterns[pat_idx].notes[ni]
+                if !use_all && !selected_has(selected, n.id) { continue }
+                let new_s = max_b - (n.start_beat - min_b + n.duration_beats)
+                proj.patterns[pat_idx].notes[ni].start_beat = std.f64.max(new_s, 0.0)
+            }
+            cnt
+        }
+        .FlipVertical => {
+            let lo: i32 = 127
+            let hi: i32 = 0
+            let cnt: u64 = 0u64
+            for n in proj.patterns[pat_idx].notes {
+                if !use_all && !selected_has(selected, n.id) { continue }
+                let pi = n.pitch.to_i32()
+                if pi < lo { lo = pi }
+                if pi > hi { hi = pi }
+                cnt += 1u64
+            }
+            if cnt == 0u64 { return 0u64 }
+            let sum_lh = lo + hi
+            for ni in 0..proj.patterns[pat_idx].notes.len() {
+                if !use_all && !selected_has(selected, proj.patterns[pat_idx].notes[ni].id) { continue }
+                let inv = std.num.clamp(sum_lh - proj.patterns[pat_idx].notes[ni].pitch.to_i32(), 12, 108).to_u8()
+                proj.patterns[pat_idx].notes[ni].pitch = inv
+            }
+            cnt
+        }
+        .DoubleTime => {
+            let min_b: f64 = 999999.0
+            let cnt: u64 = 0u64
+            for n in proj.patterns[pat_idx].notes {
+                if !use_all && !selected_has(selected, n.id) { continue }
+                if n.start_beat < min_b { min_b = n.start_beat }
+                cnt += 1u64
+            }
+            if cnt == 0u64 { return 0u64 }
+            for ni in 0..proj.patterns[pat_idx].notes.len() {
+                if !use_all && !selected_has(selected, proj.patterns[pat_idx].notes[ni].id) { continue }
+                let rel = proj.patterns[pat_idx].notes[ni].start_beat - min_b
+                proj.patterns[pat_idx].notes[ni].start_beat = min_b + rel * 0.5
+                proj.patterns[pat_idx].notes[ni].duration_beats = std.f64.max(proj.patterns[pat_idx].notes[ni].duration_beats * 0.5, 0.0625)
+            }
+            cnt
+        }
+        .HalfTime => {
+            let min_b: f64 = 999999.0
+            let max_end: f64 = proj.patterns[pat_idx].length_beats
+            let cnt: u64 = 0u64
+            for n in proj.patterns[pat_idx].notes {
+                if !use_all && !selected_has(selected, n.id) { continue }
+                if n.start_beat < min_b { min_b = n.start_beat }
+                cnt += 1u64
+            }
+            if cnt == 0u64 { return 0u64 }
+            for ni in 0..proj.patterns[pat_idx].notes.len() {
+                if !use_all && !selected_has(selected, proj.patterns[pat_idx].notes[ni].id) { continue }
+                let rel = proj.patterns[pat_idx].notes[ni].start_beat - min_b
+                let ns = min_b + rel * 2.0
+                let nd = std.f64.max(proj.patterns[pat_idx].notes[ni].duration_beats * 2.0, 0.125)
+                proj.patterns[pat_idx].notes[ni].start_beat = ns
+                proj.patterns[pat_idx].notes[ni].duration_beats = nd
+                if ns + nd > max_end { max_end = ns + nd }
+            }
+            if max_end > proj.patterns[pat_idx].length_beats {
+                let old_len = proj.patterns[pat_idx].length_beats
+                let pat_id = proj.patterns[pat_idx].id
+                let bar_b = std.num.clamp(proj.time_sig_num.to_u64(), 1u64, 16u64).to_f64() * (4.0 / std.num.clamp(proj.time_sig_den.to_u64(), 1u64, 16u64).to_f64())
+                let new_len = std.f64.ceil(max_end / std.f64.max(bar_b, 0.5)) * std.f64.max(bar_b, 0.5)
+                proj.patterns[pat_idx].length_beats = new_len
+                for ti in 0..proj.tracks.len() {
+                    for ci in 0..proj.tracks[ti].clips.len() {
+                        if proj.tracks[ti].clips[ci].pattern_id == pat_id && std.f64.abs(proj.tracks[ti].clips[ci].length_beats - old_len) < 0.05 {
+                            proj.tracks[ti].clips[ci].length_beats = new_len
+                        }
+                    }
+                }
+            }
+            cnt
         }
     }
 }
@@ -2659,15 +2762,20 @@ pub fn Project.alloc_id(mut p: Project) -> u64 {
 }
 
 pub fn Project.total_beats(p: Project) -> f64 {
-    let best: f64 = 16.0
+    let bar_b = std.num.clamp(p.time_sig_num.to_u64(), 1u64, 16u64).to_f64() * (4.0 / std.num.clamp(p.time_sig_den.to_u64(), 1u64, 16u64).to_f64())
+    let best: f64 = std.f64.max(bar_b * 4.0, 14.0)
     for tr in p.tracks {
         for cl in tr.clips {
             let end_b = cl.start_beat + cl.length_beats
             if end_b > best { best = end_b }
         }
+        for ac in tr.audio_clips {
+            let end_b = ac.start_beat + ac.length_beats
+            if end_b > best { best = end_b }
+        }
     }
-    let bars = std.f64.ceil(best / 4.0)
-    std.f64.max(bars, 4.0) * 4.0
+    let bars = std.f64.ceil(best / std.f64.max(bar_b, 0.5))
+    std.f64.max(bars, 4.0) * std.f64.max(bar_b, 0.5)
 }
 
 pub fn Project.pattern_index(p: Project, pat_id: u64) -> Option<u64> {
@@ -3409,6 +3517,228 @@ pub fn Project.boss_battle_metal() -> Project {
     p
 }
 
+/// 7/8 Progressive Metal / Djent Template (148 BPM, 7/8 Odd Meter — Argent Djent + Darkglass Bass + Metal Drum Kit!)
+pub fn Project.prog_djent_7_8() -> Project {
+    let p = Project {
+        name: "7/8 Prog Djent Citadel",
+        bpm: 148.0,
+        time_sig_num: 7u8,
+        time_sig_den: 8u8,
+        loop_enabled: true,
+        loop_start_beat: 0.0,
+        loop_end_beat: 28.0,
+        master_volume: 0.90,
+        master_fx: MasterFxParams { glue_comp: 0.45, low_db: 1.4, high_db: 1.2, stereo_width: 1.16, mono_bass_hz: 120.0, ceiling_db: -0.3 },
+    }
+    p.add_section_marker(0.0, "7/8 Djent Riff", track_palette(0u64))
+    p.add_section_marker(14.0, "Polyrhythm Lead", track_palette(4u64))
+
+    let g_pid = p.alloc_id(); let g_pat = Pattern.new(g_pid, "7/8 Djent Chugs", 28.0)
+    let hits: [f64] = [0.0, 0.25, 0.75, 1.0, 1.5, 2.0, 2.25, 2.75, 3.0]
+    let roots: [u8] = [40u8, 40u8, 41u8, 40u8, 40u8, 40u8, 43u8, 41u8]
+    for bar in 0..8u64 {
+        let bb = bar.to_f64() * 3.5
+        let r = roots[bar]
+        for hi in 0..hits.len() {
+            let p0 = if hi == 4u64 || hi == 8u64 { r + 1u8 } else { r }
+            g_pat.notes.push(Note { id: p.alloc_id(), pitch: p0, start_beat: bb + hits[hi], duration_beats: 0.20, velocity: if hi % 3u64 == 0u64 { 0.98 } else { 0.88 } })
+            if hi == 0u64 || hi == 5u64 {
+                g_pat.notes.push(Note { id: p.alloc_id(), pitch: p0 + 7u8, start_beat: bb + hits[hi], duration_beats: 0.20, velocity: 0.86 })
+            }
+        }
+    }
+    p.patterns.push(move g_pat)
+    p.tracks.push(Track {
+        id: p.alloc_id(), name: "7/8 Argent Djent", color: track_palette(0u64),
+        instrument: .Synth { params: SynthParams.preset_argent_djent() },
+        volume: 0.68, bus: 2u8,
+        fx: TrackFxParams { amp_enabled: true, amp_gain: 0.66, amp_mid: -0.18, amp_gate: 0.16, amp_cab: true, double_track: 0.65 },
+        clips: [PlaylistClip { id: p.alloc_id(), pattern_id: g_pid, start_beat: 0.0, length_beats: 28.0 }],
+    })
+
+    let b_pid = p.alloc_id(); let b_pat = Pattern.new(b_pid, "7/8 Clank Bass", 28.0)
+    for bar in 0..8u64 {
+        let bb = bar.to_f64() * 3.5
+        let r = roots[bar] - 12u8
+        for hi in 0..hits.len() {
+            b_pat.notes.push(Note { id: p.alloc_id(), pitch: r, start_beat: bb + hits[hi], duration_beats: 0.22, velocity: 0.92 })
+        }
+    }
+    p.patterns.push(move b_pat)
+    p.tracks.push(Track {
+        id: p.alloc_id(), name: "Darkglass Bass", color: track_palette(1u64),
+        instrument: .Synth { params: SynthParams.preset_punch_bass() },
+        volume: 0.82,
+        fx: TrackFxParams { mono_bass: true, bass_grit_enabled: true, bass_grit_drive: 0.65, bass_grit_blend: 0.52, bass_grit_tone: 0.68 },
+        clips: [PlaylistClip { id: p.alloc_id(), pattern_id: b_pid, start_beat: 0.0, length_beats: 28.0 }],
+    })
+
+    let d_pid = p.alloc_id(); let d_pat = Pattern.new(d_pid, "7/8 Prog Drums", 28.0)
+    for bar in 0..8u64 {
+        let bb = bar.to_f64() * 3.5
+        let ks: [f64] = [0.0, 0.25, 1.0, 2.0, 2.25, 3.0]
+        for ko in ks { d_pat.notes.push(Note { id: p.alloc_id(), pitch: 36u8, start_beat: bb + ko, duration_beats: 0.18, velocity: 0.96 }) }
+        d_pat.notes.push(Note { id: p.alloc_id(), pitch: 38u8, start_beat: bb + 1.5, duration_beats: 0.22, velocity: 0.98 })
+        d_pat.notes.push(Note { id: p.alloc_id(), pitch: 38u8, start_beat: bb + 2.75, duration_beats: 0.22, velocity: 0.95 })
+        for e in 0..7u64 {
+            d_pat.notes.push(Note { id: p.alloc_id(), pitch: if e == 0u64 || e == 4u64 { 52u8 } else { 51u8 }, start_beat: bb + e.to_f64() * 0.5, duration_beats: 0.25, velocity: if e == 0u64 { 0.90 } else { 0.72 } })
+        }
+    }
+    p.patterns.push(move d_pat)
+    p.tracks.push(Track {
+        id: p.alloc_id(), name: "7/8 Metal Kit", color: track_palette(3u64),
+        instrument: .Sampler { params: SamplerParams.drum_kit() },
+        volume: 0.86, bus: 1u8,
+        fx: TrackFxParams { drum_fx_enabled: true, drum_punch: 0.72, drum_smash: 0.50, drum_room: 0.22 },
+        clips: [PlaylistClip { id: p.alloc_id(), pattern_id: d_pid, start_beat: 0.0, length_beats: 28.0 }],
+    })
+    p
+}
+
+/// Authentic NES/C64 60Hz NTSC + 50Hz PAL Hardware Arpeggiator Boss Template (156 BPM)!
+pub fn Project.nes_castlevania_arp() -> Project {
+    let p = Project {
+        name: "NES 60Hz Arp Castle",
+        bpm: 156.0,
+        time_sig_num: 4u8,
+        time_sig_den: 4u8,
+        loop_enabled: true,
+        loop_start_beat: 0.0,
+        loop_end_beat: 32.0,
+        master_volume: 0.90,
+        master_fx: MasterFxParams { glue_comp: 0.30, low_db: 1.0, high_db: 1.4, stereo_width: 1.15, mono_bass_hz: 120.0, ceiling_db: -0.3 },
+    }
+    p.add_section_marker(0.0, "NES 60Hz Arp", track_palette(4u64))
+    p.add_section_marker(16.0, "C64 SID Counter", track_palette(1u64))
+
+    let roots: [u8] = [64u8, 60u8, 62u8, 59u8, 64u8, 67u8, 65u8, 64u8]
+    let p1 = p.alloc_id(); let pat1 = Pattern.new(p1, "NES 037 Chords", 32.0)
+    for ri in 0..roots.len() {
+        pat1.notes.push(Note { id: p.alloc_id(), pitch: roots[ri], start_beat: ri.to_f64() * 4.0, duration_beats: 3.85, velocity: 0.88 })
+    }
+    p.patterns.push(move pat1)
+    p.tracks.push(Track {
+        id: p.alloc_id(), name: "NES 60Hz 037 Arp", color: track_palette(4u64),
+        instrument: .Synth { params: SynthParams.preset_nes_037_arp() },
+        volume: 0.72, pan: -0.22,
+        clips: [PlaylistClip { id: p.alloc_id(), pattern_id: p1, start_beat: 0.0, length_beats: 32.0 }],
+    })
+
+    let p2 = p.alloc_id(); let pat2 = Pattern.new(p2, "C64 SID Hero", 32.0)
+    let sid_n: [u8] = [52u8, 55u8, 53u8, 52u8]
+    for si in 0..sid_n.len() {
+        pat2.notes.push(Note { id: p.alloc_id(), pitch: sid_n[si], start_beat: 16.0 + si.to_f64() * 4.0, duration_beats: 3.8, velocity: 0.84 })
+    }
+    p.patterns.push(move pat2)
+    p.tracks.push(Track {
+        id: p.alloc_id(), name: "C64 SID 50Hz", color: track_palette(1u64),
+        instrument: .Synth { params: SynthParams.preset_c64_sid_50hz() },
+        volume: 0.68, pan: 0.28,
+        clips: [PlaylistClip { id: p.alloc_id(), pattern_id: p2, start_beat: 0.0, length_beats: 32.0 }],
+    })
+
+    let p3 = p.alloc_id(); let pat3 = Pattern.new(p3, "8-Bit Bass", 32.0)
+    for ri in 0..roots.len() {
+        let bp = roots[ri] - 24u8
+        for s in 0..8u64 {
+            pat3.notes.push(Note { id: p.alloc_id(), pitch: if s % 2u64 == 1u64 { bp + 12u8 } else { bp }, start_beat: ri.to_f64() * 4.0 + s.to_f64() * 0.5, duration_beats: 0.42, velocity: 0.90 })
+        }
+    }
+    p.patterns.push(move pat3)
+    p.tracks.push(Track {
+        id: p.alloc_id(), name: "Chip Bass", color: track_palette(2u64),
+        instrument: .Synth { params: SynthParams.preset_cyber_bass() },
+        volume: 0.82,
+        clips: [PlaylistClip { id: p.alloc_id(), pattern_id: p3, start_beat: 0.0, length_beats: 32.0 }],
+    })
+
+    let p4 = p.alloc_id(); let pat4 = Pattern.new(p4, "8-Bit Drums", 32.0)
+    for b in 0..32u64 {
+        let bf = b.to_f64()
+        pat4.notes.push(Note { id: p.alloc_id(), pitch: if b % 2u64 == 0u64 { 36u8 } else { 38u8 }, start_beat: bf, duration_beats: 0.2, velocity: 0.94 })
+        pat4.notes.push(Note { id: p.alloc_id(), pitch: 48u8, start_beat: bf, duration_beats: 0.15, velocity: 0.72 })
+        pat4.notes.push(Note { id: p.alloc_id(), pitch: 48u8, start_beat: bf + 0.5, duration_beats: 0.15, velocity: 0.58 })
+    }
+    p.patterns.push(move pat4)
+    p.tracks.push(Track {
+        id: p.alloc_id(), name: "Chip/Metal Kit", color: track_palette(3u64),
+        instrument: .Sampler { params: SamplerParams.drum_kit() },
+        volume: 0.78,
+        clips: [PlaylistClip { id: p.alloc_id(), pattern_id: p4, start_beat: 0.0, length_beats: 32.0 }],
+    })
+    p
+}
+
+/// 5/4 Final Boss JRPG Orchestral/Metal Template (144 BPM, 5/4 Odd Meter)!
+pub fn Project.orchestral_boss_5_4() -> Project {
+    let p = Project {
+        name: "5/4 Final Boss Sanctum",
+        bpm: 144.0,
+        time_sig_num: 5u8,
+        time_sig_den: 4u8,
+        loop_enabled: true,
+        loop_start_beat: 0.0,
+        loop_end_beat: 20.0,
+        master_volume: 0.90,
+        master_fx: MasterFxParams { glue_comp: 0.32, low_db: 1.2, high_db: 1.4, stereo_width: 1.18, mono_bass_hz: 120.0, ceiling_db: -0.3 },
+    }
+    p.add_section_marker(0.0, "5/4 Boss Overture", track_palette(2u64))
+
+    let roots: [u8] = [52u8, 53u8, 55u8, 50u8]
+    let p1 = p.alloc_id(); let pat1 = Pattern.new(p1, "Cathedral Choir", 20.0)
+    for bar in 0..4u64 {
+        let bb = bar.to_f64() * 5.0
+        let r = roots[bar] + 12u8
+        pat1.notes.push(Note { id: p.alloc_id(), pitch: r, start_beat: bb, duration_beats: 4.8, velocity: 0.80 })
+        pat1.notes.push(Note { id: p.alloc_id(), pitch: r + 7u8, start_beat: bb, duration_beats: 4.8, velocity: 0.74 })
+    }
+    p.patterns.push(move pat1)
+    p.tracks.push(Track {
+        id: p.alloc_id(), name: "Cathedral Elysium", color: track_palette(2u64),
+        instrument: .Synth { params: SynthParams.preset_cathedral_elysium() },
+        volume: 0.68, send_reverb: 0.28,
+        clips: [PlaylistClip { id: p.alloc_id(), pattern_id: p1, start_beat: 0.0, length_beats: 20.0 }],
+    })
+
+    let p2 = p.alloc_id(); let pat2 = Pattern.new(p2, "5/4 Brass Stabs", 20.0)
+    let stabs: [f64] = [0.0, 1.5, 3.0, 4.0]
+    for bar in 0..4u64 {
+        let bb = bar.to_f64() * 5.0
+        let r = roots[bar]
+        for st in stabs {
+            pat2.notes.push(Note { id: p.alloc_id(), pitch: r, start_beat: bb + st, duration_beats: 0.75, velocity: 0.92 })
+            pat2.notes.push(Note { id: p.alloc_id(), pitch: r + 7u8, start_beat: bb + st, duration_beats: 0.75, velocity: 0.86 })
+        }
+    }
+    p.patterns.push(move pat2)
+    p.tracks.push(Track {
+        id: p.alloc_id(), name: "Obsidian Brass", color: track_palette(4u64),
+        instrument: .Synth { params: SynthParams.preset_obsidian_brass() },
+        volume: 0.72, send_reverb: 0.22,
+        clips: [PlaylistClip { id: p.alloc_id(), pattern_id: p2, start_beat: 0.0, length_beats: 20.0 }],
+    })
+
+    let p3 = p.alloc_id(); let pat3 = Pattern.new(p3, "5/4 War Drums", 20.0)
+    for bar in 0..4u64 {
+        let bb = bar.to_f64() * 5.0
+        let ks: [f64] = [0.0, 1.5, 2.5, 3.0, 4.5]
+        for ko in ks { pat3.notes.push(Note { id: p.alloc_id(), pitch: 36u8, start_beat: bb + ko, duration_beats: 0.25, velocity: 0.96 }) }
+        pat3.notes.push(Note { id: p.alloc_id(), pitch: 38u8, start_beat: bb + 2.0, duration_beats: 0.25, velocity: 0.98 })
+        pat3.notes.push(Note { id: p.alloc_id(), pitch: 38u8, start_beat: bb + 4.0, duration_beats: 0.25, velocity: 0.96 })
+        pat3.notes.push(Note { id: p.alloc_id(), pitch: 49u8, start_beat: bb, duration_beats: 0.5, velocity: 0.86 })
+        pat3.notes.push(Note { id: p.alloc_id(), pitch: 53u8, start_beat: bb, duration_beats: 1.0, velocity: 0.82 })
+    }
+    p.patterns.push(move pat3)
+    p.tracks.push(Track {
+        id: p.alloc_id(), name: "5/4 War Drums", color: track_palette(3u64),
+        instrument: .Sampler { params: SamplerParams.drum_kit() },
+        volume: 0.86, bus: 1u8,
+        fx: TrackFxParams { drum_fx_enabled: true, drum_punch: 0.70, drum_smash: 0.45, drum_room: 0.30 },
+        clips: [PlaylistClip { id: p.alloc_id(), pattern_id: p3, start_beat: 0.0, length_beats: 20.0 }],
+    })
+    p
+}
+
 // ============================================================================
 // JSON Serialization & Deserialization (backward-compatible with .prism.json!)
 // ============================================================================
@@ -3746,8 +4076,10 @@ pub fn encode_project_json(p: Project) -> str {
                 w.field_f64("length_beats", ac.length_beats)
                 w.field_f64("offset_sec", ac.offset_sec)
                 w.field_f32("gain", ac.gain)
+                if std.f32.abs(ac.norm_gain - 1.0) > 0.0005 { w.field_f32("norm_gain", ac.norm_gain) }
                 w.field_f32("fade_in_sec", ac.fade_in_sec)
                 w.field_f32("fade_out_sec", ac.fade_out_sec)
+                if ac.reversed { w.field_bool("reversed", true) }
                 w.end_object()
             }
             w.end_array()
@@ -4148,8 +4480,10 @@ pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
                                 length_beats: std.f64.max(j_f64(cv, "length_beats", 4.0), 0.25),
                                 offset_sec: j_f64(cv, "offset_sec", 0.0),
                                 gain: j_f32(cv, "gain", 1.0),
+                                norm_gain: std.f32.clamp(j_f32(cv, "norm_gain", 1.0), 0.05, 32.0),
                                 fade_in_sec: j_f32(cv, "fade_in_sec", 0.01),
                                 fade_out_sec: j_f32(cv, "fade_out_sec", 0.01),
+                                reversed: j_bool(cv, "reversed", false),
                             })
                         }
                     }

@@ -222,6 +222,7 @@ priv struct AdditiveVoice {
     age: f32 = 0.0
     env_stage: EnvStage = EnvStage.Idle
     env_val: f32 = 0.0
+    sustained: bool = false
     control_counter: u64 = 0u64
     // Organic slow analog drift (Prophet-10 / CS-80 warmth without cheesy vibrato)
     drift_phase: f32 = 0.0
@@ -308,6 +309,7 @@ priv fn AdditiveVoice.trigger(
     v.age = 0.0
     v.env_stage = .Attack
     v.env_val = 0.0
+    v.sustained = false
     v.filter_env = 1.0
     v.pitch_env = 1.0
     v.sync_m_ph = 0.0; v.sync_s_ph = 0.0; v.sync_lp = 0.0
@@ -675,6 +677,13 @@ pub struct RequiemSynth {
     held_arp_acc: f32 = 0.0
     held_arp_step: u64 = 0u64
     prev_held_count: u64 = 0u64
+    // Live Hardware MIDI Expression (Pitch-Bend ±2st smoothed, Mod-Wheel CC1 5.5Hz vibrato, Sustain Pedal CC64, Cutoff CC74)
+    pitch_bend_st: f32 = 0.0
+    pitch_bend_cur: f32 = 0.0
+    mod_wheel: f32 = 0.0
+    vib_phase: f32 = 0.0
+    cc_cutoff_oct: f32 = 0.0
+    sustain_held: bool = false
     // Post-reverb 2-pole (12 dB/oct) 190 Hz Mono-Bass crossover states
     mb_lo_l: f32 = 0.0
     mb_lo_r: f32 = 0.0
@@ -726,6 +735,7 @@ pub fn RequiemSynth.note_on_ex(
         if s.voices[0u64].active && s.voices[0u64].env_stage != .Release {
             let g_sec = std.f32.max(params.glide_secs, 0.008)
             s.voices[0u64].pitch = pitch
+            s.voices[0u64].sustained = false
             s.voices[0u64].slide_target_midi = tgt_m
             s.voices[0u64].slide_rate = (tgt_m - s.voices[0u64].cur_midi) / g_sec
             s.voices[0u64].vel_target = std.f32.clamp(velocity, 0.05, 1.0)
@@ -843,7 +853,51 @@ pub fn RequiemSynth.slide_to(
 pub fn RequiemSynth.note_off(mut s: RequiemSynth, pitch: u8) {
     for v in mut s.voices {
         if v.active && v.pitch == pitch && v.env_stage != .Release {
+            if s.sustain_held {
+                v.sustained = true
+            } else {
+                v.release()
+            }
+        }
+    }
+}
+
+/// Immediate note-off bypassing sustain pedal (used on sequencer Stop/Pause/Seek so notes never stick!).
+pub fn RequiemSynth.note_off_immediate(mut s: RequiemSynth, pitch: u8) {
+    for v in mut s.voices {
+        if v.active && v.pitch == pitch && v.env_stage != .Release {
+            v.sustained = false
             v.release()
+        }
+    }
+}
+
+pub fn RequiemSynth.set_pitch_bend(mut s: RequiemSynth, norm: f32) {
+    s.pitch_bend_st = std.f32.clamp(norm, -1.0, 1.0) * 2.0
+    for v in mut s.voices {
+        if v.active { v.control_counter = 0u64 }
+    }
+}
+
+pub fn RequiemSynth.set_mod_wheel(mut s: RequiemSynth, norm: f32) {
+    s.mod_wheel = std.f32.clamp(norm, 0.0, 1.0)
+}
+
+pub fn RequiemSynth.set_cc_cutoff(mut s: RequiemSynth, norm: f32) {
+    s.cc_cutoff_oct = (std.f32.clamp(norm, 0.0, 1.0) - 0.5) * 4.0
+    for v in mut s.voices {
+        if v.active { v.control_counter = 0u64 }
+    }
+}
+
+pub fn RequiemSynth.set_sustain(mut s: RequiemSynth, held: bool) {
+    s.sustain_held = held
+    if !held {
+        for v in mut s.voices {
+            if v.active && v.sustained {
+                v.sustained = false
+                v.release()
+            }
         }
     }
 }
@@ -851,6 +905,7 @@ pub fn RequiemSynth.note_off(mut s: RequiemSynth, pitch: u8) {
 pub fn RequiemSynth.panic(mut s: RequiemSynth) {
     for v in mut s.voices {
         v.active = false
+        v.sustained = false
         v.env_stage = .Idle
         v.env_val = 0.0
         v.svf_ic1_l = 0.0; v.svf_ic2_l = 0.0
@@ -859,6 +914,7 @@ pub fn RequiemSynth.panic(mut s: RequiemSynth) {
     s.mb_lo_l = 0.0; s.mb_lo_r = 0.0
     s.lfo1_ph = 0.0; s.lfo1_sh = 0.0; s.lfo2_ph = 0.0; s.lfo2_sh = 0.0
     s.last_midi = -1.0
+    s.pitch_bend_st = 0.0; s.mod_wheel = 0.0; s.cc_cutoff_oct = 0.0; s.sustain_held = false
     s.held_arp_acc = 0.0; s.held_arp_step = 0u64; s.prev_held_count = 0u64
     s.fx_tail_samples = 0u64
     s.argent_fx.reset()
@@ -1018,9 +1074,15 @@ pub fn RequiemSynth.render_block_at_bpm(
     }
     let sync_lp_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 10500.0 / sr), 0.12, 0.90)
     let mb_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 190.0 / sr), 0.004, 0.25)
+    let pb_coeff = 1.0 - std.f32.exp(-inv_sr / 0.005)
+    let vib_inc = 5.5 * std.f32.TAU * inv_sr
 
     for fi in 0..frames {
         s.phaser_phase = std.f32.rem_euclid(s.phaser_phase + phaser_inc, std.f32.TAU)
+        // Smooth pitch-bend (5ms one-pole) + dedicated 5.5 Hz sine Mod-Wheel vibrato once per sample!
+        s.pitch_bend_cur += (s.pitch_bend_st - s.pitch_bend_cur) * pb_coeff
+        s.vib_phase = std.f32.rem_euclid(s.vib_phase + vib_inc, std.f32.TAU)
+        let vib_val = std.f32.sin(s.vib_phase)
         // Advance Dual Multi-Wave LFOs (with Sample & Hold Chaos refresh on wrap!)
         let np1 = s.lfo1_ph + lfo1_inc
         if np1 >= 1.0 {
@@ -1121,20 +1183,21 @@ pub fn RequiemSynth.render_block_at_bpm(
                 s.voices[vi].arp_offset_st = 0.0
             }
 
-            // Refresh spectral partial table + ZDF filter target every control block (8 samples during slides/pitch-env/LFO!)
-            let fast_ctrl = s.voices[vi].sliding || has_pitch_env || has_lfo1_mod
+            // Refresh spectral partial table + ZDF filter target every control block (8 samples during slides/pitch-env/LFO/bend!)
+            let has_bend_mod = std.f32.abs(s.pitch_bend_st) > 0.002 || std.f32.abs(s.pitch_bend_cur) > 0.002 || s.mod_wheel > 0.01
+            let fast_ctrl = s.voices[vi].sliding || has_pitch_env || has_lfo1_mod || has_bend_mod
             if s.voices[vi].control_counter == 0u64 {
                 let blk_dt = (if fast_ctrl { SLIDE_CONTROL_BLOCK } else { CONTROL_BLOCK }).to_f32() * inv_sr
                 s.voices[vi].drift_phase = std.f32.rem_euclid(s.voices[vi].drift_phase + s.voices[vi].drift_rate * std.f32.TAU * blk_dt, std.f32.TAU)
                 let drift_st: f32 = if arp_mode > 0u8 { 0.0 } else { std.f32.sin(s.voices[vi].drift_phase) * 0.015 }
                 let penv_st = if has_pitch_env { params.pitch_env_st * s.voices[vi].pitch_env } else { 0.0 }
-                let lfo_p_st = lfo1_val * params.lfo1_to_pitch
-                s.voices[vi].f0 = midi_f_to_hz(std.f32.clamp(s.voices[vi].cur_midi + s.voices[vi].arp_offset_st + drift_st + penv_st + lfo_p_st, 10.0, 126.0))
+                let lfo_p_st = lfo1_val * params.lfo1_to_pitch + vib_val * s.mod_wheel * 0.42
+                s.voices[vi].f0 = midi_f_to_hz(std.f32.clamp(s.voices[vi].cur_midi + s.voices[vi].arp_offset_st + s.pitch_bend_cur + drift_st + penv_st + lfo_p_st, 10.0, 126.0))
 
-                // Cytomic ZDF Analog SVF cutoff with +45% keyboard tracking + velocity + LFO1 modulation!
+                // Cytomic ZDF Analog SVF cutoff with +45% keyboard tracking + velocity + LFO1 + Mod-Wheel + CC74!
                 let key_oct = (s.voices[vi].cur_midi - 60.0) * 0.0375
                 let vel_oct = (s.voices[vi].velocity - 0.70) * 0.85
-                let lfo_c_oct = lfo1_val * params.lfo1_to_cutoff
+                let lfo_c_oct = lfo1_val * params.lfo1_to_cutoff + s.mod_wheel * 0.85 + s.cc_cutoff_oct
                 let svf_fc = std.f32.clamp(
                     params.filter_cutoff * std.f32.exp2(params.filter_env_amt * s.voices[vi].filter_env + key_oct + vel_oct + lfo_c_oct),
                     55.0,

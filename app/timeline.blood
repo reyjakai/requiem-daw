@@ -214,7 +214,7 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
                         border_color: c_emerald(),
                     })
                     let num_bars = std.num.clamp((vis_w / 3.0).to_u64(), 4u64, 96u64)
-                    let peaks = s.core.audio_clip_peaks(tr.id, ac.sample_idx, num_bars)
+                    let peaks = s.core.audio_clip_peaks_ex(tr.id, ac, num_bars)
                     let mid_y = ly + lane_h * 0.5
                     let max_amp = (lane_h - 8.0) * 0.5
                     let bar_step = vis_w / num_bars.to_f32()
@@ -536,7 +536,7 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
             }
         }
 
-        // Optional FL Piano Roll Power Tools, Quantize/Swing, Chord Stamper & Riff/Groove Bar
+        // Optional FL Piano Roll Power Tools, Quantize/Swing, Chord Stamper & Riff/Groove Bar (2 compact rows: fits 1280px cleanly!)
         if s.show_pr_tools {
             let pwr_st = v.style(ui.Style {
                 bg: .Some(c_panel()),
@@ -544,8 +544,8 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                 border_w: 1.0,
                 pad: ui.Insets { left: 10.0, top: 3.0, right: 10.0, bottom: 3.0 },
             })
-            v.row("pr_tools_bar", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, justify: .SpaceBetween, style: pwr_st }) { mut v =>
-                v.row("pr_tl_l", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+            v.col("pr_tools_bar", ui.Box { h: .Fixed { pt: 52.0 }, gap: 3.0, style: pwr_st }) { mut v =>
+                v.row("pr_tl_r1", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
                     draw_pill(mut v, "pt_qnt", "Quant", false, c_emerald(), .QuantizeSelected)
                     draw_pill(mut v, "pt_swg", "Swg:${s.swing_pct}%", s.swing_pct > 0u8, c_amber(), .CycleSwing)
                     draw_pill(mut v, "pt_chd", "Chd:${s.chord_stamp.label()}", s.chord_stamp != .Off, c_crimson_hi(), .CycleChordStamp)
@@ -553,27 +553,35 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                     draw_pill(mut v, "pt_str", "Strum", false, c_amber(), .ApplyPrTool { kind: .Strum })
                     draw_pill(mut v, "pt_hum", "Human", false, c_emerald(), .ApplyPrTool { kind: .Humanize })
                     draw_pill(mut v, "pt_leg", "Legato", false, c_crimson(), .ApplyPrTool { kind: .Legato })
-                    draw_pill(mut v, "pr_cp", "Copy", false, c_crimson(), .CopyNotes)
-                    draw_pill(mut v, "pr_ps", "Paste", !s.note_clipboard.is_empty(), c_emerald(), .PasteNotes)
-                    draw_pill(mut v, "pr_dup", "Dup", false, c_crimson(), .DuplicatePattern)
-                    draw_pill(mut v, "pr_clr", "Clear", false, c_crimson(), .ClearPattern)
+                    draw_pill(mut v, "pt_rev", "Rev", false, c_amber(), .ApplyPrTool { kind: .Reverse })
+                    draw_pill(mut v, "pt_flp", "Flip", false, c_emerald(), .ApplyPrTool { kind: .FlipVertical })
+                    draw_pill(mut v, "pt_2x", "2x", false, c_crimson(), .ApplyPrTool { kind: .DoubleTime })
+                    draw_pill(mut v, "pt_hx", "1/2", false, c_crimson(), .ApplyPrTool { kind: .HalfTime })
                 }
-                if is_drum_kit {
-                    v.row("pr_tl_r", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
-                        v.text("pr_dr_h", "GROOVE:", dim_st)
-                        draw_pill(mut v, "dg_dk", "2xKick", false, c_crimson(), .StampDrumGroove { kind: .DoubleKick })
-                        draw_pill(mut v, "dg_bb", "Blast", false, c_crimson_hi(), .StampDrumGroove { kind: .BlastBeat })
-                        draw_pill(mut v, "dg_bd", "Brkdn", false, c_amber(), .StampDrumGroove { kind: .Breakdown })
-                        draw_pill(mut v, "dg_tf", "TomFill", false, c_emerald(), .StampDrumGroove { kind: .TomFill })
+                v.row("pr_tl_r2", ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
+                    v.row("pr_tl_ed", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                        draw_pill(mut v, "pr_cp", "Copy", false, c_crimson(), .CopyNotes)
+                        draw_pill(mut v, "pr_ps", "Paste", !s.note_clipboard.is_empty(), c_emerald(), .PasteNotes)
+                        draw_pill(mut v, "pr_dup", "Dup", false, c_crimson(), .DuplicatePattern)
+                        draw_pill(mut v, "pr_clr", "Clear", false, c_crimson(), .ClearPattern)
                     }
-                } else {
-                    v.row("pr_ks_r", ui.Box { w: .Hug, align: .Center, gap: 3.0 }) { mut v =>
-                        v.text("pr_rf_h", "RIFF:", dim_st)
-                        draw_pill(mut v, "rf_gal", "Gallop", false, c_crimson_hi(), .StampMetalRiff { kind: .Gallop })
-                        draw_pill(mut v, "rf_djn", "Djent", false, c_amber(), .StampMetalRiff { kind: .DjentSyncopated })
-                        draw_pill(mut v, "rf_trm", "Trem", false, c_emerald(), .StampMetalRiff { kind: .TremoloPedal })
-                        draw_pill(mut v, "rf_brk", "Chug", false, c_crimson(), .StampMetalRiff { kind: .PowerBreakdown })
-                        draw_pill(mut v, "ks_pm", "PM", false, c_crimson_hi(), .StampKeyswitch { pitch: 25u8, label: "Palm Mute" })
+                    if is_drum_kit {
+                        v.row("pr_tl_r", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                            v.text("pr_dr_h", "GROOVE:", dim_st)
+                            draw_pill(mut v, "dg_dk", "2xKick", false, c_crimson(), .StampDrumGroove { kind: .DoubleKick })
+                            draw_pill(mut v, "dg_bb", "Blast", false, c_crimson_hi(), .StampDrumGroove { kind: .BlastBeat })
+                            draw_pill(mut v, "dg_bd", "Brkdn", false, c_amber(), .StampDrumGroove { kind: .Breakdown })
+                            draw_pill(mut v, "dg_tf", "TomFill", false, c_emerald(), .StampDrumGroove { kind: .TomFill })
+                        }
+                    } else {
+                        v.row("pr_ks_r", ui.Box { w: .Hug, align: .Center, gap: 3.0 }) { mut v =>
+                            v.text("pr_rf_h", "RIFF:", dim_st)
+                            draw_pill(mut v, "rf_gal", "Gallop", false, c_crimson_hi(), .StampMetalRiff { kind: .Gallop })
+                            draw_pill(mut v, "rf_djn", "Djent", false, c_amber(), .StampMetalRiff { kind: .DjentSyncopated })
+                            draw_pill(mut v, "rf_trm", "Trem", false, c_emerald(), .StampMetalRiff { kind: .TremoloPedal })
+                            draw_pill(mut v, "rf_brk", "Chug", false, c_crimson(), .StampMetalRiff { kind: .PowerBreakdown })
+                            draw_pill(mut v, "ks_pm", "PM", false, c_crimson_hi(), .StampKeyswitch { pitch: 25u8, label: "Palm Mute" })
+                        }
                     }
                 }
             }
@@ -983,7 +991,25 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                             })
                         }
                     }
+                    // Visual Amber Linear Ramp Guide while Alt+Dragging across Velocity Lane (exact match with pointer Y-to-vel!)
+                    if s.vel_ramp_active {
+                        let rx0 = s.vel_ramp_b0.to_f32() * zoom_x - scroll_x
+                        let rx1 = s.vel_ramp_b1.to_f32() * zoom_x - scroll_x
+                        let ry0 = (1.0 - std.f32.clamp(s.vel_ramp_v0, 0.08, 1.0)) * vel_h
+                        let ry1 = (1.0 - std.f32.clamp(s.vel_ramp_v1, 0.08, 1.0)) * vel_h
+                        for k in 0..16u64 {
+                            let tf = k.to_f32() / 15.0
+                            let px = rx0 + (rx1 - rx0) * tf
+                            let py = ry0 + (ry1 - ry0) * tf
+                            let _ = v.paint_rect(ui.PaintRect {
+                                at: ui.Rect { x: px - 2.0, y: py - 2.0, w: 4.0, h: 4.0 },
+                                fill: c_amber(),
+                                radius: 2.0,
+                            })
+                        }
+                    }
                     let is_vel_drag = s.vel_dragging
+                    let is_vel_ramp = s.vel_ramp_active
                     v.on_drag { ev =>
                         if ev.kind == .End || ev.kind == .Cancel {
                             .Some(.PrVelocityEnd)
@@ -998,10 +1024,18 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                             .Down { button: .Left, .. } => {
                                 let beat = std.f64.max(((ev.x + scroll_x) / std.f32.max(zoom_x, 1.0)).to_f64(), 0.0)
                                 let vel = std.f32.clamp(1.0 - (ev.y / std.f32.max(ev.rect.h, 1.0)), 0.08, 1.0)
-                                .Send(.PrVelocityStart { beat, vel })
+                                if ev.mods.opt {
+                                    .Send(.PrVelocityRampStart { beat, vel })
+                                } else {
+                                    .Send(.PrVelocityStart { beat, vel })
+                                }
                             }
                             .Move => {
-                                if is_vel_drag {
+                                if is_vel_ramp {
+                                    let beat = std.f64.max(((ev.x + scroll_x) / std.f32.max(zoom_x, 1.0)).to_f64(), 0.0)
+                                    let vel = std.f32.clamp(1.0 - (ev.y / std.f32.max(ev.rect.h, 1.0)), 0.08, 1.0)
+                                    .Send(.PrVelocityRampDrag { beat, vel })
+                                } else if is_vel_drag {
                                     let beat = std.f64.max(((ev.x + scroll_x) / std.f32.max(zoom_x, 1.0)).to_f64(), 0.0)
                                     let vel = std.f32.clamp(1.0 - (ev.y / std.f32.max(ev.rect.h, 1.0)), 0.08, 1.0)
                                     .Send(.PrVelocitySet { beat, vel })
@@ -1010,7 +1044,7 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                                 }
                             }
                             .Up { .. } => {
-                                if is_vel_drag { .Send(.PrVelocityEnd) } else { .Pass }
+                                if is_vel_ramp { .Send(.PrVelocityRampEnd) } else if is_vel_drag { .Send(.PrVelocityEnd) } else { .Pass }
                             }
                             _ => .Pass
                         }

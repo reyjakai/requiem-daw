@@ -28,6 +28,9 @@ pub enum HeaderMenu {
 pub enum PendingSongAction {
     NewProject
     LoadBossMetal
+    LoadProgDjent78
+    LoadNesArpCastle
+    LoadOrchestralBoss54
     LoadCyberspace
     LoadCyberspace16Bit
     LoadCyberspaceRetro
@@ -347,6 +350,9 @@ pub enum Msg {
     // File actions
     NewProject
     LoadBossMetal
+    LoadProgDjent78
+    LoadNesArpCastle
+    LoadOrchestralBoss54
     LoadCyberspace
     LoadCyberspace16Bit
     LoadCyberspaceRetro
@@ -397,6 +403,10 @@ pub enum Msg {
     OpenTrackGui { idx: u64 }
     OpenTrackFx { idx: u64 }
     ToggleFreezeTrack { idx: u64 }
+    BounceSelectedTrackToAudio
+    SetAudioClipParam { clip_idx: u64, param: u8, norm: f32 }
+    ToggleAudioClipReverse { clip_idx: u64 }
+    NormalizeAudioClip { clip_idx: u64 }
 
     // Homemade FX Rack & Master Bus editing
     ToggleFx { which: FxToggleId }
@@ -528,6 +538,9 @@ pub enum Msg {
     PrVelocityStart { beat: f64, vel: f32 }
     PrVelocitySet { beat: f64, vel: f32 }
     PrVelocityEnd
+    PrVelocityRampStart { beat: f64, vel: f32 }
+    PrVelocityRampDrag { beat: f64, vel: f32 }
+    PrVelocityRampEnd
     AuditionPitch { pitch: u8 }
     AuditionStop
 }
@@ -624,6 +637,12 @@ pub struct DawState {
     pub piano_tool: PianoTool = PianoTool.Draw
     pub snap_div: u64 = 16u64
     pub vel_dragging: bool = false
+    pub vel_ramp_active: bool = false
+    pub vel_ramp_b0: f64 = 0.0
+    pub vel_ramp_v0: f32 = 0.85
+    pub vel_ramp_b1: f64 = 0.0
+    pub vel_ramp_v1: f32 = 0.85
+    pub vel_ramp_orig: Vec<(u64, f32)> = []
     pub show_ghost: bool = true
     pub show_vel: bool = true
     pub scale_root: u8 = 4u8        // E (classic Metal / VGM root!)
@@ -993,6 +1012,9 @@ pub fn DawState.reset_view_for_project(mut s: DawState) {
     s.selected_notes.clear()
     s.selected_clip_id = .None
     s.pl_drag_clip_id = .None
+    s.vel_dragging = false
+    s.vel_ramp_active = false
+    s.vel_ramp_orig.clear()
     s.renaming_track_id = .None
     s.rename_buf = ""
     s.selected_pattern_id = if s.core.project.first_pattern_for_track(s.selected_track) is .Some(pid) { pid } else { 0u64 }
@@ -1308,23 +1330,35 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 }
             }
 
-            // Poll live hardware USB MIDI keyboard input!
+            // Poll live hardware USB MIDI keyboard input (Notes + Pitch-Bend 0xE0 + CC1/CC7/CC64/CC74)!
             if s.midi_in_active && s.selected_track < s.core.project.tracks.len() {
                 let tid = s.core.project.tracks[s.selected_track].id
-                for _ in 0..16u64 {
+                for _ in 0..24u64 {
                     let ev = requiem_native.midi_poll()
                     if ev == 0u32 { break }
                     let st_byte = (ev & 0xF0u32).to_u8()
-                    let pitch = ((ev >> 8u32) & 0x7Fu32).to_u8()
-                    let vel = ((ev >> 16u32) & 0x7Fu32).to_u8()
-                    if st_byte == 0x90u8 && vel > 0u8 {
-                        let vf = vel.to_f32() / 127.0
-                        s.core.preview_note_on(tid, pitch, vf)
-                        s.audition_pitch = .Some(pitch)
-                        s.record_live_note(pitch, vf)
-                    } else if st_byte == 0x80u8 || (st_byte == 0x90u8 && vel == 0u8) {
-                        s.core.preview_note_off(tid, pitch)
+                    let d1 = ((ev >> 8u32) & 0x7Fu32).to_u8()
+                    let d2 = ((ev >> 16u32) & 0x7Fu32).to_u8()
+                    if st_byte == 0x90u8 && d2 > 0u8 {
+                        let vf = d2.to_f32() / 127.0
+                        s.core.preview_note_on(tid, d1, vf)
+                        s.audition_pitch = .Some(d1)
+                        s.record_live_note(d1, vf)
+                    } else if st_byte == 0x80u8 || (st_byte == 0x90u8 && d2 == 0u8) {
+                        s.core.preview_note_off(tid, d1)
                         s.audition_pitch = .None
+                    } else if st_byte == 0xE0u8 {
+                        let val14 = (d2.to_u32() << 7u32) | d1.to_u32()
+                        let bend_norm = std.f32.clamp((val14.to_f32() - 8192.0) / 8192.0, -1.0, 1.0)
+                        s.core.preview_pitch_bend(tid, bend_norm, d1.to_u32(), d2.to_u32())
+                    } else if st_byte == 0xB0u8 {
+                        if d1 == 7u8 {
+                            s.core.project.tracks[s.selected_track].volume = std.f32.clamp((d2.to_f32() / 127.0) * 1.25, 0.0, 1.25)
+                            s.project_dirty = true
+                            s.autosave_dirty = true
+                        } else {
+                            s.core.preview_midi_cc(tid, d1, d2)
+                        }
                     }
                 }
             }
@@ -1885,6 +1919,21 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             s.ctx_menu = .None
             s.request_song_action(.LoadBossMetal)
         }
+        .LoadProgDjent78 => {
+            s.open_menu = .None
+            s.ctx_menu = .None
+            s.request_song_action(.LoadProgDjent78)
+        }
+        .LoadNesArpCastle => {
+            s.open_menu = .None
+            s.ctx_menu = .None
+            s.request_song_action(.LoadNesArpCastle)
+        }
+        .LoadOrchestralBoss54 => {
+            s.open_menu = .None
+            s.ctx_menu = .None
+            s.request_song_action(.LoadOrchestralBoss54)
+        }
         .LoadCyberspace => {
             s.open_menu = .None
             s.ctx_menu = .None
@@ -1935,6 +1984,9 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 else if kind == 3u8 { s.request_song_action(.LoadBossMetal) }
                 else if kind == 5u8 { s.request_song_action(.LoadCyberspaceRetro) }
                 else if kind == 6u8 { s.request_song_action(.LoadCyberspace16Bit) }
+                else if kind == 7u8 { s.request_song_action(.LoadProgDjent78) }
+                else if kind == 8u8 { s.request_song_action(.LoadNesArpCastle) }
+                else if kind == 9u8 { s.request_song_action(.LoadOrchestralBoss54) }
                 else { s.request_song_action(.LoadPath { path: move path }) }
             } else {
                 s.status_msg = "Selected '${name}' — double-click or right-click -> Load to open"
@@ -2039,6 +2091,11 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             if idx < s.core.project.tracks.len() {
                 s.renaming_track_id = .None
                 s.rename_buf = ""
+                if idx != s.selected_track && s.selected_track < s.core.project.tracks.len() {
+                    let old_tid = s.core.project.tracks[s.selected_track].id
+                    s.core.preview_midi_cc(old_tid, 64u8, 0u8)
+                    s.core.preview_pitch_bend(old_tid, 0.0, 0u32, 64u32)
+                }
                 if s.core.pattern_mode && idx != s.selected_track {
                     s.core.release_all_seq_notes()
                 }
@@ -2077,6 +2134,117 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                         s.status_msg = "Froze track: ${s.core.project.tracks[idx].name} (near-zero CPU playback!)"
                     } else {
                         s.status_msg = "Could not freeze track"
+                    }
+                }
+            }
+        }
+        .BounceSelectedTrackToAudio => {
+            if s.selected_track < s.core.project.tracks.len() {
+                let src_idx = s.selected_track
+                let src_name = s.core.project.tracks[src_idx].name.clone()
+                let src_col = s.core.project.tracks[src_idx].color
+                let bounced = s.core.bounce_track_to_stereo(src_idx)
+                if move bounced is .Some(res) {
+                    s.push_undo()
+                    let b_l = res.0
+                    let b_r = res.1
+                    let len_beats = res.2
+                    let sr_u = s.core.sample_rate.to_u32()
+                    let wav_bytes = requiem_dsp.encode_wav_pcm24(b_l.view_of(), b_r.view_of(), sr_u, false, 0u32, 0u32)
+                    let clean = requiem_core.sanitize_filename_stem(src_name)
+                    let stamp = requiem_native.monotonic_ms()
+                    let fname = "bounce_${clean}_${stamp}_${s.rec_take_num}.wav"
+                    let rdir = if requiem_native.env_appdata() is .Some(ad) {
+                        std.path.join(ad, "RequiemDAW/recordings")
+                    } else {
+                        "recordings"
+                    }
+                    let _ = std.sys.Fs.make_dir_all(rdir) catch { _ => () }
+                    let save_path = std.path.join(rdir, fname)
+                    let _ = std.sys.Fs.write(save_path, wav_bytes) catch { _ => () }
+                    s.rec_take_num += 1u64
+                    // Mute source track after push_undo so Bounce doesn't double-play +6 dB (Undo cleanly unmutes!)
+                    s.core.project.tracks[src_idx].mute = true
+                    let new_tid = s.core.project.alloc_id()
+                    let clip_id = s.core.project.alloc_id()
+                    let new_tr = requiem_core.Track {
+                        id: new_tid,
+                        name: "${src_name} (Audio)",
+                        color: src_col,
+                        instrument: .AudioTrack { input_monitor: false },
+                        volume: 0.90,
+                        audio_clips: [requiem_core.AudioClip {
+                            id: clip_id,
+                            sample_idx: 0u64,
+                            start_beat: 0.0,
+                            length_beats: len_beats,
+                        }],
+                        audio_clip_paths: [save_path.clone()],
+                    }
+                    s.core.project.tracks.push(move new_tr)
+                    s.core.sync_slots()
+                    let smp = requiem_dsp.LoadedSample {
+                        path: save_path.clone(),
+                        sample_rate: s.core.sample_rate,
+                        left: move b_l,
+                        right: move b_r,
+                    }
+                    let _ = s.core.add_track_audio_sample(new_tid, move smp)
+                    s.track_states.push(.Ready)
+                    s.selected_track = s.core.project.tracks.len() - 1u64
+                    s.inspector_tab = .Instrument
+                    s.sync_selection_and_track_states()
+                    s.status_msg = "Bounced '${src_name}' -> 24-bit Audio Track (source muted, ${fmt_f1(len_beats.to_f32())} beats)"
+                } else {
+                    s.status_msg = "Bounce failed — track produced no audio"
+                }
+            }
+        }
+        .SetAudioClipParam { clip_idx, param, norm } => {
+            if s.selected_track < s.core.project.tracks.len() && clip_idx < s.core.project.tracks[s.selected_track].audio_clips.len() {
+                let v = std.f32.clamp(norm, 0.0, 1.0)
+                let tid = s.core.project.tracks[s.selected_track].id
+                let sidx = s.core.project.tracks[s.selected_track].audio_clips[clip_idx].sample_idx
+                if param == 0u8 {
+                    s.core.project.tracks[s.selected_track].audio_clips[clip_idx].gain = v * 2.0
+                } else if param == 1u8 {
+                    s.core.project.tracks[s.selected_track].audio_clips[clip_idx].fade_in_sec = 0.005 + v * 1.995
+                } else if param == 2u8 {
+                    s.core.project.tracks[s.selected_track].audio_clips[clip_idx].fade_out_sec = 0.005 + v * 1.995
+                } else if param == 3u8 {
+                    let max_off = std.f64.max(s.core.audio_clip_duration_sec(tid, sidx) - 0.1, 1.0)
+                    s.core.project.tracks[s.selected_track].audio_clips[clip_idx].offset_sec = v.to_f64() * max_off
+                }
+                s.autosave_dirty = true
+                s.project_dirty = true
+            }
+        }
+        .ToggleAudioClipReverse { clip_idx } => {
+            if s.selected_track < s.core.project.tracks.len() && clip_idx < s.core.project.tracks[s.selected_track].audio_clips.len() {
+                s.push_undo()
+                let cur = s.core.project.tracks[s.selected_track].audio_clips[clip_idx].reversed
+                s.core.project.tracks[s.selected_track].audio_clips[clip_idx].reversed = !cur
+                s.status_msg = if !cur { "Audio Clip Reversed (awesome for cymbal swells & transitions!)" } else { "Audio Clip Forward playback restored" }
+            }
+        }
+        .NormalizeAudioClip { clip_idx } => {
+            if s.selected_track < s.core.project.tracks.len() && clip_idx < s.core.project.tracks[s.selected_track].audio_clips.len() {
+                let cur_ng = s.core.project.tracks[s.selected_track].audio_clips[clip_idx].norm_gain
+                if std.f32.abs(cur_ng - 1.0) > 0.005 {
+                    s.push_undo()
+                    s.core.project.tracks[s.selected_track].audio_clips[clip_idx].norm_gain = 1.0
+                    s.status_msg = "Reset Audio Clip normalization (1.0x)"
+                } else {
+                    let tid = s.core.project.tracks[s.selected_track].id
+                    let sidx = s.core.project.tracks[s.selected_track].audio_clips[clip_idx].sample_idx
+                    let pk = s.core.audio_clip_peak_linear(tid, sidx)
+                    if pk >= 0.0001 {
+                        s.push_undo()
+                        let ng = std.f32.clamp(0.89125 / pk, 0.05, 32.0)
+                        s.core.project.tracks[s.selected_track].audio_clips[clip_idx].norm_gain = ng
+                        s.status_msg = "Normalized Audio Clip to -1.0 dBFS (${fmt_f2(ng)}x, non-destructive & undoable)"
+                    } else {
+                        s.status_msg = "Audio Clip is silent or not loaded"
                     }
                 }
             }
@@ -4039,6 +4207,7 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             s.marquee_active = false
             s.drag_mode = .None
             s.vel_dragging = false
+            s.vel_ramp_active = false
             if s.audition_pitch is .Some(ap) {
                 if s.selected_track < s.core.project.tracks.len() {
                     s.core.preview_note_off(s.core.project.tracks[s.selected_track].id, ap)
@@ -4061,6 +4230,8 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
         }
         .PrVelocityStart { beat, vel } => {
             s.vel_dragging = true
+            s.vel_ramp_active = false
+            s.vel_ramp_orig.clear()
             if s.active_pattern_index() is .Some(pix) {
                 s.push_undo()
                 s.apply_velocity_at(pix, beat, vel)
@@ -4068,11 +4239,43 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
         }
         .PrVelocitySet { beat, vel } => {
             if s.active_pattern_index() is .Some(pix) {
-                s.apply_velocity_at(pix, beat, vel)
+                if s.vel_ramp_active {
+                    s.apply_velocity_ramp_drag(pix, beat, vel)
+                } else {
+                    s.apply_velocity_at(pix, beat, vel)
+                }
             }
         }
         .PrVelocityEnd => {
             s.vel_dragging = false
+            s.vel_ramp_active = false
+            s.vel_ramp_orig.clear()
+        }
+        .PrVelocityRampStart { beat, vel } => {
+            s.vel_ramp_active = true
+            s.vel_dragging = false
+            s.vel_ramp_b0 = beat
+            s.vel_ramp_v0 = std.f32.clamp(vel, 0.08, 1.0)
+            s.vel_ramp_b1 = beat
+            s.vel_ramp_v1 = s.vel_ramp_v0
+            s.vel_ramp_orig.clear()
+            if s.active_pattern_index() is .Some(pix) {
+                s.push_undo()
+                for n in s.core.project.patterns[pix].notes {
+                    s.vel_ramp_orig.push((n.id, n.velocity))
+                }
+                s.apply_velocity_ramp_drag(pix, beat, s.vel_ramp_v0)
+            }
+            s.status_msg = "Alt+Drag Velocity Ramp (crescendo / decrescendo)"
+        }
+        .PrVelocityRampDrag { beat, vel } => {
+            if s.active_pattern_index() is .Some(pix) {
+                s.apply_velocity_ramp_drag(pix, beat, vel)
+            }
+        }
+        .PrVelocityRampEnd => {
+            s.vel_ramp_active = false
+            s.vel_ramp_orig.clear()
         }
         .AuditionPitch { pitch } => {
             if s.selected_track < s.core.project.tracks.len() {
@@ -4134,6 +4337,34 @@ priv fn DawState.finalize_audio_recording(mut s: DawState) needs { std.sys.Fs, r
         length_beats: len_beats,
     })
     s.status_msg = "Recorded take: ${requiem_core.file_basename(save_path)} (${fmt_f1(dur_sec.to_f32())}s)"
+}
+
+priv fn DawState.apply_velocity_ramp_drag(mut s: DawState, pix: u64, beat: f64, vel: f32) {
+    s.vel_ramp_b1 = beat
+    s.vel_ramp_v1 = std.f32.clamp(vel, 0.08, 1.0)
+    // Restore original pre-ramp velocities first so pulling back never leaves overshot notes clobbered!
+    for ni in 0..s.core.project.patterns[pix].notes.len() {
+        let nid = s.core.project.patterns[pix].notes[ni].id
+        for orig in s.vel_ramp_orig {
+            if orig.0 == nid {
+                s.core.project.patterns[pix].notes[ni].velocity = orig.1
+                break
+            }
+        }
+    }
+    let b_lo = std.f64.min(s.vel_ramp_b0, s.vel_ramp_b1)
+    let b_hi = std.f64.max(s.vel_ramp_b0, s.vel_ramp_b1)
+    let span = s.vel_ramp_b1 - s.vel_ramp_b0
+    let has_sel = !s.selected_notes.is_empty()
+    for ni in 0..s.core.project.patterns[pix].notes.len() {
+        let n = s.core.project.patterns[pix].notes[ni]
+        if has_sel && !s.selected_notes.contains(n.id) { continue }
+        if n.start_beat >= b_lo - 0.02 && n.start_beat <= b_hi + 0.02 {
+            let t = if std.f64.abs(span) < 0.001 { 1.0 } else { std.f64.clamp((n.start_beat - s.vel_ramp_b0) / span, 0.0, 1.0) }
+            let rv = s.vel_ramp_v0 + (s.vel_ramp_v1 - s.vel_ramp_v0) * t.to_f32()
+            s.core.project.patterns[pix].notes[ni].velocity = std.f32.clamp(rv, 0.08, 1.0)
+        }
+    }
 }
 
 priv fn DawState.apply_velocity_at(mut s: DawState, pix: u64, beat: f64, vel: f32) {
@@ -4391,6 +4622,48 @@ priv fn DawState.execute_song_action(mut s: DawState, move action: PendingSongAc
             s.project_dirty = false
             s.autosave_dirty = false
             s.status_msg = "Loaded Crimson Citadel Boss (180 BPM — CryptAmp + VGM Crusher + Metal Kit)"
+        }
+        .LoadProgDjent78 => {
+            s.core.playing = false
+            s.core.panic()
+            s.core.set_project(requiem_core.Project.prog_djent_7_8())
+            s.queue_track_loads()
+            s.core.seek_beat(0.0)
+            s.selected_track = 0u64
+            s.scale_root = 4u8
+            s.scale_kind = .Phrygian
+            s.reset_view_for_project()
+            s.project_dirty = false
+            s.autosave_dirty = false
+            s.status_msg = "Loaded 7/8 Prog Djent Citadel (148 BPM, 7/8 odd-meter polymetric chugs!)"
+        }
+        .LoadNesArpCastle => {
+            s.core.playing = false
+            s.core.panic()
+            s.core.set_project(requiem_core.Project.nes_castlevania_arp())
+            s.queue_track_loads()
+            s.core.seek_beat(0.0)
+            s.selected_track = 0u64
+            s.scale_root = 4u8
+            s.scale_kind = .Phrygian
+            s.reset_view_for_project()
+            s.project_dirty = false
+            s.autosave_dirty = false
+            s.status_msg = "Loaded NES 60Hz Arp Castle (156 BPM, 60Hz NTSC 0xy hardware arps!)"
+        }
+        .LoadOrchestralBoss54 => {
+            s.core.playing = false
+            s.core.panic()
+            s.core.set_project(requiem_core.Project.orchestral_boss_5_4())
+            s.queue_track_loads()
+            s.core.seek_beat(0.0)
+            s.selected_track = 0u64
+            s.scale_root = 4u8
+            s.scale_kind = .HarmonicMinor
+            s.reset_view_for_project()
+            s.project_dirty = false
+            s.autosave_dirty = false
+            s.status_msg = "Loaded 5/4 Final Boss Sanctum (144 BPM, 5/4 orchestral metal boss battle!)"
         }
         .LoadCyberspace => {
             s.core.playing = false
