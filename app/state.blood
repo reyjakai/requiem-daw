@@ -25,6 +25,17 @@ pub enum HeaderMenu {
     View
 }
 
+pub enum PendingSongAction {
+    NewProject
+    LoadBossMetal
+    LoadCyberspace
+    LoadCyberspaceRetro
+    LoadStarterBeat
+    LoadPath { path: str }
+    OpenFileDialog
+    RecoverAutosave
+}
+
 @derive(Copy, Eq)
 pub enum ExportFormat {
     Wav16
@@ -253,10 +264,14 @@ pub enum Msg {
     NewProject
     LoadBossMetal
     LoadCyberspace
+    LoadCyberspaceRetro
     LoadStarterBeat
     OpenFile
     SaveProject
     RecoverAutosave
+    ConfirmUnsavedSave
+    ConfirmUnsavedDiscard
+    CancelUnsavedPrompt
     ImportFlp
     ImportMidi
     ExportMidi
@@ -270,7 +285,9 @@ pub enum Msg {
     ToggleExportStemsMode
     RunExportAudio
     LoadBrowserFlp { path: str }
+    BrowserClickSong { kind: u8, name: str, path: str }
     LoadKitPath { path: str }
+    AddKitTrackPath { path: str }
 
     // Track actions
     SelectTrack { idx: u64 }
@@ -476,10 +493,12 @@ pub struct DawState {
     pub pl_drag_trim: bool = false
     pub mixer_scroll_idx: u64 = 0u64
 
-    // Periodic crash-safe autosave
+    // Periodic crash-safe autosave & unsaved-changes guard
     pub autosave_tick: u64 = 0u64
     pub autosave_dirty: bool = false
     pub has_autosave: bool = false
+    pub project_dirty: bool = false
+    pub pending_song_action: Option<PendingSongAction> = Option.None
 
     // Per-track async loading status
     pub track_states: Vec<TrackLoadState> = []
@@ -523,18 +542,25 @@ pub struct DawState {
     // Browser state
     pub browser_filter: str = ""
     pub sec_examples: bool = true
+    pub sec_8bit: bool = true
+    pub sec_16bit: bool = true
     pub sec_drums: bool = true
     pub sec_presets: bool = true
     pub sec_harmor: bool = true
     pub sec_kits: bool = true
     pub sec_projects: bool = true
     pub sec_custom: bool = true
+    pub suite_8bit: Vec<BrowserFileItem> = []
+    pub suite_16bit: Vec<BrowserFileItem> = []
     pub custom_folders: Vec<str> = []
     pub custom_files: Vec<BrowserFileItem> = []
     pub flp_projects: Vec<BrowserFileItem> = []
     pub user_presets: Vec<BrowserFileItem> = []
     pub harmor_presets: Vec<BrowserFileItem> = []
     pub portable_kits: Vec<BrowserFileItem> = []
+    pub selected_browser_key: str = ""
+    pub last_browser_click_key: str = ""
+    pub last_browser_click_tick: u64 = 0u64
     pub hovered_browser: Option<BrowserCtxTarget> = Option.None
     pub ctx_menu: Option<BrowserCtxTarget> = Option.None
 
@@ -557,6 +583,68 @@ pub fn load_cyberspace_project() -> requiem_core.Project needs { std.sys.Fs } {
         }
     }
     requiem_core.Project.boss_battle_metal()
+}
+
+pub fn load_cyberspace_retro_project() -> requiem_core.Project needs { std.sys.Fs } {
+    let paths = [
+        "assets/cyberspace_retro_suite.requiem.json",
+        "../assets/cyberspace_retro_suite.requiem.json",
+    ]
+    for p in paths {
+        let text = std.sys.Fs.read_text(p) catch { _ => "" }
+        if text.len() > 500u64 {
+            let parsed = requiem_core.decode_project_json(text) catch { _ => requiem_core.Project.default_starter_beat() }
+            if parsed.tracks.len() > 0u64 {
+                return parsed
+            }
+        }
+    }
+    load_cyberspace_project()
+}
+
+priv fn pretty_suite_name(fname: str) -> str {
+    let stem = fname.clone()
+    if stem.ends_with(".prismkit") && stem.len() > 9u64 {
+        stem = stem[0u64..(stem.len() - 9u64)].clone()
+    } else if stem.ends_with(".sfz") && stem.len() > 4u64 {
+        stem = stem[0u64..(stem.len() - 4u64)].clone()
+    }
+    stem.replace("8bit_", "").replace("16bit_", "").replace("_", " ")
+}
+
+pub fn scan_retro_suite(subdir: str, mut out: Vec<BrowserFileItem>) needs { std.sys.Fs } {
+    let bases = [
+        "assets/suites/${subdir}",
+        "../assets/suites/${subdir}",
+    ]
+    for base in bases {
+        let entries = std.sys.Fs.list(base) catch { _ => [] }
+        if !entries.is_empty() {
+            for e in entries {
+                if e.name.ends_with(".prismkit") || e.name.ends_with(".sfz") {
+                    let full = std.path.join(base, e.name)
+                    out.push(BrowserFileItem { name: pretty_suite_name(e.name), path: move full })
+                }
+            }
+            return
+        }
+    }
+}
+
+pub fn load_kit_resolved(path: str) -> Option<requiem_core.RequiemKit> needs { std.sys.Fs } {
+    let is_sfz = path.ends_with(".sfz") || path.ends_with(".SFZ")
+    let first: Option<requiem_core.RequiemKit> = if is_sfz {
+        try requiem_core.load_sfz_file(path)
+    } else {
+        try requiem_core.load_kit_file(path)
+    }
+    if first.is_some() { return first }
+    let alt = "../${path}"
+    if is_sfz {
+        try requiem_core.load_sfz_file(alt)
+    } else {
+        try requiem_core.load_kit_file(alt)
+    }
 }
 
 pub fn scan_flp_projects(base: str, depth: u64, mut out: Vec<BrowserFileItem>) needs { std.sys.Fs } {
@@ -715,6 +803,10 @@ pub fn DawState.init() -> DawState needs { std.sys.Fs, requiem_native.NativeSys,
     }
     let upresets: Vec<BrowserFileItem> = []
     let kits: Vec<BrowserFileItem> = []
+    let s8: Vec<BrowserFileItem> = []
+    let s16: Vec<BrowserFileItem> = []
+    scan_retro_suite("8bit", mut s8)
+    scan_retro_suite("16bit", mut s16)
     let has_auto = false
     if requiem_native.env_appdata() is .Some(ad) {
         scan_ext_files(std.path.join(ad, "RequiemDAW/presets"), ".json", mut upresets)
@@ -744,6 +836,8 @@ pub fn DawState.init() -> DawState needs { std.sys.Fs, requiem_native.NativeSys,
         in_tmp_r: Vec.filled(2048u64, 0.0f32),
         want_maximized: want_max,
         has_autosave: has_auto,
+        suite_8bit: move s8,
+        suite_16bit: move s16,
         custom_folders: move cfolders,
         custom_files: move cfiles,
         flp_projects: move flps,
@@ -798,10 +892,11 @@ pub fn DawState.push_undo(mut s: DawState) {
     }
     s.redo_stack.clear()
     s.autosave_dirty = true
+    s.project_dirty = true
 }
 
 pub fn DawState.any_modal_open(s: DawState) -> bool {
-    s.show_synth_rack || s.show_export_modal || s.show_packs_modal || s.props_note_id.is_some()
+    s.pending_song_action.is_some() || s.show_synth_rack || s.show_export_modal || s.show_packs_modal || s.props_note_id.is_some()
 }
 
 /// Keep `track_states`, `selected_track`, `active_track_ix`, `selected_pattern_id`, and drag/props IDs
@@ -910,11 +1005,7 @@ pub fn DawState.step_track_loader(mut s: DawState) needs { std.sys.Fs, requiem_n
         }
         .Vst { params } => {
             if params.kit_path is .Some(kp) && !kp.is_empty() {
-                let kopt: Option<requiem_core.RequiemKit> = if kp.ends_with(".sfz") || kp.ends_with(".SFZ") {
-                    try requiem_core.load_sfz_file(kp)
-                } else {
-                    try requiem_core.load_kit_file(kp)
-                }
+                let kopt = load_kit_resolved(kp)
                 if move kopt is .Some(kit) {
                     s.core.set_track_kit(tr_id, .Some(move kit))
                     s.track_states[idx] = .Ready
@@ -1313,8 +1404,14 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             s.status_msg = if s.core.pattern_mode { "Pattern Mode (solo active track)" } else { "Song Mode (full arrangement)" }
         }
         .ToggleFollow => s.follow_playhead = !s.follow_playhead
-        .AdjustBpm { delta } => s.core.project.bpm = std.f64.clamp(s.core.project.bpm + delta, 30.0, 300.0)
-        .AdjustBars { delta } => s.core.project.loop_end_beat = std.f64.clamp(s.core.project.loop_end_beat + delta * 4.0, 4.0, 1024.0)
+        .AdjustBpm { delta } => {
+            s.core.project.bpm = std.f64.clamp(s.core.project.bpm + delta, 30.0, 300.0)
+            s.project_dirty = true; s.autosave_dirty = true
+        }
+        .AdjustBars { delta } => {
+            s.core.project.loop_end_beat = std.f64.clamp(s.core.project.loop_end_beat + delta * 4.0, 4.0, 1024.0)
+            s.project_dirty = true; s.autosave_dirty = true
+        }
 
         .Undo => {
             if !s.undo_stack.is_empty() {
@@ -1464,110 +1561,107 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
 
         .NewProject => {
             s.open_menu = .None
-            s.push_undo()
-            s.core.playing = false
-            s.core.panic()
-            s.core.set_project(requiem_core.Project.new_empty())
-            s.queue_track_loads()
-            s.core.seek_beat(0.0)
-            s.selected_track = 0u64
-            s.reset_view_for_project()
-            s.status_msg = "Created new Requiem project"
+            s.request_song_action(.NewProject)
         }
         .LoadBossMetal => {
             s.open_menu = .None
             s.ctx_menu = .None
-            s.core.playing = false
-            s.core.panic()
-            s.core.set_project(requiem_core.Project.boss_battle_metal())
-            s.queue_track_loads()
-            s.core.seek_beat(0.0)
-            s.selected_track = 0u64
-            s.scale_root = 4u8
-            s.scale_kind = .Phrygian
-            s.show_automation = true
-            s.reset_view_for_project()
-            s.status_msg = "Loaded Crimson Citadel Boss (180 BPM — CryptAmp + VGM Crusher + Metal Kit)"
+            s.request_song_action(.LoadBossMetal)
         }
         .LoadCyberspace => {
             s.open_menu = .None
             s.ctx_menu = .None
-            s.core.playing = false
-            s.core.panic()
-            let p = load_cyberspace_project()
-            let nm = p.name.clone()
-            s.core.set_project(move p)
-            s.queue_track_loads()
-            s.core.seek_beat(0.0)
-            s.selected_track = 0u64
-            s.reset_view_for_project()
-            s.status_msg = "Loaded ${nm}"
+            s.request_song_action(.LoadCyberspace)
+        }
+        .LoadCyberspaceRetro => {
+            s.open_menu = .None
+            s.ctx_menu = .None
+            s.request_song_action(.LoadCyberspaceRetro)
         }
         .LoadStarterBeat => {
             s.open_menu = .None
             s.ctx_menu = .None
-            s.core.playing = false
-            s.core.panic()
-            s.core.set_project(requiem_core.Project.default_starter_beat())
-            s.queue_track_loads()
-            s.core.seek_beat(0.0)
-            s.selected_track = 0u64
-            s.reset_view_for_project()
-            s.status_msg = "Loaded Nocturne Starter Beat (136 BPM)"
+            s.request_song_action(.LoadStarterBeat)
         }
         .OpenFile => {
             s.open_menu = .None
-            if requiem_native.open_file_dialog(0) is .Some(path) { s.load_any_path(path) }
+            s.request_song_action(.OpenFileDialog)
         }
         .ImportFlp => {
             s.open_menu = .None
-            if requiem_native.open_file_dialog(0) is .Some(path) { s.load_any_path(path) }
+            s.request_song_action(.OpenFileDialog)
         }
         .ImportMidi => {
             s.open_menu = .None
-            if requiem_native.open_file_dialog(0) is .Some(path) { s.load_any_path(path) }
+            s.request_song_action(.OpenFileDialog)
         }
         .LoadBrowserFlp { path } => {
             s.ctx_menu = .None
-            s.load_any_path(path)
+            s.request_song_action(.LoadPath { path: move path })
+        }
+        .BrowserClickSong { kind, name, path } => {
+            let key = "${kind}:${name}:${path}"
+            let is_dbl = (s.last_browser_click_key == key) && (s.load_anim_tick >= s.last_browser_click_tick) && ((s.load_anim_tick - s.last_browser_click_tick) <= 24u64)
+            s.selected_browser_key = key.clone()
+            s.last_browser_click_key = key
+            s.last_browser_click_tick = s.load_anim_tick
+            if is_dbl {
+                s.last_browser_click_key = ""
+                s.ctx_menu = .None
+                if kind == 0u8 { s.request_song_action(.LoadCyberspace) }
+                else if kind == 1u8 { s.request_song_action(.LoadStarterBeat) }
+                else if kind == 3u8 { s.request_song_action(.LoadBossMetal) }
+                else if kind == 5u8 { s.request_song_action(.LoadCyberspaceRetro) }
+                else { s.request_song_action(.LoadPath { path: move path }) }
+            } else {
+                s.status_msg = "Selected '${name}' — double-click or right-click -> Load to open"
+            }
         }
         .LoadKitPath { path } => {
             s.ctx_menu = .None
             s.load_kit_onto_selected(path)
+        }
+        .AddKitTrackPath { path } => {
+            s.ctx_menu = .None
+            s.add_kit_as_new_track(path)
         }
         .SaveProject => {
             s.open_menu = .None
             if requiem_native.save_file_dialog(3) is .Some(path) {
                 let json = requiem_core.encode_project_json(s.core.project)
                 let ok = (try std.sys.write_text(path, json)).is_ok()
-                if ok { s.autosave_dirty = false }
+                if ok { s.autosave_dirty = false; s.project_dirty = false }
                 s.status_msg = if ok { "Saved project to ${requiem_core.file_basename(path)}" } else { "Failed to save project file (check permissions)" }
             }
         }
         .RecoverAutosave => {
             s.open_menu = .None
-            if requiem_native.env_appdata() is .Some(ad) {
-                let ap = std.path.join(ad, "RequiemDAW/autosave.requiem.json")
-                let txt = std.sys.Fs.read_text(ap) catch { _ => "" }
-                if txt.len() > 80u64 {
-                    let parsed: Option<requiem_core.Project> = try requiem_core.decode_project_json(txt)
-                    if move parsed is .Some(proj) {
-                        let nm = proj.name.clone()
-                        s.core.playing = false
-                        s.core.panic()
-                        s.core.set_project(move proj)
-                        s.queue_track_loads()
-                        s.core.seek_beat(0.0)
-                        s.selected_track = 0u64
-                        s.reset_view_for_project()
-                        s.status_msg = "Recovered autosave: ${nm}"
-                    } else {
-                        s.status_msg = "Autosave file could not be parsed"
-                    }
+            s.request_song_action(.RecoverAutosave)
+        }
+        .ConfirmUnsavedSave => {
+            if requiem_native.save_file_dialog(3) is .Some(path) {
+                let json = requiem_core.encode_project_json(s.core.project)
+                let ok = (try std.sys.write_text(path, json)).is_ok()
+                if ok {
+                    s.autosave_dirty = false
+                    s.project_dirty = false
+                    let act = std.mem.take(mut s.pending_song_action)
+                    if move act is .Some(pa) { s.execute_song_action(move pa) }
                 } else {
-                    s.status_msg = "No autosave snapshot found yet"
+                    s.status_msg = "Save failed — stayed on current project so nothing is lost!"
                 }
             }
+        }
+        .ConfirmUnsavedDiscard => {
+            let act = std.mem.take(mut s.pending_song_action)
+            if move act is .Some(pa) {
+                s.project_dirty = false
+                s.execute_song_action(move pa)
+            }
+        }
+        .CancelUnsavedPrompt => {
+            s.pending_song_action = .None
+            s.status_msg = "Cancelled song switch — unsaved edits preserved"
         }
         .ExportMidi => {
             s.open_menu = .None
@@ -2129,7 +2223,9 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             }
         }
         .CloseTopModal => {
-            if s.show_packs_modal {
+            if s.pending_song_action.is_some() {
+                s.pending_song_action = .None
+            } else if s.show_packs_modal {
                 s.show_packs_modal = false
                 if s.pack_dl_status != 1 && s.pack_dl_status != 2 && s.pack_dl_status != 3 {
                     s.pack_dl_status = 0
@@ -2506,6 +2602,8 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             else if sec == 4u8 { s.sec_kits = !s.sec_kits }
             else if sec == 5u8 { s.sec_harmor = !s.sec_harmor }
             else if sec == 6u8 { s.sec_custom = !s.sec_custom }
+            else if sec == 7u8 { s.sec_8bit = !s.sec_8bit }
+            else if sec == 8u8 { s.sec_16bit = !s.sec_16bit }
         }
         .PreviewDrum { drum } => { s.core.preview_drum(drum); s.status_msg = "Preview: ${drum.label()}" }
         .PreviewWavPath { path } => {
@@ -2594,6 +2692,10 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             }
             s.user_presets.clear()
             s.portable_kits.clear()
+            s.suite_8bit.clear()
+            s.suite_16bit.clear()
+            scan_retro_suite("8bit", mut s.suite_8bit)
+            scan_retro_suite("16bit", mut s.suite_16bit)
             if requiem_native.env_appdata() is .Some(ad) {
                 scan_ext_files(std.path.join(ad, "RequiemDAW/presets"), ".json", mut s.user_presets)
                 scan_ext_files(std.path.join(ad, "RequiemDAW/kits"), ".prismkit", mut s.portable_kits)
@@ -3472,15 +3574,175 @@ pub fn DawState.export_stems_formatted(mut s: DawState, out_dir: str) -> u64 nee
     count
 }
 
+priv fn DawState.request_song_action(mut s: DawState, move action: PendingSongAction) needs { std.sys.Fs, requiem_native.NativeSys, requiem_core.VstHost, requiem_core.NamHost } {
+    if s.project_dirty {
+        s.show_export_modal = false
+        s.show_packs_modal = false
+        s.show_synth_rack = false
+        s.props_note_id = .None
+        s.pending_song_action = .Some(move action)
+        s.status_msg = "Unsaved changes — choose Save, Discard, or Cancel"
+    } else {
+        s.execute_song_action(move action)
+    }
+}
+
+priv fn DawState.execute_song_action(mut s: DawState, move action: PendingSongAction) needs { std.sys.Fs, requiem_native.NativeSys, requiem_core.VstHost, requiem_core.NamHost } {
+    match move action {
+        .NewProject => {
+            s.core.playing = false
+            s.core.panic()
+            s.core.set_project(requiem_core.Project.new_empty())
+            s.queue_track_loads()
+            s.core.seek_beat(0.0)
+            s.selected_track = 0u64
+            s.reset_view_for_project()
+            s.project_dirty = false
+            s.autosave_dirty = false
+            s.status_msg = "Created new Requiem project"
+        }
+        .LoadBossMetal => {
+            s.core.playing = false
+            s.core.panic()
+            s.core.set_project(requiem_core.Project.boss_battle_metal())
+            s.queue_track_loads()
+            s.core.seek_beat(0.0)
+            s.selected_track = 0u64
+            s.scale_root = 4u8
+            s.scale_kind = .Phrygian
+            s.show_automation = true
+            s.reset_view_for_project()
+            s.project_dirty = false
+            s.autosave_dirty = false
+            s.status_msg = "Loaded Crimson Citadel Boss (180 BPM — CryptAmp + VGM Crusher + Metal Kit)"
+        }
+        .LoadCyberspace => {
+            s.core.playing = false
+            s.core.panic()
+            let p = load_cyberspace_project()
+            let nm = p.name.clone()
+            s.core.set_project(move p)
+            s.queue_track_loads()
+            s.core.seek_beat(0.0)
+            s.selected_track = 0u64
+            s.reset_view_for_project()
+            s.project_dirty = false
+            s.autosave_dirty = false
+            s.status_msg = "Loaded ${nm}"
+        }
+        .LoadCyberspaceRetro => {
+            s.core.playing = false
+            s.core.panic()
+            let p = load_cyberspace_retro_project()
+            let nm = p.name.clone()
+            s.core.set_project(move p)
+            s.queue_track_loads()
+            s.core.seek_beat(0.0)
+            s.selected_track = 0u64
+            s.reset_view_for_project()
+            s.project_dirty = false
+            s.autosave_dirty = false
+            s.status_msg = "Loaded ${nm} (8-Bit NES + 16-Bit Genesis/SNES Suites!)"
+        }
+        .LoadStarterBeat => {
+            s.core.playing = false
+            s.core.panic()
+            s.core.set_project(requiem_core.Project.default_starter_beat())
+            s.queue_track_loads()
+            s.core.seek_beat(0.0)
+            s.selected_track = 0u64
+            s.reset_view_for_project()
+            s.project_dirty = false
+            s.autosave_dirty = false
+            s.status_msg = "Loaded Nocturne Starter Beat (136 BPM)"
+        }
+        .OpenFileDialog => {
+            if requiem_native.open_file_dialog(0) is .Some(path) {
+                s.load_any_path(path)
+                s.project_dirty = false
+                s.autosave_dirty = false
+            }
+        }
+        .LoadPath { path } => {
+            s.load_any_path(path)
+            s.project_dirty = false
+            s.autosave_dirty = false
+        }
+        .RecoverAutosave => {
+            if requiem_native.env_appdata() is .Some(ad) {
+                let ap = std.path.join(ad, "RequiemDAW/autosave.requiem.json")
+                let txt = std.sys.Fs.read_text(ap) catch { _ => "" }
+                if txt.len() > 80u64 {
+                    let parsed: Option<requiem_core.Project> = try requiem_core.decode_project_json(txt)
+                    if move parsed is .Some(proj) {
+                        let nm = proj.name.clone()
+                        s.core.playing = false
+                        s.core.panic()
+                        s.core.set_project(move proj)
+                        s.queue_track_loads()
+                        s.core.seek_beat(0.0)
+                        s.selected_track = 0u64
+                        s.reset_view_for_project()
+                        s.project_dirty = false
+                        s.autosave_dirty = false
+                        s.status_msg = "Recovered autosave: ${nm}"
+                    } else {
+                        s.status_msg = "Autosave file could not be parsed"
+                    }
+                } else {
+                    s.status_msg = "No autosave snapshot found yet"
+                }
+            }
+        }
+    }
+}
+
+priv fn DawState.add_kit_as_new_track(mut s: DawState, path: str) needs { std.sys.Fs } {
+    let kopt = load_kit_resolved(path)
+    if move kopt is .Some(kit) {
+        s.push_undo()
+        let kn = kit.name.clone()
+        let is_dr = kit.is_drum_kit
+        let n_reg = kit.regions.len()
+        let pid = s.core.project.alloc_id()
+        let cid = s.core.project.alloc_id()
+        let tid = s.core.project.alloc_id()
+        let len_b = std.f64.max(s.core.project.loop_end_beat, 16.0)
+        s.core.project.patterns.push(requiem_core.Pattern.new(pid, "${kn} Pat", len_b))
+        let col = requiem_core.track_palette(s.core.project.tracks.len())
+        s.core.project.tracks.push(requiem_core.Track {
+            id: tid,
+            name: kn.clone(),
+            color: col,
+            instrument: .Vst {
+                params: requiem_core.VstPluginParams {
+                    plugin_name: kn.clone(),
+                    plugin_path: "",
+                    kit_path: .Some(path.clone()),
+                    backend_mode: .PortableKit,
+                    is_drum_kit: is_dr,
+                },
+            },
+            volume: 0.85,
+            clips: [requiem_core.PlaylistClip { id: cid, pattern_id: pid, start_beat: 0.0, length_beats: len_b }],
+        })
+        s.core.sync_slots()
+        s.core.set_track_kit(tid, .Some(move kit))
+        s.track_states.push(.Ready)
+        s.selected_track = s.core.project.tracks.len() - 1u64
+        s.sync_selection_and_track_states()
+        s.status_msg = "Added suite track: ${kn} (${n_reg} regions)"
+    } else {
+        s.status_msg = "Failed to load kit / SFZ file"
+    }
+}
+
 priv fn DawState.load_kit_onto_selected(mut s: DawState, path: str) needs { std.sys.Fs } {
     if s.selected_track >= s.core.project.tracks.len() { return }
     let is_sfz = path.ends_with(".sfz") || path.ends_with(".SFZ")
-    let kopt: Option<requiem_core.RequiemKit> = if is_sfz {
-        try requiem_core.load_sfz_file(path)
-    } else {
-        try requiem_core.load_kit_file(path)
-    }
+    let kopt = load_kit_resolved(path)
     if move kopt is .Some(kit) {
+        s.push_undo()
         let kn = kit.name.clone()
         let is_dr = kit.is_drum_kit
         let n_reg = kit.regions.len()

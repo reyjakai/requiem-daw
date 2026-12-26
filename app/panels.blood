@@ -144,7 +144,8 @@ pub fn draw_open_menu(s: DawState, mut v: ui.View<Msg>) {
                 draw_pill(mut v, "f_stems", "Export Stems...", false, c_amber(), .ExportStems)
                 draw_pill(mut v, "f_packs", "Verified Free Packs...", false, c_emerald(), .OpenPacksModal)
                 draw_pill(mut v, "f_boss", "Boss Metal Demo", false, c_crimson(), .LoadBossMetal)
-                draw_pill(mut v, "f_cyber", "Cyberspace Demo", false, c_crimson(), .LoadCyberspace)
+                draw_pill(mut v, "f_cyber", "Cyberspace", false, c_crimson(), .LoadCyberspace)
+                draw_pill(mut v, "f_cyb8", "Cyberspace 8/16-Bit", false, c_amber(), .LoadCyberspaceRetro)
                 draw_pill(mut v, "f_close", "x", false, c_crimson(), .SetMenu { menu: .None })
             }
             .Add => {
@@ -1594,6 +1595,37 @@ pub fn draw_packs_modal_overlay(s: DawState, mut v: ui.View<Msg>) {
             v.row("pk_foot", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
                 draw_pill(mut v, "pk_add_local", "+ Add Custom Local Folder (.sfz / .nam / .wav)...", false, c_crimson_hi(), .AddBrowserFolder)
                 draw_pill(mut v, "pk_done", "Done", false, c_crimson(), .ClosePacksModal)
+            }
+        }
+    }
+}
+
+/// Unsaved Changes Guard Modal — ALWAYS prompts before switching away from a modified song!
+pub fn draw_unsaved_modal_overlay(s: DawState, mut v: ui.View<Msg>) {
+    if s.pending_song_action.is_none() { return }
+    let bg_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(6u8, 7u8, 10u8, 0.74)) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(c_panel()),
+        border: .Some(c_amber()),
+        border_w: 1.5,
+        radius: 8.0,
+        pad: ui.Insets { left: 18.0, top: 16.0, right: 18.0, bottom: 16.0 },
+    })
+    let ttl_st = v.style(ui.Style { color: .Some(c_amber()), font: f_heading() })
+    let body_st = v.style(ui.Style { color: .Some(c_text_pri()), font: f_body() })
+    let dim_st = v.style(ui.Style { color: .Some(c_text_dim()), font: f_micro() })
+
+    v.col("unsaved_bg", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: bg_st }) { mut v =>
+        v.col("unsaved_card", ui.Box { w: .Fixed { pt: 440.0 }, h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+            v.text("us_ttl", "UNSAVED CHANGES", ttl_st)
+            v.text("us_msg", "Save changes to \"${s.core.project.name}\" before switching songs?", body_st)
+            v.text("us_sub", "Your edits won't be lost unless you choose Discard & Switch.", dim_st)
+            v.row("us_btns", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                draw_pill(mut v, "us_can", "Cancel", false, c_crimson(), .CancelUnsavedPrompt)
+                v.row("us_r", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                    draw_pill(mut v, "us_disc", "Discard & Switch", false, c_crimson_hi(), .ConfirmUnsavedDiscard)
+                    draw_pill(mut v, "us_save", "Save & Continue", true, c_emerald(), .ConfirmUnsavedSave)
+                }
             }
         }
     }
