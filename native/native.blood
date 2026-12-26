@@ -41,6 +41,7 @@ pub extern service NativeSys {
     fn maximize_window() = "req_maximize_window"
     fn is_maximized() -> i32 = "req_is_maximized"
     fn poll_wheel(mut out_vals: [f32]) -> i32 = "req_poll_wheel"
+    fn monotonic_ms() -> u64 = "req_monotonic_ms"
     fn get_env_path(kind: i32, mut out: [u8]) -> i32 = "req_get_env_path"
 }
 
@@ -255,6 +256,7 @@ pub fn midi_stop() needs { NativeSys } { NativeSys.midi_stop() }
 pub fn midi_poll() -> u32 needs { NativeSys } { NativeSys.midi_poll() }
 pub fn maximize_window() needs { NativeSys } { NativeSys.maximize_window() }
 pub fn is_maximized() -> bool needs { NativeSys } { NativeSys.is_maximized() != 0 }
+pub fn monotonic_ms() -> u64 needs { NativeSys } { NativeSys.monotonic_ms() }
 
 /// Returns (x, y, v_notches, h_notches, mods_mask, win_w, win_h) on Windows WM_MOUSEWHEEL.
 pub fn poll_wheel() -> Option<(f32, f32, f32, f32, u32, f32, f32)> needs { NativeSys } {

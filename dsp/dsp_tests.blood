@@ -776,3 +776,44 @@ test "procedural drum pitch/decay, modulated FDN reverb, ADT double-tracker, and
     let rs = resample_stereo_cubic(fl.view_of()[0..4410], fr.view_of()[0..4410], 44100u32, 48000u32)
     assert(rs.0.len() == 4800u64 && rs.1.len() == 4800u64)
 }
+
+test "metronome click, 1-bar count-in, and mono mix-check work live and NEVER leak into offline export" {
+    provide { requiem_core.VstHost.Null, requiem_core.NamHost.Null } {
+        let p = requiem_core.Project.new_empty()
+        p.bpm = 120.0
+        p.loop_end_beat = 4.0
+        p.patterns[0u64].notes.clear() // completely silent song!
+        let c = RenderCore.new(44100.0, move p)
+        c.metronome_enabled = true
+        c.playing = true
+        c.playhead_beat = 0.0
+
+        // 1. Live playback with metronome ON emits audible click!
+        let ml = Vec.filled(4096u64, 0.0f32); let mr = Vec.filled(4096u64, 0.0f32)
+        c.render_block(mut ml.items.slice_mut(0u64, 4096u64), mut mr.items.slice_mut(0u64, 4096u64))
+        assert(rms_stereo(ml.view_of(), mr.view_of()) > 0.01)
+
+        // 2. Offline export with metronome ON MUST remain dead silent (0 click leak)!
+        let off = c.render_offline_stereo(2.0, false)
+        assert(rms_stereo(off.0.view_of(), off.1.view_of()) < 0.0001)
+
+        // 3. 1-Bar Count-In holds playhead at 0.0 while counting down and emitting clicks!
+        c.seek_beat(0.0)
+        c.start_count_in_bar()
+        assert(c.count_in_beats_left >= 3.9)
+        let cl = Vec.filled(4096u64, 0.0f32); let cr = Vec.filled(4096u64, 0.0f32)
+        c.render_block(mut cl.items.slice_mut(0u64, 4096u64), mut cr.items.slice_mut(0u64, 4096u64))
+        assert(c.playhead_beat == 0.0 && c.count_in_beats_left < 4.0 && rms_stereo(cl.view_of(), cr.view_of()) > 0.01)
+
+        // 4. Master Mono Mix-Check forces L == R live!
+        c.mono_check_mode = 1u8
+        c.count_in_beats_left = 0.0
+        c.render_block(mut cl.items.slice_mut(0u64, 512u64), mut cr.items.slice_mut(0u64, 512u64))
+        let max_diff: f32 = 0.0
+        for i in 0..512u64 {
+            let d = std.f32.abs(cl[i] - cr[i])
+            if d > max_diff { max_diff = d }
+        }
+        assert(max_diff < 0.00001)
+    }
+}

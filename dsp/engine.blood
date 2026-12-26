@@ -47,6 +47,20 @@ pub struct RenderCore {
     pub active_track_ix: u64 = 0u64
     pub active_pattern_id: u64 = 0u64
     pub playhead_beat: f64 = 0.0
+    // Metronome Click Track + 1-Bar REC Count-In + Master Mix-Check Monitor (bypassed on export/freeze!)
+    pub metronome_enabled: bool = false
+    pub metronome_vol: f32 = 0.65
+    pub metronome_sound: u8 = 0u8       // 0=Woodblock, 1=Metal Cowbell, 2=8-Bit Beep
+    pub count_in_enabled: bool = true
+    pub count_in_beats_left: f64 = 0.0
+    pub mono_check_mode: u8 = 0u8       // 0=Stereo, 1=Mono Sum, 2=Retro/TV Speaker (300Hz-3.5kHz)
+    met_phase: f32 = 0.0
+    met_env: f32 = 0.0
+    met_freq: f32 = 1000.0
+    met_accent: bool = false
+    last_click_step: i64 = -1
+    chk_hp: f32 = 0.0
+    chk_lp: f32 = 0.0
     pub master_peak_l: f32 = 0.0
     pub master_peak_r: f32 = 0.0
     pub master_lufs: f32 = -60.0
@@ -716,6 +730,9 @@ pub fn RenderCore.panic(mut c: RenderCore) needs { requiem_core.VstHost } {
     c.m_comp_env = 0.0; c.m_lo_l = 0.0; c.m_lo_r = 0.0; c.m_hi_l = 0.0; c.m_hi_r = 0.0
     c.m_side_lp1 = 0.0; c.m_side_lp2 = 0.0
     c.master_lim_gr_db = 0.0
+    c.met_env = 0.0; c.met_phase = 0.0; c.last_click_step = -1
+    c.count_in_beats_left = 0.0
+    c.chk_hp = 0.0; c.chk_lp = 0.0
     for x in mut c.lim_buf_l { x = 0.0 }
     for x in mut c.lim_buf_r { x = 0.0 }
     for x in mut c.lim_pk { x = 0.0 }
@@ -728,6 +745,28 @@ pub fn RenderCore.panic(mut c: RenderCore) needs { requiem_core.VstHost } {
 pub fn RenderCore.seek_beat(mut c: RenderCore, beat: f64) needs { requiem_core.VstHost } {
     c.release_all_seq_notes()
     c.playhead_beat = std.f64.max(beat, 0.0)
+    c.last_click_step = -1
+    c.count_in_beats_left = 0.0
+}
+
+pub fn RenderCore.start_count_in_bar(mut c: RenderCore) {
+    let sig = c.project.sig_at(c.playhead_beat)
+    let sn = std.num.clamp(sig.0.to_u64(), 1u64, 16u64).to_f64()
+    let sd = std.num.clamp(sig.1.to_u64(), 1u64, 16u64).to_f64()
+    let bar_beats = sn * (4.0 / sd)
+    c.count_in_beats_left = std.f64.max(bar_beats, 1.0)
+    c.last_click_step = -1
+}
+
+priv fn RenderCore.trigger_metronome(mut c: RenderCore, accent: bool) {
+    c.met_accent = accent
+    c.met_env = 1.0
+    c.met_phase = 0.0
+    c.met_freq = match c.metronome_sound {
+        1u8 => if accent { 820.0 } else { 540.0 }   // Metal Cowbell
+        2u8 => if accent { 1760.0 } else { 880.0 }  // 8-Bit Beep
+        _ => if accent { 1560.0 } else { 980.0 }    // Crisp Studio Woodblock
+    }
 }
 
 /// Render `frames` stereo samples into `out_l` and `out_r` with sample-accurate seamless loop wrapping,
@@ -770,10 +809,46 @@ pub fn RenderCore.render_block(mut c: RenderCore, mut out_l: [f32], mut out_r: [
     while pos < frames && guard < 1024u64 {
         guard += 1u64
 
+        // 1-Bar REC Count-In: count down beats with sample-accurate metronome clicks while keeping instruments & monitor live!
+        if c.count_in_beats_left > 0.0 && !c.offline_exporting && !c.bypass_master_for_freeze {
+            let ci_bpm = std.f64.clamp(c.project.bpm_at(c.playhead_beat), 20.0, 400.0)
+            let bps = (ci_bpm / 60.0) / sr_safe
+            let rem = frames - pos
+            let chunk = std.num.min(rem, 64u64)
+            let max_ci_f = std.f64.ceil(c.count_in_beats_left / bps).to_u64()
+            if max_ci_f > 0u64 && max_ci_f < chunk { chunk = max_ci_f }
+            let sig = c.project.sig_at(c.playhead_beat)
+            let sn = std.num.clamp(sig.0.to_u64(), 1u64, 16u64)
+            let sd = std.num.clamp(sig.1.to_u64(), 1u64, 16u64).to_f64()
+            let click_step = 4.0 / sd
+            let bar_beats = sn.to_f64() * click_step
+            let elapsed = std.f64.max(bar_beats - c.count_in_beats_left, 0.0)
+            let step_idx = std.f64.floor((elapsed + 0.00001) / click_step).to_i64()
+            if step_idx != c.last_click_step {
+                c.last_click_step = step_idx
+                c.trigger_metronome((step_idx % sn.to_i64()) == 0)
+            }
+            c.render_subblock(
+                mut out_l[pos..(pos + chunk)],
+                mut out_r[pos..(pos + chunk)],
+                c.playhead_beat,
+                c.playhead_beat,
+                false,
+            )
+            c.count_in_beats_left -= chunk.to_f64() * bps
+            if c.count_in_beats_left <= 0.00001 {
+                c.count_in_beats_left = 0.0
+                c.last_click_step = -1
+            }
+            pos += chunk
+            continue
+        }
+
         // If playhead is already at or past loop_end, wrap seamlessly BEFORE triggering events
         if c.project.loop_enabled && c.playhead_beat >= loop_end - 0.0000001 {
             c.release_all_seq_notes()
             c.playhead_beat = loop_start
+            c.last_click_step = -1
         }
 
         let cur_bpm = std.f64.clamp(c.project.bpm_at(c.playhead_beat), 20.0, 400.0)
@@ -790,6 +865,7 @@ pub fn RenderCore.render_block(mut c: RenderCore, mut out_l: [f32], mut out_r: [
             if frames_to_loop_f <= 0.5 {
                 c.release_all_seq_notes()
                 c.playhead_beat = loop_start
+                c.last_click_step = -1
                 continue
             }
             let frames_to_loop = std.f64.round(frames_to_loop_f).to_u64()
@@ -815,6 +891,7 @@ pub fn RenderCore.render_block(mut c: RenderCore, mut out_l: [f32], mut out_r: [
             // then reset to exact loop_start so beat 0.0 fires on the very next sample!
             c.release_all_seq_notes()
             c.playhead_beat = loop_start
+            c.last_click_step = -1
         } else {
             c.playhead_beat = b1
         }
@@ -838,6 +915,18 @@ priv fn RenderCore.render_subblock(
     }
 
     if do_seq {
+        // Time-signature-aware Metronome Click Track trigger (strictly disabled during offline export & freeze!)
+        if c.metronome_enabled && !c.offline_exporting && !c.bypass_master_for_freeze {
+            let sig = c.project.sig_at(b0)
+            let sn = std.num.clamp(sig.0.to_u64(), 1u64, 16u64).to_i64()
+            let sd = std.num.clamp(sig.1.to_u64(), 1u64, 16u64).to_f64()
+            let click_step = 4.0 / sd
+            let step_idx = std.f64.floor((b0 + 0.0000001) / click_step).to_i64()
+            if step_idx != c.last_click_step {
+                c.last_click_step = step_idx
+                c.trigger_metronome((step_idx % sn) == 0)
+            }
+        }
         for ti in 0..c.project.tracks.len() {
             if c.pattern_mode && ti != c.active_track_ix { continue }
             let tid = c.project.tracks[ti].id
@@ -1498,6 +1587,22 @@ priv fn RenderCore.render_subblock(
         l = std.f32.clamp(dl * smooth_g, -m_ceil, m_ceil)
         r = std.f32.clamp(dr * smooth_g, -m_ceil, m_ceil)
         }
+        // Optional Master Mix-Check Monitor (applies to BOTH Mix and A/B Reference; NEVER baked into offline exports!)
+        if !c.offline_exporting && c.mono_check_mode > 0u8 {
+            let mono_v = (l + r) * 0.5
+            if c.mono_check_mode == 1u8 {
+                l = mono_v
+                r = mono_v
+            } else {
+                let hp_c = std.f32.clamp(std.f32.TAU * 300.0 / c.sample_rate, 0.005, 0.25)
+                let lp_c = std.f32.clamp(std.f32.TAU * 3500.0 / c.sample_rate, 0.05, 0.70)
+                c.chk_hp = flush_denorm_eng(c.chk_hp + (mono_v - c.chk_hp) * hp_c)
+                let hp_out = mono_v - c.chk_hp
+                c.chk_lp = flush_denorm_eng(c.chk_lp + (hp_out - c.chk_lp) * lp_c)
+                l = c.chk_lp
+                r = c.chk_lp
+            }
+        }
         out_l[fi] = l
         out_r[fi] = r
         sq_sum += l * l + r * r
@@ -1557,6 +1662,35 @@ priv fn RenderCore.render_subblock(
         std.f32.clamp(10.0 * std.f32.log10(c.lufs_energy_sq) - 0.691, -60.0, 0.0)
     } else {
         -60.0
+    }
+
+    // Post-Limiter / Post-Metering Metronome Click Synthesizer (never pumps master limiter, never skews LUFS, never baked into export/freeze!)
+    if !c.offline_exporting && !c.bypass_master_for_freeze && c.met_env > 0.0005 {
+        let mv_click = std.f32.clamp(c.metronome_vol, 0.0, 1.0) * (if c.met_accent { 0.42 } else { 0.28 })
+        let inv_sr = 1.0 / std.f32.max(c.sample_rate, 8000.0)
+        let decay = std.f32.exp(-inv_sr * (match c.metronome_sound { 1u8 => 42.0, 2u8 => 55.0, _ => 85.0 }))
+        for fi in 0..frames {
+            if c.met_env <= 0.0005 { c.met_env = 0.0; break }
+            c.met_phase = std.f32.rem_euclid(c.met_phase + c.met_freq * inv_sr, 1.0)
+            let sig: f32 = match c.metronome_sound {
+                1u8 => {
+                    let s1: f32 = if c.met_phase < 0.5 { 0.65 } else { -0.65 }
+                    let p2 = std.f32.rem_euclid(c.met_phase * 1.482, 1.0)
+                    let s2: f32 = if p2 < 0.5 { 0.45 } else { -0.45 }
+                    (s1 + s2) * 0.65
+                }
+                2u8 => {
+                    if c.met_phase < 0.25 { 0.80 } else { -0.80 }
+                }
+                _ => {
+                    std.f32.sin(c.met_phase * std.f32.TAU) * 0.80 + std.f32.sin(c.met_phase * 2.75 * std.f32.TAU) * 0.25 * c.met_env
+                }
+            }
+            let v = sig * c.met_env * mv_click
+            out_l[fi] = std.f32.clamp(out_l[fi] + v, -0.99, 0.99)
+            out_r[fi] = std.f32.clamp(out_r[fi] + v, -0.99, 0.99)
+            c.met_env *= decay
+        }
     }
 }
 

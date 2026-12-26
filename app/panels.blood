@@ -50,7 +50,7 @@ pub fn draw_header(s: DawState, mut v: ui.View<Msg>) {
 
     v.row("header", ui.Box { w: .Fill, h: .Fixed { pt: 42.0 }, align: .Center, justify: .SpaceBetween, style: bar_st }) { mut v =>
         // Left: Brand Emblem + Menus + Transport + Tempo + LCD
-        v.row("hdr_left", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+        v.row("hdr_left", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
             // Requiem Crimson Brand Mark
             v.row("brand", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
                 v.canvas_static("logo_mark", ui.Size { w: 16.0, h: 16.0 }) { mut c =>
@@ -70,36 +70,47 @@ pub fn draw_header(s: DawState, mut v: ui.View<Msg>) {
             v.button_styled("m_view", "View", if s.open_menu == .View { menu_act_st } else { menu_st }, .SetMenu { menu: .View })
             v.button_styled("m_packs", "Packs", if s.show_packs_modal { menu_act_st } else { menu_st }, .OpenPacksModal)
 
-            // Transport Cluster (Play, Stop, Loop, Record, Typing Piano)
+            // Transport Cluster (Play, Stop, Loop, Record, Click, Monitor, Typing Piano)
             v.row("transport", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
                 draw_transport_play_btn(mut v, s.core.playing, .TogglePlay)
                 draw_transport_stop_btn(mut v, .StopRewind)
                 draw_transport_loop_btn(mut v, s.core.project.loop_enabled, .ToggleLoop)
                 draw_pill(mut v, "tr_rec", "REC", s.recording, c_crimson_hi(), .ToggleRecord)
+                draw_pill(mut v, "tr_clk", "Click", s.core.metronome_enabled, c_amber(), .ToggleMetronome)
                 draw_pill(mut v, "tr_mon", "Mon", s.input_monitor, c_emerald(), .ToggleInputMonitor)
                 draw_pill(mut v, "tr_keys", "Keys", s.typing_piano, c_amber(), .ToggleTypingPiano)
             }
 
-            // Bars & BPM Steppers
-            let bars_n = std.f64.round(s.core.project.loop_end_beat / 4.0).to_u64()
-            v.row("bars_grp", ui.Box { w: .Hug, align: .Center, gap: 4.0, style: lcd_st }) { mut v =>
+            // Bars & BPM Steppers + Tap Tempo
+            let sig_cur = s.core.project.sig_at(s.core.playhead_beat)
+            let click_step = 4.0 / std.num.clamp(sig_cur.1.to_u64(), 1u64, 16u64).to_f64()
+            let bar_beats = std.num.clamp(sig_cur.0.to_u64(), 1u64, 16u64).to_f64() * click_step
+            let bars_n = std.f64.round(s.core.project.loop_end_beat / std.f64.max(bar_beats, 1.0)).to_u64()
+            v.row("bars_grp", ui.Box { w: .Hug, align: .Center, gap: 3.0, style: lcd_st }) { mut v =>
                 v.button_styled("bars_m", "-", step_st, .AdjustBars { delta: -4.0 })
-                v.text("bars_v", "${bars_n} bars", mono_st)
+                v.text("bars_v", "${bars_n}b", mono_st)
                 v.button_styled("bars_p", "+", step_st, .AdjustBars { delta: 4.0 })
             }
 
-            v.row("bpm_grp", ui.Box { w: .Hug, align: .Center, gap: 4.0, style: lcd_st }) { mut v =>
+            v.row("bpm_grp", ui.Box { w: .Hug, align: .Center, gap: 3.0, style: lcd_st }) { mut v =>
                 v.text("bpm_l", "BPM", dim_st)
                 v.button_styled("bpm_m", "-", step_st, .AdjustBpm { delta: -1.0 })
                 v.text("bpm_v", fmt_f1(s.core.project.bpm.to_f32()), mono_st)
                 v.button_styled("bpm_p", "+", step_st, .AdjustBpm { delta: 1.0 })
+                v.button_styled("bpm_tap", "TAP", step_st, .TapTempo)
             }
 
-            // Hardware Position LCD + Mini Master VU + Live Oscilloscope
-            v.row("lcd_box", ui.Box { w: .Hug, align: .Center, gap: 8.0, style: lcd_st }) { mut v =>
-                v.text("lcd_time", fmt_lcd(s.core.playhead_beat), lcd_txt_st)
-                draw_mini_vu_h(mut v, "hdr_vu", 54.0, 12.0, s.core.master_peak_l, s.core.master_peak_r)
-                draw_mini_scope(mut v, "hdr_scope", 58.0, 16.0, s.core.scope_samples.view_of())
+            // Hardware Position LCD (with time-sig-accurate 1-Bar REC Count-In!) + Mini Master VU + Live Oscilloscope
+            let ci_txt_st = v.style(ui.Style { color: .Some(c_crimson_hi()), font: f_lcd() })
+            v.row("lcd_box", ui.Box { w: .Hug, align: .Center, gap: 6.0, style: lcd_st }) { mut v =>
+                if s.core.count_in_beats_left > 0.0 {
+                    let ci_n = std.num.max(std.f64.ceil(s.core.count_in_beats_left / click_step).to_u64(), 1u64)
+                    v.text("lcd_time", "IN: ${ci_n}  ", ci_txt_st)
+                } else {
+                    v.text("lcd_time", fmt_lcd(s.core.playhead_beat), lcd_txt_st)
+                }
+                draw_mini_vu_h(mut v, "hdr_vu", 42.0, 12.0, s.core.master_peak_l, s.core.master_peak_r)
+                draw_mini_scope(mut v, "hdr_scope", 44.0, 16.0, s.core.scope_samples.view_of())
             }
 
             // Song / Pattern Mode
@@ -108,9 +119,9 @@ pub fn draw_header(s: DawState, mut v: ui.View<Msg>) {
         }
 
         // Right: Follow & Panel Toggles
-        v.row("hdr_right", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+        v.row("hdr_right", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
             draw_pill(mut v, "tog_follow", "Follow", s.follow_playhead, c_crimson(), .ToggleFollow)
-            draw_pill(mut v, "tog_rack", "Synth Rack", s.show_synth_rack, c_crimson(), .ToggleSynthRack)
+            draw_pill(mut v, "tog_rack", "Synth", s.show_synth_rack, c_crimson(), .ToggleSynthRack)
             draw_pill(mut v, "tog_mix", "Mixer", s.show_mixer, c_crimson(), .ToggleMixer)
             draw_pill(mut v, "tog_pl", "Playlist", s.show_playlist, c_crimson(), .TogglePlaylist)
             draw_pill(mut v, "tog_br", "Browser", s.show_browser, c_crimson(), .ToggleBrowser)
@@ -289,19 +300,40 @@ pub fn draw_tracks_column(s: DawState, mut v: ui.View<Msg>) {
 
                 let lstate = if ti < s.track_states.len() { s.track_states[ti] } else { TrackLoadState.Ready }
                 v.col_ix(ti, ui.Box { gap: 5.0, style: card_st }) { mut v =>
-                    // Top row: Color Swatch + Track Name + GUI/Status + M / S / X
+                    // Top row: Color Swatch + Track Name (or inline Rename Field) + GUI/Status + M / S / X
+                    let is_ren_this = s.renaming_track_id is .Some(rtid) && rtid == tr.id
                     v.row("tr_r1", ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
-                        v.row("tr_id", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
-                            let sw_st = v.style(ui.Style { bg: .Some(rgb_color(tr.color, 1.0)), radius: 2.0 })
-                            v.rect("sw", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fixed { pt: 16.0 }, style: sw_st })
-                            v.text("nm", tr.name, name_st)
-                        }
-                        v.on_input { move ev =>
-                            match ev.kind {
-                                .Down { button: .Left, .. } => .Send(.SelectTrack { idx: ti })
-                                _ => .Pass
+                        if is_ren_this {
+                            let rf_st = v.style(ui.Style {
+                                bg: .Some(c_well()),
+                                border: .Some(c_crimson_hi()),
+                                border_w: 1.0,
+                                radius: 3.0,
+                                color: .Some(c_text_pri()),
+                                font: f_micro(),
+                                pad: ui.Insets { left: 5.0, top: 2.0, right: 5.0, bottom: 2.0 },
+                            })
+                            v.row("tr_ren_r", ui.Box { w: .Fill, align: .Center, gap: 3.0 }) { mut v =>
+                                v.field("tr_ren_f", "Track name", s.rename_buf, ui.FieldSpec { w: .Fill, style: rf_st }) { move txt =>
+                                    .SetRenameBuf { text: move txt }
+                                }
+                                draw_pill(mut v, "ren_ok", "OK", true, c_emerald(), .CommitTrackRename)
+                                draw_pill(mut v, "ren_cx", "x", false, c_crimson(), .CancelTrackRename)
+                            }
+                        } else {
+                            v.row("tr_id", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                                let sw_st = v.style(ui.Style { bg: .Some(rgb_color(tr.color, 1.0)), radius: 2.0 })
+                                v.rect("sw", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fixed { pt: 16.0 }, style: sw_st })
+                                v.text("nm", tr.name, name_st)
+                            }
+                            v.on_input { move ev =>
+                                match ev.kind {
+                                    .Down { button: .Left, .. } => .Send(.SelectTrack { idx: ti })
+                                    _ => .Pass
+                                }
                             }
                         }
+                        if !is_ren_this {
                         v.row("tr_btns", ui.Box { w: .Hug, align: .Center, gap: 3.0 }) { mut v =>
                             match tr.instrument {
                                 .Synth { .. } => {
@@ -386,6 +418,7 @@ pub fn draw_tracks_column(s: DawState, mut v: ui.View<Msg>) {
                             v.button_styled("s", "S", s_st, .ToggleSolo { idx: ti })
                             v.button_styled("x", "x", x_st, .DeleteTrack { idx: ti })
                         }
+                        }
                     }
 
                     // Bottom row: Status Badge + Instrument Label + Volume Slider + Pan Readout
@@ -437,6 +470,48 @@ pub fn draw_tracks_column(s: DawState, mut v: ui.View<Msg>) {
                             Msg.SetTrackVolume { idx: ti, norm: v_norm }
                         }
                         v.text("pan", fmt_f2(tr.pan), pan_st)
+                    }
+
+                    // Selected Track Management Strip: Rename, Duplicate, Move Up/Down, + 8-Swatch Color Picker!
+                    if is_sel {
+                        let act_st = v.style(ui.Style {
+                            bg: .Some(c_raised()),
+                            hover_bg: .Some(c_hover()),
+                            border: .Some(c_border()),
+                            border_w: 1.0,
+                            color: .Some(c_text_sec()),
+                            hover_color: .Some(c_text_pri()),
+                            font: f_micro(),
+                            pad: ui.Insets { left: 4.0, top: 1.0, right: 4.0, bottom: 1.0 },
+                            radius: 3.0,
+                        })
+                        v.row("tr_r3", ui.Box { align: .Center, justify: .SpaceBetween, gap: 3.0 }) { mut v =>
+                            v.row("tr_mgmt", ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
+                                v.button_styled("t_ren", "Ren", act_st, .StartTrackRename { idx: ti })
+                                v.button_styled("t_dup", "Dup", act_st, .DuplicateTrack { idx: ti })
+                                v.button_styled("t_up", "^", act_st, .MoveTrack { idx: ti, delta: -1 })
+                                v.button_styled("t_dn", "v", act_st, .MoveTrack { idx: ti, delta: 1 })
+                            }
+                            v.row("tr_pal", ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
+                                for ci in 0..8u64 {
+                                    let pcol = requiem_core.track_palette(ci)
+                                    let is_cur = tr.color.r == pcol.r && tr.color.g == pcol.g && tr.color.b == pcol.b
+                                    let sw_b = v.style(ui.Style {
+                                        bg: .Some(rgb_color(pcol, 0.95)),
+                                        border: .Some(if is_cur { c_text_pri() } else { c_well() }),
+                                        border_w: if is_cur { 1.5 } else { 0.5 },
+                                        radius: 2.0,
+                                    })
+                                    v.rect("sw_${ci}", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 }, style: sw_b })
+                                    v.on_input { move ev =>
+                                        match ev.kind {
+                                            .Down { button: .Left, .. } => .Send(.SetTrackColor { idx: ti, palette_idx: ci })
+                                            _ => .Pass
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 v.on_input { move ev =>
@@ -536,8 +611,15 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                     }
                     draw_goniometer(mut v, "mst_gon", 244.0, 56.0, s.core.scope_l.view_of(), s.core.scope_r.view_of())
 
-                    // Reference Track A/B Comparator
-                    v.text("ref_h", "REFERENCE TRACK A/B COMPARATOR", sec_st)
+                    // Reference Track A/B Comparator + Master Monitor Mix-Check & Metronome Settings
+                    v.text("ref_h", "MONITORING, MIX-CHECK & METRONOME", sec_st)
+                    v.row("mon_chk_r", ui.Box { gap: 4.0 }) { mut v =>
+                        let chk_lbl = match s.core.mono_check_mode { 1u8 => "MONO", 2u8 => "TV/Box", _ => "Stereo" }
+                        draw_pill(mut v, "m_chk", chk_lbl, s.core.mono_check_mode > 0u8, c_amber(), .CycleMonoCheck)
+                        let msnd = match s.core.metronome_sound { 1u8 => "Cowbell", 2u8 => "8bBeep", _ => "Wood" }
+                        draw_pill(mut v, "m_clk_s", "Clk:${msnd}", s.core.metronome_enabled, c_emerald(), .CycleMetronomeSound)
+                        draw_pill(mut v, "m_ci", if s.core.count_in_enabled { "1BarIn" } else { "NoIn" }, s.core.count_in_enabled, c_crimson(), .ToggleCountIn)
+                    }
                     v.row("ref_r1", ui.Box { gap: 4.0 }) { mut v =>
                         draw_pill(mut v, "ref_ld", if s.core.has_reference_track() { "Ref: ${s.core.ref_name}" } else { "Load Ref (.wav)..." }, s.core.has_reference_track(), c_amber(), .LoadRefTrackDialog)
                         draw_pill(mut v, "ref_ab", if mfx.ref_active { "A/B: REF" } else { "A/B: MIX" }, mfx.ref_active, c_crimson_hi(), .ToggleRefAB)
