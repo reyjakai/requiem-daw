@@ -10,9 +10,9 @@ priv fn rms_stereo(l: [f32], r: [f32]) -> f32 {
     std.f64.sqrt(sum / std.f64.max((l.len() * 2u64).to_f64(), 1.0)).to_f32()
 }
 
-test "all 20 synth presets (including majestic hybrid & 4-op fm) produce clean stereo audio" {
+test "all 34 synth presets (including majestic hybrid, 4-op fm & argent doom suite) produce clean stereo audio" {
     let presets = requiem_core.SynthParams.presets()
-    assert(presets.len() == 20u64)
+    assert(presets.len() == 34u64)
     for pr in presets {
         let synth = RequiemSynth.new(44100.0)
         synth.note_on(60u8, 0.90, pr)
@@ -569,4 +569,84 @@ test "fl studio polyphonic pitch drop slides held B5 down to F#5 in both Requiem
     kp.render_block(mut k2_l.items.slice_mut(0u64, 6144u64), mut k2_r.items.slice_mut(0u64, 6144u64), 1.0, 1.0)
     let khz = detect_pitch_hz(k2_l.view_of()[4000..6048], 44100.0)
     assert(khz > 710.0 && khz < 775.0)
+}
+
+test "all 34 RequiemSynth presets and extreme Argent DOOM chaos feedback render cleanly with zero NaN or blowup" {
+    let presets = requiem_core.SynthParams.presets()
+    assert(presets.len() == 34u64)
+    for pi in 0..presets.len() {
+        let s = RequiemSynth.new(44100.0)
+        let pr = presets[pi]
+        s.note_on(48u8, 0.90, pr)
+        let l = Vec.filled(2048u64, 0.0f32)
+        let r = Vec.filled(2048u64, 0.0f32)
+        s.render_block(pr, mut l.items.slice_mut(0u64, 2048u64), mut r.items.slice_mut(0u64, 2048u64), 1.0, 1.0)
+        let pk: f32 = 0.0
+        for i in 0..2048u64 {
+            assert(l[i] == l[i] && r[i] == r[i])
+            let a = std.f32.max(std.f32.abs(l[i]), std.f32.abs(r[i]))
+            assert(a < 10.0)
+            if a > pk { pk = a }
+        }
+        assert(pk > 0.01)
+    }
+
+    // Stress-test extreme maximum DOOM feedback + chaos + wavefold + Polivoks + Hilbert + Comb + OTT + Freeze!
+    let extreme = requiem_core.SynthParams {
+        filter_mode: 4u8, filter_cutoff: 900.0, filter_resonance: 0.92,
+        sub_level: 1.0, sub_oct2: true, sub_shape: 1.0,
+        sync_ratio: 6.5, sync_env: 1.0, noise_mix: 0.5, noise_color: 1.0,
+        ring_mix: 0.8, ring_ratio: 3.7, pitch_env_st: -24.0,
+        formant_mix: 0.9, formant_vowel: 2.3,
+        lfo1_rate: 18.0, lfo1_shape: 4u8, lfo1_to_cutoff: 3.0, lfo1_to_formant: 1.0,
+        lfo2_rate: 12.0, lfo2_shape: 2u8, lfo2_to_fm: 1.0, lfo2_to_fold: 1.0, lfo2_to_pan: 1.0,
+        drive: 1.0, dist_mode: 2u8, wavefold: 1.0, sub_oct_fuzz: 1.0,
+        doom_feedback: 1.0, doom_fb_freq: 1400.0, doom_fb_chaos: 1.0,
+        freq_shift_hz: 240.0, freq_shift_mix: 0.7,
+        comb_mix: 0.8, comb_freq: 260.0, comb_fb: 0.92,
+        crush_mix: 0.6, crush_bits: 3.5, crush_rate: 8.0,
+        delay_mix: 0.6, delay_fb: 0.85, delay_wobble: 1.0,
+        reverb_mix: 0.7, reverb_size: 1.0, shimmer_amt: 1.0, reverb_freeze: true,
+        ott_mix: 1.0, eq_low_db: 6.0, eq_mid_db: 6.0, eq_high_db: 6.0, stereo_width: 1.6,
+    }
+    let sx = RequiemSynth.new(44100.0)
+    sx.note_on(36u8, 1.0, extreme)
+    let xl = Vec.filled(4096u64, 0.0f32)
+    let xr = Vec.filled(4096u64, 0.0f32)
+    sx.render_block(extreme, mut xl.items.slice_mut(0u64, 4096u64), mut xr.items.slice_mut(0u64, 4096u64), 1.0, 1.0)
+    let xpk: f32 = 0.0
+    for i in 0..4096u64 {
+        assert(xl[i] == xl[i] && xr[i] == xr[i])
+        let a = std.f32.max(std.f32.abs(xl[i]), std.f32.abs(xr[i]))
+        assert(a < 12.0)
+        if a > xpk { xpk = a }
+    }
+    assert(xpk > 0.05)
+
+    // Verify Polivoks filter zero-DC stability with drive=0 at low cutoff (no +18dB DC rail explosion!)
+    let poli_clean = requiem_core.SynthParams {
+        filter_mode: 4u8, filter_cutoff: 140.0, filter_resonance: 0.85,
+        drive: 0.0, chorus_mix: 0.0, reverb_mix: 0.0, attack: 0.002, release: 0.04,
+    }
+    let sp = RequiemSynth.new(44100.0)
+    sp.note_on(48u8, 0.80, poli_clean)
+    let pl = Vec.filled(8192u64, 0.0f32); let pr_b = Vec.filled(8192u64, 0.0f32)
+    sp.render_block(poli_clean, mut pl.items.slice_mut(0u64, 4096u64), mut pr_b.items.slice_mut(0u64, 4096u64), 1.0, 1.0)
+    sp.note_off(48u8)
+    sp.render_block(poli_clean, mut pl.items.slice_mut(4096u64, 8192u64), mut pr_b.items.slice_mut(4096u64, 8192u64), 1.0, 1.0)
+    let dc_sum: f64 = 0.0
+    for i in 4096..8192u64 { dc_sum += pl[i].to_f64() }
+    assert(std.f64.abs(dc_sum / 4096.0) < 0.01)
+
+    // Verify DOOM Feedback Matrix slams shut cleanly after note_off (zero stuck self-oscillation during rests!)
+    let bfg = requiem_core.SynthParams.preset_bfg_chainsaw()
+    bfg.reverb_mix = 0.0; bfg.chorus_mix = 0.0; bfg.release = 0.04
+    let sb = RequiemSynth.new(44100.0)
+    sb.note_on(36u8, 0.92, bfg)
+    let bl = Vec.filled(16384u64, 0.0f32); let br = Vec.filled(16384u64, 0.0f32)
+    sb.render_block(bfg, mut bl.items.slice_mut(0u64, 4096u64), mut br.items.slice_mut(0u64, 4096u64), 1.0, 1.0)
+    sb.note_off(36u8)
+    sb.render_block(bfg, mut bl.items.slice_mut(4096u64, 16384u64), mut br.items.slice_mut(4096u64, 16384u64), 1.0, 1.0)
+    let tail_rms = rms_stereo(bl.view_of()[12288..16384], br.view_of()[12288..16384])
+    assert(tail_rms < 0.008)
 }

@@ -289,6 +289,191 @@ pub fn main() -> u8 {
                 let _ = std.sys.Stdio.write_out(std.bytes.of_str("Rendered Majestic Synth Showcase WAV: ${out_path}\n").view_of()) catch { _ => () }
                 return 0u8
             }
+            if args[i] == "--render-argent" && i + 1u64 < args.len() {
+                let out_path = args[i + 1u64]
+                // 24-second Mick Gordon / DOOM Eternal Argent Metal & Industrial Hyper-Synth Showcase (132 BPM, Drop-C Phrygian Dominant)!
+                let p = requiem_core.Project {
+                    name: "Argent Division — Mick Gordon Synth Showcase",
+                    bpm: 132.0,
+                    loop_enabled: false,
+                    loop_end_beat: 52.0,
+                    master_volume: 0.78,
+                    master_fx: requiem_core.MasterFxParams {
+                        glue_comp: 0.34, low_db: 1.4, high_db: 1.4, stereo_width: 1.18, ceiling_db: -0.8,
+                        drum_bus_glue: 0.44, drum_bus_vol: 1.0,
+                        guitar_bus_glue: 0.32, guitar_bus_vol: 1.0,
+                        synth_bus_glue: 0.28, synth_bus_vol: 1.0,
+                        aux_reverb_size: 0.78, aux_delay_div: 1u8, aux_delay_fb: 0.34,
+                    },
+                }
+
+                // Track 1: BFG Chainsaw Bass (Polivoks Acid + HM-2 Chainsaw + OC-2 Sub-Octave Fuzz + DOOM Feedback + OTT!)
+                let bfg_pid = p.alloc_id()
+                let bfg_pat = requiem_core.Pattern.new(bfg_pid, "BFG Chainsaw", 48.0)
+                // Bars 3..12 (beats 8..48): syncopated Drop-C chainsaw riff + dive-bomb FL slide drops!
+                let bfg_riff: [(f64, f64, u8, bool)] = [
+                    // Bar 3-4: Chainsaw ignition + massive dive-bomb slide!
+                    (8.0, 0.70, 36u8, false), (8.75, 0.45, 36u8, false), (9.5, 0.45, 37u8, false), (10.0, 1.45, 36u8, false),
+                    (11.5, 0.45, 42u8, false),
+                    (12.0, 0.70, 36u8, false), (12.75, 0.45, 36u8, false), (13.5, 0.45, 43u8, false),
+                    (14.0, 1.80, 48u8, false), (14.75, 0.90, 36u8, true), // C3 -> C2 Chainsaw Dive-Bomb!
+                    // Bars 5-8: Full Argent gallop!
+                    (16.0, 0.45, 36u8, false), (16.5, 0.45, 36u8, false), (17.0, 0.70, 37u8, false), (17.75, 0.45, 36u8, false),
+                    (18.5, 0.45, 42u8, false), (19.0, 0.90, 40u8, false),
+                    (20.0, 0.45, 36u8, false), (20.5, 0.45, 36u8, false), (21.0, 0.70, 43u8, false), (21.75, 0.45, 42u8, false),
+                    (22.5, 0.45, 37u8, false), (23.0, 0.90, 36u8, false),
+                    (24.0, 0.45, 36u8, false), (24.5, 0.45, 36u8, false), (25.0, 0.70, 37u8, false), (25.75, 0.45, 36u8, false),
+                    (26.5, 0.45, 43u8, false), (27.0, 0.90, 42u8, false),
+                    (28.0, 0.45, 36u8, false), (28.5, 0.45, 37u8, false), (29.0, 0.45, 40u8, false), (29.5, 0.45, 42u8, false),
+                    (30.0, 1.85, 48u8, false), (30.75, 0.95, 36u8, true), // Dive-Bomb 2!
+                    // Bars 9-12: Apocalyptic Boss Breakdown!
+                    (32.0, 1.20, 36u8, false), (33.5, 0.45, 36u8, false), (34.0, 0.95, 37u8, false), (35.0, 0.90, 36u8, false),
+                    (36.0, 1.20, 36u8, false), (37.5, 0.45, 42u8, false), (38.0, 0.95, 40u8, false), (39.0, 0.90, 37u8, false),
+                    (40.0, 1.20, 36u8, false), (41.5, 0.45, 36u8, false), (42.0, 0.95, 43u8, false), (43.0, 0.90, 42u8, false),
+                    (44.0, 3.80, 36u8, false), (46.0, 1.50, 30u8, true), // Sub-drop Finale C2 -> F#1!
+                ]
+                for bn in bfg_riff {
+                    let nid = p.alloc_id()
+                    bfg_pat.notes.push(requiem_core.Note { id: nid, pitch: bn.2, start_beat: bn.0, duration_beats: bn.1, velocity: 0.92, slide: bn.3 })
+                }
+                p.patterns.push(move bfg_pat)
+
+                // Track 2: Argent 9-String Djent (syncopated Hard-Sync + Djent distortion power chugs, bars 5..12!)
+                let dj_pid = p.alloc_id()
+                let dj_pat = requiem_core.Pattern.new(dj_pid, "Argent Djent", 48.0)
+                let dj_steps: [(f64, f64, u8)] = [
+                    (16.0, 0.22, 36u8), (16.25, 0.22, 36u8), (16.5, 0.42, 43u8), (17.0, 0.65, 37u8), (17.75, 0.22, 36u8), (18.0, 0.22, 36u8), (18.5, 0.42, 42u8), (19.0, 0.75, 40u8),
+                    (20.0, 0.22, 36u8), (20.25, 0.22, 36u8), (20.5, 0.42, 43u8), (21.0, 0.65, 43u8), (21.75, 0.22, 42u8), (22.5, 0.42, 37u8), (23.0, 0.75, 36u8),
+                    (24.0, 0.22, 36u8), (24.25, 0.22, 36u8), (24.5, 0.42, 43u8), (25.0, 0.65, 37u8), (25.75, 0.22, 36u8), (26.5, 0.42, 43u8), (27.0, 0.75, 42u8),
+                    (28.0, 0.22, 36u8), (28.5, 0.22, 37u8), (29.0, 0.42, 40u8), (29.5, 0.42, 42u8), (30.0, 1.60, 36u8),
+                    (32.0, 0.35, 36u8), (32.5, 0.35, 36u8), (33.5, 0.35, 36u8), (34.0, 0.85, 37u8), (35.0, 0.80, 36u8),
+                    (36.0, 0.35, 36u8), (36.5, 0.35, 36u8), (37.5, 0.35, 42u8), (38.0, 0.85, 40u8), (39.0, 0.80, 37u8),
+                    (40.0, 0.35, 36u8), (40.5, 0.35, 36u8), (41.5, 0.35, 36u8), (42.0, 0.85, 43u8), (43.0, 0.80, 42u8),
+                    (44.0, 3.60, 36u8),
+                ]
+                for dn in dj_steps {
+                    let n1 = p.alloc_id()
+                    let n2 = p.alloc_id()
+                    dj_pat.notes.push(requiem_core.Note { id: n1, pitch: dn.2, start_beat: dn.0, duration_beats: dn.1, velocity: 0.90 })
+                    dj_pat.notes.push(requiem_core.Note { id: n2, pitch: dn.2 + 7u8, start_beat: dn.0, duration_beats: dn.1, velocity: 0.82 })
+                }
+                p.patterns.push(move dj_pat)
+
+                // Track 3: Bode Horror Siren + Polivoks Cyber-Demon (Intro horror tension -> talking demon growls!)
+                let hr_pid = p.alloc_id()
+                let hr_pat = requiem_core.Pattern.new(hr_pid, "Bode Horror", 48.0)
+                let hr_notes: [(f64, f64, u8, bool)] = [
+                    (0.0, 3.9, 60u8, false), (2.0, 1.8, 66u8, true), // Eerie Hilbert shifted C4 -> F#4 tritone siren!
+                    (4.0, 3.9, 61u8, false), (6.0, 1.8, 55u8, true),
+                    (32.0, 3.8, 72u8, false), (36.0, 3.8, 73u8, false), (40.0, 3.8, 78u8, false),
+                    (44.0, 3.6, 72u8, false), (45.5, 1.8, 60u8, true),
+                ]
+                for hn in hr_notes {
+                    let nid = p.alloc_id()
+                    hr_pat.notes.push(requiem_core.Note { id: nid, pitch: hn.2, start_beat: hn.0, duration_beats: hn.1, velocity: 0.78, slide: hn.3 })
+                }
+                p.patterns.push(move hr_pat)
+
+                // Track 4: Industrial Piston Slam (Hydraulic -22st sub slams on intro & breakdown downbeats!)
+                let ps_pid = p.alloc_id()
+                let ps_pat = requiem_core.Pattern.new(ps_pid, "Piston Slam", 48.0)
+                for sb in [0.0f64, 4.0, 8.0, 16.0, 24.0, 32.0, 36.0, 40.0, 44.0] {
+                    let nid = p.alloc_id()
+                    ps_pat.notes.push(requiem_core.Note { id: nid, pitch: 48u8, start_beat: sb, duration_beats: 1.2, velocity: 0.92 })
+                }
+                p.patterns.push(move ps_pat)
+
+                // Track 5: Data Corrupter Glitch Lead (Screaming S&H + OC-2 + Ring-Mod Phrygian solo on bars 9-12!)
+                let dc_pid = p.alloc_id()
+                let dc_pat = requiem_core.Pattern.new(dc_pid, "Data Corrupter", 48.0)
+                let dc_mel: [(f64, f64, u8, bool)] = [
+                    (32.0, 0.70, 72u8, false), (32.75, 0.45, 73u8, false), (33.25, 0.70, 76u8, false), (34.0, 0.90, 78u8, false), (35.0, 0.90, 76u8, false),
+                    (36.0, 0.70, 79u8, false), (36.75, 0.45, 78u8, false), (37.25, 0.70, 76u8, false), (38.0, 0.90, 73u8, false), (39.0, 0.90, 72u8, false),
+                    (40.0, 0.45, 72u8, false), (40.5, 0.45, 76u8, false), (41.0, 0.45, 78u8, false), (41.5, 0.45, 79u8, false),
+                    (42.0, 1.80, 84u8, false), (42.75, 0.90, 78u8, true), // Screaming C6 -> F#5 Glitch Slide Drop!
+                    (44.0, 3.60, 72u8, false),
+                ]
+                for dn in dc_mel {
+                    let nid = p.alloc_id()
+                    dc_pat.notes.push(requiem_core.Note { id: nid, pitch: dn.2, start_beat: dn.0, duration_beats: dn.1, velocity: 0.86, slide: dn.3 })
+                }
+                p.patterns.push(move dc_pat)
+
+                // Track 6: Crushing 16-Bit Arcade Metal Drum Kit!
+                let dr_pid = p.alloc_id()
+                let dr_pat = requiem_core.Pattern.new(dr_pid, "Argent Drums", 48.0)
+                for bar in 2..12u64 {
+                    let bb = bar.to_f64() * 4.0
+                    let is_fast = bar >= 4u64 && bar < 8u64
+                    if is_fast {
+                        // Relentless 16th double-kick + snare on 2&4 + China/Crash
+                        for s in 0..16u64 {
+                            let k = p.alloc_id()
+                            dr_pat.notes.push(requiem_core.Note { id: k, pitch: 36u8, start_beat: bb + s.to_f64() * 0.25, duration_beats: 0.18, velocity: if s % 2u64 == 0u64 { 0.96 } else { 0.84 } })
+                        }
+                        let s1 = p.alloc_id(); let s2 = p.alloc_id()
+                        dr_pat.notes.push(requiem_core.Note { id: s1, pitch: 38u8, start_beat: bb + 1.0, duration_beats: 0.25, velocity: 0.98 })
+                        dr_pat.notes.push(requiem_core.Note { id: s2, pitch: 38u8, start_beat: bb + 3.0, duration_beats: 0.25, velocity: 1.0 })
+                        let c1 = p.alloc_id()
+                        dr_pat.notes.push(requiem_core.Note { id: c1, pitch: if bar % 2u64 == 0u64 { 49u8 } else { 52u8 }, start_beat: bb, duration_beats: 0.5, velocity: 0.86 })
+                        for h in 1..8u64 {
+                            let hi = p.alloc_id()
+                            dr_pat.notes.push(requiem_core.Note { id: hi, pitch: 42u8, start_beat: bb + h.to_f64() * 0.5, duration_beats: 0.2, velocity: 0.72 })
+                        }
+                    } else if bar < 11u64 {
+                        // Half-time DOOM Industrial Stomp (Kick syncopation + massive snare on beat 3 + China quarters!)
+                        for ko in [0.0f64, 0.5, 1.5, 2.5, 3.25] {
+                            let k = p.alloc_id()
+                            dr_pat.notes.push(requiem_core.Note { id: k, pitch: 36u8, start_beat: bb + ko, duration_beats: 0.22, velocity: 0.96 })
+                        }
+                        let sn = p.alloc_id()
+                        dr_pat.notes.push(requiem_core.Note { id: sn, pitch: 38u8, start_beat: bb + 2.0, duration_beats: 0.3, velocity: 1.0 })
+                        for q in 0..4u64 {
+                            let ch = p.alloc_id()
+                            dr_pat.notes.push(requiem_core.Note { id: ch, pitch: if q == 0u64 { 49u8 } else { 52u8 }, start_beat: bb + q.to_f64(), duration_beats: 0.45, velocity: if q == 0u64 { 0.84 } else { 0.68 } })
+                        }
+                    } else {
+                        // Final bar impact slam!
+                        let k = p.alloc_id(); let c = p.alloc_id()
+                        dr_pat.notes.push(requiem_core.Note { id: k, pitch: 36u8, start_beat: bb, duration_beats: 0.4, velocity: 1.0 })
+                        dr_pat.notes.push(requiem_core.Note { id: c, pitch: 49u8, start_beat: bb, duration_beats: 0.8, velocity: 0.94 })
+                    }
+                }
+                p.patterns.push(move dr_pat)
+
+                let t1 = p.alloc_id(); let c1 = p.alloc_id()
+                p.tracks.push(requiem_core.Track { id: t1, name: "BFG Chainsaw", color: requiem_core.track_palette(0u64), instrument: .Synth { params: requiem_core.SynthParams.preset_bfg_chainsaw() }, volume: 0.72, bus: 2u8, clips: [requiem_core.PlaylistClip { id: c1, pattern_id: bfg_pid, start_beat: 0.0, length_beats: 48.0 }] })
+                let t2 = p.alloc_id(); let c2 = p.alloc_id()
+                p.tracks.push(requiem_core.Track { id: t2, name: "Argent Djent", color: requiem_core.track_palette(1u64), instrument: .Synth { params: requiem_core.SynthParams.preset_argent_djent() }, volume: 0.60, bus: 2u8, fx: requiem_core.TrackFxParams { eq_hpf_hz: 110.0, double_track: 0.35 }, clips: [requiem_core.PlaylistClip { id: c2, pattern_id: dj_pid, start_beat: 0.0, length_beats: 48.0 }] })
+                let t3 = p.alloc_id(); let c3 = p.alloc_id()
+                p.tracks.push(requiem_core.Track { id: t3, name: "Bode Horror", color: requiem_core.track_palette(2u64), instrument: .Synth { params: requiem_core.SynthParams.preset_bode_horror_siren() }, volume: 0.56, bus: 3u8, send_reverb: 0.24, clips: [requiem_core.PlaylistClip { id: c3, pattern_id: hr_pid, start_beat: 0.0, length_beats: 48.0 }] })
+                let t4 = p.alloc_id(); let c4 = p.alloc_id()
+                p.tracks.push(requiem_core.Track { id: t4, name: "Piston Slam", color: requiem_core.track_palette(3u64), instrument: .Synth { params: requiem_core.SynthParams.preset_industrial_piston() }, volume: 0.58, bus: 1u8, clips: [requiem_core.PlaylistClip { id: c4, pattern_id: ps_pid, start_beat: 0.0, length_beats: 48.0 }] })
+                let t5 = p.alloc_id(); let c5 = p.alloc_id()
+                p.tracks.push(requiem_core.Track { id: t5, name: "Data Corrupter", color: requiem_core.track_palette(4u64), instrument: .Synth { params: requiem_core.SynthParams.preset_data_corrupter() }, volume: 0.68, pan: 0.14, bus: 3u8, send_reverb: 0.18, send_delay: 0.14, clips: [requiem_core.PlaylistClip { id: c5, pattern_id: dc_pid, start_beat: 0.0, length_beats: 48.0 }] })
+                let t6 = p.alloc_id(); let c6 = p.alloc_id()
+                p.tracks.push(requiem_core.Track { id: t6, name: "Argent Drums", color: requiem_core.track_palette(5u64), instrument: .Vst { params: requiem_core.VstPluginParams { plugin_name: "16-Bit Arcade Drum Kit", plugin_path: "", kit_path: .Some("assets/suites/16bit/16bit_arcade_drum_kit.prismkit"), backend_mode: .PortableKit, is_drum_kit: true } }, volume: 0.95, bus: 1u8, fx: requiem_core.TrackFxParams { drum_fx_enabled: true, drum_punch: 0.66, drum_smash: 0.42, drum_room: 0.16 }, clips: [requiem_core.PlaylistClip { id: c6, pattern_id: dr_pid, start_beat: 0.0, length_beats: 48.0 }] })
+
+                let core = requiem_dsp.RenderCore.new(44100.0, move p)
+                if load_kit_resolved("assets/suites/16bit/16bit_arcade_drum_kit.prismkit") is .Some(kit) {
+                    core.set_track_kit(t6, .Some(move kit))
+                }
+                let rendered = core.render_offline_stereo(24.0, false)
+                let ml = rendered.0
+                let mr = rendered.1
+                let mlen = std.num.min(ml.len(), mr.len())
+                let mf_n = std.num.min(44100u64, mlen / 4u64)
+                for fi in 0..mf_n {
+                    let t = fi.to_f32() / mf_n.to_f32()
+                    let g = 0.5 + 0.5 * std.f32.cos(t * std.f32.PI)
+                    let ix = mlen - mf_n + fi
+                    ml[ix] *= g; mr[ix] *= g
+                }
+                let wav = requiem_dsp.encode_wav_pcm16(ml.view_of(), mr.view_of(), 44100u32)
+                let _ = std.sys.Fs.write(out_path, wav) catch { _ => return 1u8 }
+                let _ = std.sys.Stdio.write_out(std.bytes.of_str("Rendered Argent Metal Mick Gordon Showcase WAV: ${out_path}\n").view_of()) catch { _ => () }
+                return 0u8
+            }
             if args[i] == "--render-boss" && i + 1u64 < args.len() {
                 let out_path = args[i + 1u64]
                 let proj = requiem_core.Project.boss_battle_metal()

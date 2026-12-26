@@ -44,9 +44,9 @@ test "midi export and import round-trip" {
     assert(std.f64.abs(imp.bpm - 136.0) < 1.0)
 }
 
-test "all 20 drums and 20 presets are registered" {
+test "all 20 drums and 34 presets are registered" {
     assert(BuiltinDrum.all().len() == 20u64)
-    assert(SynthParams.presets().len() == 20u64)
+    assert(SynthParams.presets().len() == 34u64)
     assert(note_name(60u8) == "C4")
     assert(is_in_scale(65u8, 4u8, .Phrygian))
 }
@@ -341,4 +341,23 @@ test "8-bit and 16-bit retro suites and cyberspace retro edition load cleanly" {
         for n in p16.patterns[0u64].notes { if n.slide { sl_cnt += 1u64 } }
         assert(sl_cnt == 6u64)
     }
+}
+
+test "all 34 synth presets and Argent chaos generator round-trip JSON cleanly" {
+    let presets = SynthParams.presets()
+    assert(presets.len() == 34u64)
+    let bfg = SynthParams.preset_bfg_chainsaw()
+    let enc = encode_synth_json(bfg)
+    let dec = decode_synth_json(enc) catch { _ => SynthParams {} }
+    assert(dec.preset_name == "BFG Chainsaw Bass")
+    assert(dec.filter_mode == 4u8)
+    assert(dec.dist_mode == 2u8)
+    assert(dec.doom_feedback > 0.5)
+    assert(dec.sub_oct_fuzz > 0.5)
+    assert(dec.ott_mix > 0.5)
+
+    let chaos = SynthParams.randomize_argent(0xBEEF1337u32)
+    let dec_c = decode_synth_json(encode_synth_json(chaos)) catch { _ => SynthParams {} }
+    assert(dec_c.preset_name == chaos.preset_name)
+    assert(std.f32.abs(dec_c.doom_feedback - chaos.doom_feedback) < 0.001)
 }
