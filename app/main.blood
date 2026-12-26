@@ -299,7 +299,7 @@ pub fn main() -> u8 {
                     loop_end_beat: 52.0,
                     master_volume: 0.78,
                     master_fx: requiem_core.MasterFxParams {
-                        glue_comp: 0.34, low_db: 1.4, high_db: 1.4, stereo_width: 1.18, ceiling_db: -0.8,
+                        glue_comp: 0.34, low_db: 1.4, high_db: 1.4, stereo_width: 1.18, ceiling_db: -1.0,
                         drum_bus_glue: 0.44, drum_bus_vol: 1.0,
                         guitar_bus_glue: 0.32, guitar_bus_vol: 1.0,
                         synth_bus_glue: 0.28, synth_bus_vol: 1.0,
@@ -442,22 +442,20 @@ pub fn main() -> u8 {
                 p.patterns.push(move dr_pat)
 
                 let t1 = p.alloc_id(); let c1 = p.alloc_id()
-                p.tracks.push(requiem_core.Track { id: t1, name: "BFG Chainsaw", color: requiem_core.track_palette(0u64), instrument: .Synth { params: requiem_core.SynthParams.preset_bfg_chainsaw() }, volume: 0.72, bus: 2u8, clips: [requiem_core.PlaylistClip { id: c1, pattern_id: bfg_pid, start_beat: 0.0, length_beats: 48.0 }] })
+                p.tracks.push(requiem_core.Track { id: t1, name: "BFG Chainsaw", color: requiem_core.track_palette(0u64), instrument: .Synth { params: requiem_core.SynthParams.preset_bfg_chainsaw() }, volume: 0.74, bus: 2u8, clips: [requiem_core.PlaylistClip { id: c1, pattern_id: bfg_pid, start_beat: 0.0, length_beats: 48.0 }] })
                 let t2 = p.alloc_id(); let c2 = p.alloc_id()
-                p.tracks.push(requiem_core.Track { id: t2, name: "Argent Djent", color: requiem_core.track_palette(1u64), instrument: .Synth { params: requiem_core.SynthParams.preset_argent_djent() }, volume: 0.60, bus: 2u8, fx: requiem_core.TrackFxParams { eq_hpf_hz: 110.0, double_track: 0.35 }, clips: [requiem_core.PlaylistClip { id: c2, pattern_id: dj_pid, start_beat: 0.0, length_beats: 48.0 }] })
+                p.tracks.push(requiem_core.Track { id: t2, name: "Argent Djent", color: requiem_core.track_palette(1u64), instrument: .Synth { params: requiem_core.SynthParams.preset_argent_djent() }, volume: 0.64, bus: 2u8, fx: requiem_core.TrackFxParams { eq_hpf_hz: 120.0, eq_high_db: 1.2 }, clips: [requiem_core.PlaylistClip { id: c2, pattern_id: dj_pid, start_beat: 0.0, length_beats: 48.0 }] })
                 let t3 = p.alloc_id(); let c3 = p.alloc_id()
                 p.tracks.push(requiem_core.Track { id: t3, name: "Bode Horror", color: requiem_core.track_palette(2u64), instrument: .Synth { params: requiem_core.SynthParams.preset_bode_horror_siren() }, volume: 0.56, bus: 3u8, send_reverb: 0.24, clips: [requiem_core.PlaylistClip { id: c3, pattern_id: hr_pid, start_beat: 0.0, length_beats: 48.0 }] })
                 let t4 = p.alloc_id(); let c4 = p.alloc_id()
-                p.tracks.push(requiem_core.Track { id: t4, name: "Piston Slam", color: requiem_core.track_palette(3u64), instrument: .Synth { params: requiem_core.SynthParams.preset_industrial_piston() }, volume: 0.58, bus: 1u8, clips: [requiem_core.PlaylistClip { id: c4, pattern_id: ps_pid, start_beat: 0.0, length_beats: 48.0 }] })
+                p.tracks.push(requiem_core.Track { id: t4, name: "Piston Slam", color: requiem_core.track_palette(3u64), instrument: .Synth { params: requiem_core.SynthParams.preset_industrial_piston() }, volume: 0.62, bus: 1u8, clips: [requiem_core.PlaylistClip { id: c4, pattern_id: ps_pid, start_beat: 0.0, length_beats: 48.0 }] })
                 let t5 = p.alloc_id(); let c5 = p.alloc_id()
-                p.tracks.push(requiem_core.Track { id: t5, name: "Data Corrupter", color: requiem_core.track_palette(4u64), instrument: .Synth { params: requiem_core.SynthParams.preset_data_corrupter() }, volume: 0.68, pan: 0.14, bus: 3u8, send_reverb: 0.18, send_delay: 0.14, clips: [requiem_core.PlaylistClip { id: c5, pattern_id: dc_pid, start_beat: 0.0, length_beats: 48.0 }] })
+                p.tracks.push(requiem_core.Track { id: t5, name: "Data Corrupter", color: requiem_core.track_palette(4u64), instrument: .Synth { params: requiem_core.SynthParams.preset_data_corrupter() }, volume: 0.72, pan: 0.0, bus: 3u8, send_reverb: 0.20, send_delay: 0.14, clips: [requiem_core.PlaylistClip { id: c5, pattern_id: dc_pid, start_beat: 0.0, length_beats: 48.0 }] })
                 let t6 = p.alloc_id(); let c6 = p.alloc_id()
-                p.tracks.push(requiem_core.Track { id: t6, name: "Argent Drums", color: requiem_core.track_palette(5u64), instrument: .Vst { params: requiem_core.VstPluginParams { plugin_name: "16-Bit Arcade Drum Kit", plugin_path: "", kit_path: .Some("assets/suites/16bit/16bit_arcade_drum_kit.prismkit"), backend_mode: .PortableKit, is_drum_kit: true } }, volume: 0.95, bus: 1u8, fx: requiem_core.TrackFxParams { drum_fx_enabled: true, drum_punch: 0.66, drum_smash: 0.42, drum_room: 0.16 }, clips: [requiem_core.PlaylistClip { id: c6, pattern_id: dr_pid, start_beat: 0.0, length_beats: 48.0 }] })
+                // Thunderous Native Metal Drum Kit Roll (MetalKick 36 + GunshotSnare 38 + Crash 49 + China 52!)
+                p.tracks.push(requiem_core.Track { id: t6, name: "Metal Drum Kit", color: requiem_core.track_palette(5u64), instrument: .Sampler { params: requiem_core.SamplerParams { builtin_drum: .MetalKick, drum_map_mode: true, one_shot: true, gain: 1.05 } }, volume: 0.96, bus: 1u8, fx: requiem_core.TrackFxParams { drum_fx_enabled: true, drum_punch: 0.70, drum_smash: 0.44, drum_room: 0.22, eq_lpf_hz: 15500.0 }, clips: [requiem_core.PlaylistClip { id: c6, pattern_id: dr_pid, start_beat: 0.0, length_beats: 48.0 }] })
 
                 let core = requiem_dsp.RenderCore.new(44100.0, move p)
-                if load_kit_resolved("assets/suites/16bit/16bit_arcade_drum_kit.prismkit") is .Some(kit) {
-                    core.set_track_kit(t6, .Some(move kit))
-                }
                 let rendered = core.render_offline_stereo(24.0, false)
                 let ml = rendered.0
                 let mr = rendered.1

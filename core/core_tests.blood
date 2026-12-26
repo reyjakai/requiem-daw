@@ -352,9 +352,9 @@ test "all 34 synth presets and Argent chaos generator round-trip JSON cleanly" {
     assert(dec.preset_name == "BFG Chainsaw Bass")
     assert(dec.filter_mode == 4u8)
     assert(dec.dist_mode == 2u8)
-    assert(dec.doom_feedback > 0.5)
-    assert(dec.sub_oct_fuzz > 0.5)
-    assert(dec.ott_mix > 0.5)
+    assert(std.f32.abs(dec.doom_feedback - bfg.doom_feedback) < 0.001 && dec.doom_feedback > 0.1)
+    assert(std.f32.abs(dec.sub_oct_fuzz - bfg.sub_oct_fuzz) < 0.001 && dec.sub_oct_fuzz > 0.1)
+    assert(std.f32.abs(dec.ott_mix - bfg.ott_mix) < 0.001 && dec.ott_mix > 0.1)
 
     let chaos = SynthParams.randomize_argent(0xBEEF1337u32)
     let dec_c = decode_synth_json(encode_synth_json(chaos)) catch { _ => SynthParams {} }
