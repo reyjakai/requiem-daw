@@ -625,7 +625,10 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                             draw_pill(mut v, "rf_djn", "Djent", false, c_amber(), .StampMetalRiff { kind: .DjentSyncopated })
                             draw_pill(mut v, "rf_trm", "Trem", false, c_emerald(), .StampMetalRiff { kind: .TremoloPedal })
                             draw_pill(mut v, "rf_brk", "Chug", false, c_crimson(), .StampMetalRiff { kind: .PowerBreakdown })
-                            draw_pill(mut v, "ks_pm", "PM", false, c_crimson_hi(), .StampKeyswitch { pitch: 25u8, label: "Palm Mute" })
+                            let ks_pm_p = if s.selected_track < s.core.project.tracks.len() {
+                                requiem_core.keyswitch_pitch_for(s.core.project.tracks[s.selected_track].keyswitch_profile, 1u8)
+                            } else { 25u8 }
+                            draw_pill(mut v, "ks_pm", "PM", false, c_crimson_hi(), .StampKeyswitch { pitch: ks_pm_p, label: "Palm Mute" })
                         }
                     }
                 }

@@ -837,3 +837,54 @@ test "Cycle 10: YM2612 Ch6 PCM DAC VGM Stream, DefleMask .dmp Importer & Dual-Ca
     assert(std.f32.abs(dec.tracks[0u64].fx.cab_blend - 0.35) < 0.01 && std.f32.abs(dec.tracks[0u64].fx.cab_phase_ms - 0.85) < 0.01)
     assert(std.f32.abs(dec.master_fx.dyn_low_tame - 0.42) < 0.01 && std.f32.abs(dec.master_fx.dyn_mid_tame - 0.55) < 0.01 && std.f32.abs(dec.master_fx.dyn_high_tame - 0.30) < 0.01)
 }
+
+test "Cycle 11: DefleMask .dmp v11 Exporter Round-Trip, Custom DAC VGM Bank, Keyswitch Profiles & MIDI Baking" {
+    // 1. Bi-directional DefleMask v11 (.dmp) export -> parse round-trip!
+    let src_sp = SynthParams.preset_sovereign_16bit_lead()
+    src_sp.fm_algo = 2u8 // Genesis Dual-Pair (Algo 4)
+    src_sp.fm_ratio = 3.0
+    src_sp.fm_feedback = 0.72
+    src_sp.fm_amount = 0.80
+    let dmp_bytes = export_dmp_fm_patch(src_sp)
+    assert(dmp_bytes.len() == 51u64 && dmp_bytes[0u64] == 0x0Bu8 && dmp_bytes[1u64] == 0x02u8 && dmp_bytes[2u64] == 0x01u8)
+    let rt = parse_dmp_fm_patch(dmp_bytes.view_of(), "ExportedFM.dmp")
+    assert(rt.is_some())
+    if rt is .Some(sp2) {
+        assert(sp2.fm_algo == 2u8 && std.f32.abs(sp2.fm_ratio - 3.0) < 0.01)
+        assert(sp2.fm_feedback > 0.65 && sp2.fm_amount > 0.70)
+    }
+
+    // 2. Custom Kick/Snare PCM bank embedding inside VGM v1.70 Data Block!
+    let ck = Vec.filled(128u64, 0xAAu8)
+    let cs = Vec.filled(128u64, 0x55u8)
+    let pb = Project.boss_battle_metal()
+    let vgm_c = export_vgm_bytes_with_dac(pb, ck.view_of(), cs.view_of())
+    assert(vgm_c[256u64] == 0x67u8 && vgm_c[257u64] == 0x66u8 && vgm_c[258u64] == 0x00u8)
+    assert(vgm_c[263u64] == 0xAAu8 && vgm_c[263u64 + 128u64] == 0x55u8)
+
+    // 3. Pro Guitar Keyswitch Profiles + MIDI Keyswitch Baking + Engl/Split Dual-Cab JSON Round-Trip!
+    assert(keyswitch_pitch_for(0u8, 1u8) == 25u8) // Standard PM = C#0
+    assert(keyswitch_pitch_for(1u8, 1u8) == 26u8 && keyswitch_pitch_for(1u8, 3u8) == 25u8) // Ample Metal
+    assert(keyswitch_pitch_for(2u8, 1u8) == 13u8) // Shreddage 3 PM = C#-1
+    assert(keyswitch_pitch_for(3u8, 2u8) == 29u8 && keyswitch_pitch_for(3u8, 3u8) == 31u8) // Odin II
+
+    let pm = Project.new_empty()
+    pm.tracks[0u64].keyswitch_enabled = true
+    pm.tracks[0u64].keyswitch_profile = 2u8 // Shreddage 3
+    pm.tracks[0u64].fx.cab_model = 3u8      // Engl/Uberkab
+    pm.tracks[0u64].fx.cab_b_model = 3u8
+    pm.tracks[0u64].fx.cab_stereo_split = true
+    pm.patterns[0u64].notes.push(Note { id: pm.alloc_id(), pitch: 40u8, start_beat: 0.0, duration_beats: 0.5, velocity: 0.95, articulation: 0u8 })
+    pm.patterns[0u64].notes.push(Note { id: pm.alloc_id(), pitch: 47u8, start_beat: 0.0, duration_beats: 0.5, velocity: 0.95, articulation: 1u8 }) // Mixed-articulation chord at tick 0!
+    let mid_b = export_midi_bytes(pm)
+    // Verify Shreddage 3 PM keyswitch Note-On (0x90, 13, 110) AND strictly balanced Note-On/Off pairs (no stuck KS)!
+    let ks_on_cnt: u64 = 0u64
+    let ks_off_cnt: u64 = 0u64
+    for i in 0..(mid_b.len() - 2u64) {
+        if mid_b[i] == 0x90u8 && mid_b[i + 1u64] == 13u8 { ks_on_cnt += 1u64 }
+        if mid_b[i] == 0x80u8 && mid_b[i + 1u64] == 13u8 { ks_off_cnt += 1u64 }
+    }
+    assert(ks_on_cnt == 1u64 && ks_off_cnt == 1u64)
+    let dec = decode_project_json(encode_project_json(pm)) catch { _ => Project.new_empty() }
+    assert(dec.tracks[0u64].keyswitch_profile == 2u8 && dec.tracks[0u64].fx.cab_model == 3u8 && dec.tracks[0u64].fx.cab_stereo_split)
+}

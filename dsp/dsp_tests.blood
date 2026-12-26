@@ -1256,3 +1256,76 @@ test "Cycle 10: Dual-Cab Phase-Aligned IR Blender, 3-Band Master Dynamic Sculpto
         assert(r_hum > 0.04 && r_hum < r_raw * 0.985)
     }
 }
+
+test "Cycle 11: Stereo Split Dual-Cab (Mesa/Engl), Live Master/Mud GR Telemetry & Custom WAV->DAC VGM" {
+    provide { requiem_core.VstHost.Null, requiem_core.NamHost.Null } {
+        let sr: f32 = 44100.0
+        let n: u64 = 4096u64
+
+        // 1. True Stereo Split Dual-Cab (L=Mesa V30 / R=Engl Uberkab) creates real L/R spectral width from mono input!
+        let fx_sp = TrackFxProcessor.new(sr)
+        let p_sp = requiem_core.TrackFxParams {
+            amp_enabled: true, amp_cab: true, amp_gate: 0.0,
+            cab_model: 0u8, cab_b_model: 3u8, cab_stereo_split: true, cab_phase_ms: 0.35,
+        }
+        let sl = Vec.filled(n, 0.0f32); let sr_b = Vec.filled(n, 0.0f32)
+        for i in 0..n {
+            let x = (std.f32.sin(std.f32.TAU * 220.0 * i.to_f32() / sr) + std.f32.sin(std.f32.TAU * 2400.0 * i.to_f32() / sr) * 0.5) * 0.35
+            sl[i] = x; sr_b[i] = x
+        }
+        fx_sp.process_block(p_sp, 140.0, mut sl.items.slice_mut(0u64, n), mut sr_b.items.slice_mut(0u64, n))
+        let diff_sq: f32 = 0.0
+        for i in 1024u64..n {
+            let d = sl[i] - sr_b[i]
+            diff_sq += d * d
+        }
+        let stereo_diff = std.f32.sqrt(diff_sq / 3072.0)
+        assert(rms_stereo(sl.view_of()[1024..4096], sr_b.view_of()[1024..4096]) > 0.04)
+        assert(stereo_diff > 0.015)
+
+        // 2. Live Gain-Reduction Telemetry (Master 3-Band Sculptor + Track 190 Hz Mud-Tamer)!
+        let sc = MasterDynSculptor {}
+        let ml = Vec.filled(n, 0.0f32); let mr = Vec.filled(n, 0.0f32)
+        for i in 0..n {
+            let v = std.f32.sin(std.f32.TAU * 100.0 * i.to_f32() / sr) * 0.60
+                + std.f32.sin(std.f32.TAU * 3600.0 * i.to_f32() / sr) * 0.60
+                + std.f32.sin(std.f32.TAU * 11500.0 * i.to_f32() / sr) * 0.60
+            ml[i] = v; mr[i] = v
+        }
+        sc.process_block(sr, 0.90, 0.90, 0.90, mut ml.items.slice_mut(0u64, n), mut mr.items.slice_mut(0u64, n))
+        assert(sc.gr_lo_db < -1.0 && sc.gr_mid_db < -1.0 && sc.gr_hi_db < -1.0)
+        sc.reset()
+        assert(sc.gr_lo_db == 0.0 && sc.gr_mid_db == 0.0 && sc.gr_hi_db == 0.0)
+
+        let fx_m = TrackFxProcessor.new(sr)
+        let mud_l = Vec.filled(n, 0.0f32); let mud_r = Vec.filled(n, 0.0f32)
+        for i in 0..n {
+            let v = std.f32.sin(std.f32.TAU * 190.0 * i.to_f32() / sr) * 0.70
+            mud_l[i] = v; mud_r[i] = v
+        }
+        fx_m.process_block(requiem_core.TrackFxParams { dynamic_mud_tamer: 0.90 }, 140.0, mut mud_l.items.slice_mut(0u64, n), mut mud_r.items.slice_mut(0u64, n))
+        assert(fx_m.mud_gr_db < -1.0)
+        // Bypassing track FX clears mud_gr_db cleanly to 0.0 (no frozen meter!)
+        fx_m.process_block(requiem_core.TrackFxParams {}, 140.0, mut mud_l.items.slice_mut(0u64, n), mut mud_r.items.slice_mut(0u64, n))
+        assert(fx_m.mud_gr_db == 0.0)
+
+        // 3. End-to-End Custom Loaded Kick WAV -> RenderCore.export_vgm_with_live_drums()!
+        let pk = requiem_core.Project.new_empty()
+        pk.tracks[0u64].instrument = .Sampler { params: requiem_core.SamplerParams { sample_path: .Some("custom_kick.wav"), builtin_drum: .MetalKick } }
+        pk.patterns[0u64].notes.push(requiem_core.Note { id: pk.alloc_id(), pitch: 60u8, start_beat: 0.0, duration_beats: 0.25, velocity: 0.95 })
+        let tid0 = pk.tracks[0u64].id
+        let ck_core = RenderCore.new(sr, move pk)
+        let kl = Vec.filled(4410u64, 0.0f32); let kr = Vec.filled(4410u64, 0.0f32)
+        for i in 0..4410u64 {
+            let v = std.f32.sin(std.f32.TAU * 90.0 * i.to_f32() / sr) * 0.85
+            kl[i] = v; kr[i] = v
+        }
+        ck_core.set_track_sample(tid0, .Some(LoadedSample { path: "custom_kick.wav", sample_rate: 44100.0, left: move kl, right: move kr }))
+        let vgm_live = ck_core.export_vgm_with_live_drums()
+        assert(vgm_live.len() > 1400u64)
+        assert(vgm_live[256u64] == 0x67u8 && vgm_live[257u64] == 0x66u8 && vgm_live[258u64] == 0x00u8)
+        let saw_e0 = false
+        for i in 256u64..vgm_live.len() { if vgm_live[i] == 0xE0u8 { saw_e0 = true; break } }
+        assert(saw_e0)
+    }
+}

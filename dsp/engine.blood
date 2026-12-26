@@ -30,7 +30,7 @@ priv struct TrackSlot {
     nam_gate_env: f32 = 0.0
     last_note_beat: f64 = -10.0
     alt_pick_upstroke: bool = false
-    last_keyswitch_art: u8 = 255u8
+    last_keyswitch_pitch: u8 = 255u8
 }
 
 priv fn TrackSlot.new(track_id: u64, sample_rate: f32) -> TrackSlot {
@@ -306,6 +306,7 @@ pub fn RenderCore.clear_slots_for_project(mut c: RenderCore) needs { requiem_cor
     c.m_comp_env = 0.0; c.m_lo_l = 0.0; c.m_lo_r = 0.0; c.m_hi_l = 0.0; c.m_hi_r = 0.0
     c.m_side_lp1 = 0.0; c.m_side_lp2 = 0.0
     c.master_dyn.reset()
+    c.master_lim_gr_db = 0.0
     for x in mut c.lim_buf_l { x = 0.0 }
     for x in mut c.lim_buf_r { x = 0.0 }
     c.lim_dq_head = 0u64; c.lim_dq_tail = 0u64; c.lim_sample_ctr = 0u64
@@ -1115,11 +1116,11 @@ pub fn RenderCore.release_all_seq_notes(mut c: RenderCore) needs { requiem_core.
                     requiem_core.VstHost.vst_midi(vh, 0xB0u32, 1u32, 0u32)
                     c.slots[si].last_auto_mw = 0
                 }
-                if c.slots[si].last_keyswitch_art < 4u8 {
-                    requiem_core.VstHost.vst_note_off(vh, 24u8 + c.slots[si].last_keyswitch_art)
+                if c.slots[si].last_keyswitch_pitch < 128u8 {
+                    requiem_core.VstHost.vst_note_off(vh, c.slots[si].last_keyswitch_pitch)
                 }
             }
-            c.slots[si].last_keyswitch_art = 255u8
+            c.slots[si].last_keyswitch_pitch = 255u8
             c.slots[si].last_note_beat = -10.0
             c.slots[si].alt_pick_upstroke = false
         }
@@ -1134,6 +1135,9 @@ pub fn RenderCore.panic(mut c: RenderCore) needs { requiem_core.VstHost, requiem
         sl.nam_gate_det = 0.0
         sl.nam_gate_env = 0.0
         if sl.vst_handle > 0 {
+            if sl.last_keyswitch_pitch < 128u8 {
+                requiem_core.VstHost.vst_note_off(sl.vst_handle, sl.last_keyswitch_pitch)
+            }
             requiem_core.VstHost.vst_all_notes_off(sl.vst_handle)
             if sl.last_auto_pb != 8192 { requiem_core.VstHost.vst_midi(sl.vst_handle, 0xE0u32, 0u32, 64u32) }
             if sl.last_auto_mw != 0 { requiem_core.VstHost.vst_midi(sl.vst_handle, 0xB0u32, 1u32, 0u32) }
@@ -1145,7 +1149,7 @@ pub fn RenderCore.panic(mut c: RenderCore) needs { requiem_core.VstHost, requiem
         sl.last_auto_mw = 0
         sl.last_note_beat = -10.0
         sl.alt_pick_upstroke = false
-        sl.last_keyswitch_art = 255u8
+        sl.last_keyswitch_pitch = 255u8
         sl.synth.panic()
         sl.sampler.panic()
         sl.kit.panic()
@@ -1205,24 +1209,66 @@ priv fn apply_alt_pick(mut sl: TrackSlot, abs_beat: f64, bpm: f64, hum_in: f32, 
     }
 }
 
-/// Hold-aware MIDI Keyswitch Mapper (`C0=24 Normal, C#0=25 PalmMute, D0=26 Dead, D#0=27 PinchHarmonic`):
-/// Releases previous keyswitch and holds the new keyswitch so BOTH latching AND momentary (Shreddage/Kontakt) VSTs respond!
-priv fn maybe_send_vst_keyswitch(mut sl: TrackSlot, vh: i32, ks_enabled: bool, art: u8) needs { requiem_core.VstHost } {
+/// Hold-aware MIDI Keyswitch Mapper supporting Standard C0, Ample Metal, Shreddage 3, and Odin II profiles!
+/// Tracks exact emitted keyswitch pitch so switching profiles mid-playback always releases the prior keyswitch cleanly.
+priv fn maybe_send_vst_keyswitch(mut sl: TrackSlot, vh: i32, ks_enabled: bool, ks_profile: u8, art: u8) needs { requiem_core.VstHost } {
     if vh <= 0 { return }
     if !ks_enabled {
-        if sl.last_keyswitch_art < 4u8 {
-            requiem_core.VstHost.vst_note_off(vh, 24u8 + sl.last_keyswitch_art)
-            sl.last_keyswitch_art = 255u8
+        if sl.last_keyswitch_pitch < 128u8 {
+            requiem_core.VstHost.vst_note_off(vh, sl.last_keyswitch_pitch)
+            sl.last_keyswitch_pitch = 255u8
         }
         return
     }
-    let a = art % 4u8
-    if sl.last_keyswitch_art == a { return }
-    if sl.last_keyswitch_art < 4u8 {
-        requiem_core.VstHost.vst_note_off(vh, 24u8 + sl.last_keyswitch_art)
+    let ks_pitch = requiem_core.keyswitch_pitch_for(ks_profile, art)
+    if sl.last_keyswitch_pitch == ks_pitch { return }
+    if sl.last_keyswitch_pitch < 128u8 {
+        requiem_core.VstHost.vst_note_off(vh, sl.last_keyswitch_pitch)
     }
-    requiem_core.VstHost.vst_note_on(vh, 24u8 + a, 0.90)
-    sl.last_keyswitch_art = a
+    requiem_core.VstHost.vst_note_on(vh, ks_pitch, 0.90)
+    sl.last_keyswitch_pitch = ks_pitch
+}
+
+/// Live 3-Band Master Dynamic Sculptor gain-reduction telemetry `(gr_lo_db, gr_mid_db, gr_hi_db)`!
+pub fn RenderCore.master_dyn_gr(c: RenderCore) -> (f32, f32, f32) {
+    (c.master_dyn.gr_lo_db, c.master_dyn.gr_mid_db, c.master_dyn.gr_hi_db)
+}
+
+/// Live per-track 190 Hz Dynamic Mud-Tamer gain-reduction telemetry (dB, `<= 0.0`)!
+pub fn RenderCore.track_mud_gr_db(c: RenderCore, track_id: u64) -> f32 {
+    if c.slot_index(track_id) is .Some(si) { c.slots[si].fx.mud_gr_db } else { 0.0 }
+}
+
+/// Export Sega Genesis `.vgm` v1.70 using any custom loaded Kick/Snare WAV samples resampled to 11,025 Hz 8-bit PCM DAC!
+pub fn RenderCore.export_vgm_with_live_drums(c: RenderCore) -> Vec<u8> {
+    let kick_pcm: Vec<u8> = []
+    let snare_pcm: Vec<u8> = []
+    let any_solo = false
+    for tr in c.project.tracks { if tr.solo { any_solo = true; break } }
+    for ti in 0..c.project.tracks.len() {
+        let tr = c.project.tracks[ti]
+        if tr.mute || (any_solo && !tr.solo) || tr.clips.is_empty() { continue }
+        if tr.instrument is .Sampler { params } {
+            if !params.drum_map_mode {
+                if c.slot_index(tr.id) is .Some(si) && c.slots[si].sampler.has_custom_sample() {
+                    let is_kick = match params.builtin_drum {
+                        .DanceKick | .Sub808Kick | .AcousticKick | .MetalKick => true
+                        _ => false
+                    }
+                    let is_snare = match params.builtin_drum {
+                        .PunchSnare | .ElectroSnare | .Clap909 | .MetalSnare => true
+                        _ => false
+                    }
+                    if is_kick && kick_pcm.is_empty() {
+                        kick_pcm = c.slots[si].sampler.export_dac_u8(1650u64)
+                    } else if is_snare && snare_pcm.is_empty() {
+                        snare_pcm = c.slots[si].sampler.export_dac_u8(2200u64)
+                    }
+                }
+            }
+        }
+    }
+    requiem_core.export_vgm_bytes_with_dac(c.project, kick_pcm.view_of(), snare_pcm.view_of())
 }
 
 pub fn RenderCore.start_count_in_bar(mut c: RenderCore) {
@@ -1486,6 +1532,7 @@ priv fn RenderCore.render_subblock(
                             let eff_v = ap.0
                             let eff_fp = ap.1
                             let ks_on = c.project.tracks[ti].keyswitch_enabled
+                            let ks_prof = c.project.tracks[ti].keyswitch_profile
                             match c.project.tracks[ti].instrument {
                                 .Synth { params } => c.slots[si].synth.note_on_art(note.pitch, eff_v, eff_fp, note.pan, note.articulation, params)
                                 .Sampler { params } => c.slots[si].sampler.note_on(note.pitch, eff_v, params)
@@ -1494,7 +1541,7 @@ priv fn RenderCore.render_subblock(
                                     if c.slots[si].kit.has_kit() {
                                         c.slots[si].kit.note_on(note.pitch, eff_v)
                                     } else if vh > 0 && requiem_core.VstHost.vst_status(vh) == 2 {
-                                        maybe_send_vst_keyswitch(mut c.slots[si], vh, ks_on, note.articulation)
+                                        maybe_send_vst_keyswitch(mut c.slots[si], vh, ks_on, ks_prof, note.articulation)
                                         requiem_core.VstHost.vst_note_on(vh, note.pitch, eff_v)
                                     } else {
                                         c.slots[si].synth.note_on_art(note.pitch, eff_v, eff_fp, note.pan, note.articulation, requiem_core.SynthParams.preset_cyber_lead())
@@ -1549,6 +1596,7 @@ priv fn RenderCore.render_subblock(
                                 let eff_v = ap.0
                                 let eff_fp = ap.1
                                 let ks_on = c.project.tracks[ti].keyswitch_enabled
+                                let ks_prof = c.project.tracks[ti].keyswitch_profile
                                 match c.project.tracks[ti].instrument {
                                     .Synth { params } => c.slots[si].synth.note_on_art(note.pitch, eff_v, eff_fp, note.pan, note.articulation, params)
                                     .Sampler { params } => c.slots[si].sampler.note_on(note.pitch, eff_v, params)
@@ -1557,7 +1605,7 @@ priv fn RenderCore.render_subblock(
                                         if c.slots[si].kit.has_kit() {
                                             c.slots[si].kit.note_on(note.pitch, eff_v)
                                         } else if vh > 0 && requiem_core.VstHost.vst_status(vh) == 2 {
-                                            maybe_send_vst_keyswitch(mut c.slots[si], vh, ks_on, note.articulation)
+                                            maybe_send_vst_keyswitch(mut c.slots[si], vh, ks_on, ks_prof, note.articulation)
                                             requiem_core.VstHost.vst_note_on(vh, note.pitch, eff_v)
                                         } else {
                                             c.slots[si].synth.note_on_art(note.pitch, eff_v, eff_fp, note.pan, note.articulation, requiem_core.SynthParams.preset_cyber_lead())
@@ -1990,6 +2038,8 @@ priv fn RenderCore.render_subblock(
                 mut c.scratch_l.items.slice_mut(0u64, frames),
                 mut c.scratch_r.items.slice_mut(0u64, frames),
             )
+        } else {
+            c.slots[si].fx.mud_gr_db = 0.0
         }
 
         // Run Native VST2 / VST3 Audio FX Insert plugin (Neural DSP, Valhalla, FabFilter, etc.)!
@@ -2194,7 +2244,11 @@ priv fn RenderCore.render_subblock(
         if mv >= 0.0001 {
             // 0. 3-Band Master Dynamic Bus Sculptor (<180Hz Tight Low, 2.5-5kHz Metal Fizz, >8kHz VGM Air)
             c.master_dyn.process_block(c.sample_rate, mfx.dyn_low_tame, mfx.dyn_mid_tame, mfx.dyn_high_tame, mut out_l[0u64..frames], mut out_r[0u64..frames])
+        } else {
+            c.master_dyn.gr_lo_db = 0.0; c.master_dyn.gr_mid_db = 0.0; c.master_dyn.gr_hi_db = 0.0
         }
+    } else {
+        c.master_dyn.gr_lo_db = 0.0; c.master_dyn.gr_mid_db = 0.0; c.master_dyn.gr_hi_db = 0.0
     }
 
     for fi in 0..frames {

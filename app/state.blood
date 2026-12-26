@@ -302,7 +302,9 @@ pub enum FxToggleId {
     CabModelCycle
     CabBModelCycle
     CabBInvert
+    CabStereoSplit
     KeyswitchToggle
+    KeyswitchProfileCycle
     NamToggle
     BassGrit
     Crush
@@ -450,6 +452,7 @@ pub enum Msg {
     CycleDrawArticulation
     CyclePropsArticulation
     ImportDmpPatchDialog
+    ExportDmpPatchDialog
     StampEuclidean { preset: requiem_core.EuclideanPreset }
     ToggleShortcutsModal
     ResetTruePeakHold
@@ -2250,10 +2253,10 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
         .ExportVgm => {
             s.open_menu = .None
             if requiem_native.save_file_dialog(16) is .Some(path) {
-                let bytes = requiem_core.export_vgm_bytes(s.core.project)
+                let bytes = s.core.export_vgm_with_live_drums()
                 let wrote = try { std.sys.Fs.write(path, bytes)?; true } catch { _ => false }
                 s.status_msg = if wrote {
-                    "Exported Sega Genesis VGM v1.70 (YM2612 + SN76489): ${requiem_core.file_basename(path)}"
+                    "Exported Sega Genesis VGM v1.70 (YM2612 FM + Ch6 8-bit PCM DAC + PSG): ${requiem_core.file_basename(path)}"
                 } else {
                     "Failed to write VGM file"
                 }
@@ -2571,6 +2574,23 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             if s.selected_track < s.core.project.tracks.len() {
                 if requiem_native.open_file_dialog(17) is .Some(path) {
                     s.load_dmp_patch_onto_selected(path)
+                }
+            }
+        }
+        .ExportDmpPatchDialog => {
+            if s.selected_track < s.core.project.tracks.len() {
+                if s.core.project.tracks[s.selected_track].instrument is .Synth { params } {
+                    if requiem_native.save_file_dialog(17) is .Some(path) {
+                        let bytes = requiem_core.export_dmp_fm_patch(params)
+                        let wrote = try { std.sys.Fs.write(path, bytes)?; true } catch { _ => false }
+                        s.status_msg = if wrote {
+                            "Exported DefleMask v11 Genesis FM Patch: ${requiem_core.file_basename(path)}"
+                        } else {
+                            "Failed to write .dmp patch"
+                        }
+                    }
+                } else {
+                    s.status_msg = "Select a RequiemSynth track to export a DefleMask .dmp patch"
                 }
             }
         }
@@ -3232,29 +3252,50 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                     .CabModelCycle => {
                         let cur = s.core.project.tracks[s.selected_track].fx.cab_model
                         let has_custom = s.core.project.tracks[s.selected_track].cab_ir_path.is_some()
-                        let next_m: u8 = if cur == 0u8 { 1u8 } else if cur == 1u8 && has_custom { 2u8 } else { 0u8 }
+                        let next_m: u8 = if cur == 0u8 { 1u8 }
+                            else if cur == 1u8 { 3u8 }
+                            else if cur == 3u8 && has_custom { 2u8 }
+                            else { 0u8 }
                         s.core.project.tracks[s.selected_track].fx.cab_model = next_m
-                        let lbl = if next_m == 0u8 { "Mesa OS 4x12 V30" } else if next_m == 1u8 { "Marshall 1960B Greenback" } else { "Custom .wav Cab IR" }
+                        let lbl = if next_m == 0u8 { "Mesa OS 4x12 V30" }
+                            else if next_m == 1u8 { "Marshall 1960B Greenback" }
+                            else if next_m == 3u8 { "Engl Pro / Bogner Uberkab 4x12" }
+                            else { "Custom .wav Cab IR" }
                         s.status_msg = "Cabinet IR: ${lbl}"
                     }
                     .CabBModelCycle => {
-                        let nb = (s.core.project.tracks[s.selected_track].fx.cab_b_model + 1u8) % 3u8
+                        let nb = (s.core.project.tracks[s.selected_track].fx.cab_b_model + 1u8) % 4u8
                         s.core.project.tracks[s.selected_track].fx.cab_b_model = nb
-                        let lbl = match nb { 1u8 => "Mesa V30", 2u8 => "Marshall Greenback", _ => "OFF (Single Cab)" }
+                        let lbl = match nb { 1u8 => "Mesa V30", 2u8 => "Marshall Greenback", 3u8 => "Engl / Uberkab", _ => "OFF (Single Cab)" }
                         s.status_msg = "Dual-Cab IR B: ${lbl}"
                     }
                     .CabBInvert => {
                         s.core.project.tracks[s.selected_track].fx.cab_b_invert = !s.core.project.tracks[s.selected_track].fx.cab_b_invert
                         s.status_msg = if s.core.project.tracks[s.selected_track].fx.cab_b_invert { "Cab B Polarity: INVERTED (Ø)" } else { "Cab B Polarity: Normal" }
                     }
+                    .CabStereoSplit => {
+                        s.core.project.tracks[s.selected_track].fx.cab_stereo_split = !s.core.project.tracks[s.selected_track].fx.cab_stereo_split
+                        s.status_msg = if s.core.project.tracks[s.selected_track].fx.cab_stereo_split {
+                            "Dual-Cab Mode: TRUE STEREO SPLIT (L=Cab A, R=Cab B)"
+                        } else {
+                            "Dual-Cab Mode: Equal-Power Mono/Stereo Blend"
+                        }
+                    }
                     .KeyswitchToggle => {
                         s.core.project.tracks[s.selected_track].keyswitch_enabled = !s.core.project.tracks[s.selected_track].keyswitch_enabled
                         s.core.release_all_seq_notes()
+                        let p_lbl = requiem_core.keyswitch_profile_label(s.core.project.tracks[s.selected_track].keyswitch_profile)
                         s.status_msg = if s.core.project.tracks[s.selected_track].keyswitch_enabled {
-                            "Guitar VST Keyswitches ON (C0=Norm, C#0=PM, D0=Dead, D#0=Harm)"
+                            "Guitar VST & MIDI Keyswitches ON (${p_lbl})"
                         } else {
-                            "Guitar VST Keyswitches OFF"
+                            "Guitar VST & MIDI Keyswitches OFF"
                         }
+                    }
+                    .KeyswitchProfileCycle => {
+                        let np = (s.core.project.tracks[s.selected_track].keyswitch_profile + 1u8) % 4u8
+                        s.core.project.tracks[s.selected_track].keyswitch_profile = np
+                        s.core.release_all_seq_notes()
+                        s.status_msg = "Keyswitch Map -> ${requiem_core.keyswitch_profile_label(np)}"
                     }
                     .NamToggle => {
                         let tid = s.core.project.tracks[s.selected_track].id
@@ -3946,12 +3987,17 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                     let loaded_opt: Option<requiem_dsp.LoadedSample> = try requiem_dsp.load_wav_file(path)
                     if move loaded_opt is .Some(sample) {
                         let tid = s.core.project.tracks[s.selected_track].id
+                        let keep_drum = match s.core.project.tracks[s.selected_track].instrument {
+                            .Sampler { params } => params.builtin_drum
+                            _ => requiem_core.BuiltinDrum.CrashCymbal
+                        }
                         s.core.project.tracks[s.selected_track].instrument = .Sampler {
-                            params: requiem_core.SamplerParams { sample_path: .Some(path.clone()), builtin_drum: .MetalKick },
+                            params: requiem_core.SamplerParams { sample_path: .Some(path.clone()), builtin_drum: keep_drum },
                         }
                         s.core.preview_sample(sample.clone())
                         s.core.set_track_sample(tid, .Some(move sample))
                         if s.selected_track < s.track_states.len() { s.track_states[s.selected_track] = .Ready }
+                        s.project_dirty = true; s.autosave_dirty = true
                         s.status_msg = "Loaded WAV: ${requiem_core.file_basename(path)}"
                     }
                 }
@@ -4076,12 +4122,17 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 let loaded: Option<requiem_dsp.LoadedSample> = try requiem_dsp.load_wav_file(path)
                 if move loaded is .Some(smp) {
                     let tid = s.core.project.tracks[s.selected_track].id
+                    let keep_drum = match s.core.project.tracks[s.selected_track].instrument {
+                        .Sampler { params } => params.builtin_drum
+                        _ => requiem_core.BuiltinDrum.CrashCymbal
+                    }
                     s.core.project.tracks[s.selected_track].instrument = .Sampler {
-                        params: requiem_core.SamplerParams { sample_path: .Some(path.clone()), builtin_drum: .MetalKick },
+                        params: requiem_core.SamplerParams { sample_path: .Some(path.clone()), builtin_drum: keep_drum },
                     }
                     s.core.preview_sample(smp.clone())
                     s.core.set_track_sample(tid, .Some(move smp))
                     if s.selected_track < s.track_states.len() { s.track_states[s.selected_track] = .Ready }
+                    s.project_dirty = true; s.autosave_dirty = true
                     s.status_msg = "Assigned WAV: ${requiem_core.file_basename(path)}"
                 }
             }
@@ -4095,12 +4146,19 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 let cid = s.core.project.alloc_id()
                 let tid = s.core.project.alloc_id()
                 let len = std.f64.max(s.core.project.loop_end_beat, 16.0)
+                let inferred_drum = if nm.contains("kick") || nm.contains("Kick") || nm.contains("KICK") {
+                    requiem_core.BuiltinDrum.MetalKick
+                } else if nm.contains("snare") || nm.contains("Snare") || nm.contains("SNARE") {
+                    requiem_core.BuiltinDrum.MetalSnare
+                } else {
+                    requiem_core.BuiltinDrum.CrashCymbal
+                }
                 s.core.project.patterns.push(requiem_core.Pattern.new(pid, "${nm} Pat", len))
                 s.core.project.tracks.push(requiem_core.Track {
                     id: tid,
                     name: nm.clone(),
                     color: requiem_core.track_palette(s.core.project.tracks.len()),
-                    instrument: .Sampler { params: requiem_core.SamplerParams { sample_path: .Some(path.clone()), builtin_drum: .MetalKick } },
+                    instrument: .Sampler { params: requiem_core.SamplerParams { sample_path: .Some(path.clone()), builtin_drum: inferred_drum } },
                     clips: [requiem_core.PlaylistClip { id: cid, pattern_id: pid, start_beat: 0.0, length_beats: len }],
                 })
                 s.core.preview_sample(smp.clone())

@@ -548,7 +548,13 @@ pub fn export_midi_bytes(project: Project) -> Vec<u8> {
     let melodic_ch_idx: u64 = 0u64
     for ti in 0..project.tracks.len() {
         let tr = project.tracks[ti]
+        let is_drums = match tr.instrument {
+            .Sampler { params } => params.drum_map_mode || params.sample_path.is_none()
+            .Vst { params } => params.is_drum_kit
+            _ => false
+        }
         let evs: Vec<RawMidiEv> = []
+        let ks_notes: Vec<(u64, u64, u8)> = [] // (start_tick, end_tick, articulation) for chronological keyswitch baking
         for cl in tr.clips {
             if project.pattern_index(cl.pattern_id) is .Some(pix) {
                 let pat = project.patterns[pix]
@@ -569,9 +575,49 @@ pub fn export_midi_bytes(project: Project) -> Vec<u8> {
                         let v = std.f32.clamp(std.f32.round(note.velocity * 127.0), 1.0, 127.0).to_u8()
                         evs.push(RawMidiEv { tick: st, prio: 2u8, status: 0x90u8, d1: k, d2: v })
                         evs.push(RawMidiEv { tick: en, prio: 0u8, status: 0x80u8, d1: k, d2: 0u8 })
+                        if tr.keyswitch_enabled && !is_drums && !note.slide {
+                            ks_notes.push((st, en, note.articulation % 4u8))
+                        }
                     }
                     offset += pat_len
                 }
+            }
+        }
+        // Bake chronological held MIDI Keyswitches (deduplicated per unique start tick so chords NEVER create stuck KS notes!)
+        if !ks_notes.is_empty() {
+            ks_notes.sort_by { (a: (u64, u64, u8), b: (u64, u64, u8)) -> Ordering =>
+                if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+            }
+            let dedup_ks: Vec<(u64, u64, u8)> = []
+            for kn in ks_notes {
+                let dlen = dedup_ks.len()
+                if dlen > 0u64 && dedup_ks[dlen - 1u64].0 == kn.0 {
+                    // Same tick chord: preserve latest end tick & prefer explicit non-zero articulation (PM/Dead/Harm)
+                    let prev = dedup_ks[dlen - 1u64]
+                    let end_m = std.num.max(prev.1, kn.1)
+                    let art_m = if kn.2 > prev.2 { kn.2 } else { prev.2 }
+                    dedup_ks[dlen - 1u64] = (prev.0, end_m, art_m)
+                } else {
+                    dedup_ks.push(kn)
+                }
+            }
+            let cur_art: u8 = 255u8
+            let max_end_t: u64 = 0u64
+            for kn in dedup_ks {
+                if kn.1 > max_end_t { max_end_t = kn.1 }
+                if kn.2 != cur_art {
+                    if cur_art < 4u8 {
+                        let old_ks = keyswitch_pitch_for(tr.keyswitch_profile, cur_art)
+                        evs.push(RawMidiEv { tick: kn.0, prio: 0u8, status: 0x80u8, d1: old_ks, d2: 0u8 })
+                    }
+                    let new_ks = keyswitch_pitch_for(tr.keyswitch_profile, kn.2)
+                    evs.push(RawMidiEv { tick: kn.0, prio: 1u8, status: 0x90u8, d1: new_ks, d2: 110u8 })
+                    cur_art = kn.2
+                }
+            }
+            if cur_art < 4u8 {
+                let last_ks = keyswitch_pitch_for(tr.keyswitch_profile, cur_art)
+                evs.push(RawMidiEv { tick: std.num.max(max_end_t, 1u64), prio: 0u8, status: 0x80u8, d1: last_ks, d2: 0u8 })
             }
         }
         // Export expressive automation lanes (PitchBend, CC1 ModWheel, CC74 Cutoff, CC7 Vol, CC10 Pan)!
@@ -588,11 +634,6 @@ pub fn export_midi_bytes(project: Project) -> Vec<u8> {
             else { .Equal }
         }
 
-        let is_drums = match tr.instrument {
-            .Sampler { params } => params.drum_map_mode || params.sample_path.is_none()
-            .Vst { params } => params.is_drum_kit
-            _ => false
-        }
         let ch: u8 = if is_drums {
             9u8
         } else {

@@ -14,50 +14,61 @@ priv struct VgmEvent {
 }
 
 /// Synthesize a punchy 11,025 Hz 8-bit unsigned PCM (0x80-centered) Sega Genesis YM2612 DAC Kick + Snare bank!
+/// Uses custom resampled track kick/snare PCM slices when non-empty, falling back cleanly to the built-in Genesis bank.
 /// Returns `(pcm_bytes, kick_len, snare_offset, snare_len)`.
-priv fn build_genesis_dac_bank() -> (Vec<u8>, u64, u64, u64) {
+priv fn build_genesis_dac_bank(custom_kick: [u8], custom_snare: [u8]) -> (Vec<u8>, u64, u64, u64) {
     let sr: f32 = 11025.0
-    let kick_len: u64 = 882u64   // ~80 ms punchy Streets of Rage 2 sub-kick
-    let snare_len: u64 = 1102u64 // ~100 ms Thunder Force IV cracking snare
-    let bank: Vec<u8> = Vec.with_capacity(kick_len + snare_len)
+    let bank: Vec<u8> = Vec.with_capacity(4096u64)
 
-    // 1. 8-bit Genesis DAC Kick: rapid 210 Hz -> 48 Hz exponential pitch drop + crisp beater click (cosine-tapered to exact 0x80!)
-    let ph: f32 = 0.0
-    for i in 0..kick_len {
-        let t = i.to_f32() / sr
-        let f = 48.0 + 175.0 * std.f32.exp(-t * 48.0)
-        ph += f * std.f32.TAU / sr
-        let env = std.f32.exp(-t * 24.0)
-        let taper: f32 = if i + 64u64 >= kick_len {
-            let k = (kick_len - 1u64 - i).to_f32() / 64.0
-            0.5 - 0.5 * std.f32.cos(k * std.f32.PI)
-        } else { 1.0 }
-        let click = if i < 28u64 { (1.0 - i.to_f32() / 28.0) * 0.65 } else { 0.0 }
-        let s = std.f32.tanh((std.f32.sin(ph) * 1.45 + click) * env) * taper
-        let u = std.num.clamp(std.f32.round(128.0 + s * 120.0).to_i32(), 4, 252).to_u8()
-        bank.push(u)
+    // 1. 8-bit Genesis DAC Kick (custom resampled track kick OR synthesized Streets of Rage 2 punch kick!)
+    if custom_kick.len() >= 64u64 {
+        for b in custom_kick { bank.push(b) }
+    } else {
+        let kick_len: u64 = 882u64
+        let ph: f32 = 0.0
+        for i in 0..kick_len {
+            let t = i.to_f32() / sr
+            let f = 48.0 + 175.0 * std.f32.exp(-t * 48.0)
+            ph += f * std.f32.TAU / sr
+            let env = std.f32.exp(-t * 24.0)
+            let taper: f32 = if i + 64u64 >= kick_len {
+                let k = (kick_len - 1u64 - i).to_f32() / 64.0
+                0.5 - 0.5 * std.f32.cos(k * std.f32.PI)
+            } else { 1.0 }
+            let click = if i < 28u64 { (1.0 - i.to_f32() / 28.0) * 0.65 } else { 0.0 }
+            let s = std.f32.tanh((std.f32.sin(ph) * 1.45 + click) * env) * taper
+            let u = std.num.clamp(std.f32.round(128.0 + s * 120.0).to_i32(), 4, 252).to_u8()
+            bank.push(u)
+        }
     }
+    let kick_len = bank.len()
 
-    // 2. 8-bit Genesis DAC Snare: 195 Hz shell punch + deterministic LFSR crack (cosine-tapered to exact 0x80!)
+    // 2. 8-bit Genesis DAC Snare (custom resampled track snare OR synthesized Thunder Force IV crack snare!)
     let snare_off = bank.len()
-    let sph: f32 = 0.0
-    let rng: u32 = 0x9E3779B9u32
-    for i in 0..snare_len {
-        let t = i.to_f32() / sr
-        let f = 145.0 + 95.0 * std.f32.exp(-t * 36.0)
-        sph += f * std.f32.TAU / sr
-        rng = rng.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
-        let nz = (((rng >> 8u32) & 0xFFFFu32).to_f32() / 32767.5) - 1.0
-        let taper: f32 = if i + 64u64 >= snare_len {
-            let k = (snare_len - 1u64 - i).to_f32() / 64.0
-            0.5 - 0.5 * std.f32.cos(k * std.f32.PI)
-        } else { 1.0 }
-        let body = std.f32.sin(sph) * std.f32.exp(-t * 34.0) * 0.95
-        let wire = nz * std.f32.exp(-t * 20.0) * 0.85
-        let s = std.f32.tanh((body + wire) * 1.35) * taper
-        let u = std.num.clamp(std.f32.round(128.0 + s * 120.0).to_i32(), 4, 252).to_u8()
-        bank.push(u)
+    if custom_snare.len() >= 64u64 {
+        for b in custom_snare { bank.push(b) }
+    } else {
+        let snare_len: u64 = 1102u64
+        let sph: f32 = 0.0
+        let rng: u32 = 0x9E3779B9u32
+        for i in 0..snare_len {
+            let t = i.to_f32() / sr
+            let f = 145.0 + 95.0 * std.f32.exp(-t * 36.0)
+            sph += f * std.f32.TAU / sr
+            rng = rng.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+            let nz = (((rng >> 8u32) & 0xFFFFu32).to_f32() / 32767.5) - 1.0
+            let taper: f32 = if i + 64u64 >= snare_len {
+                let k = (snare_len - 1u64 - i).to_f32() / 64.0
+                0.5 - 0.5 * std.f32.cos(k * std.f32.PI)
+            } else { 1.0 }
+            let body = std.f32.sin(sph) * std.f32.exp(-t * 34.0) * 0.95
+            let wire = nz * std.f32.exp(-t * 20.0) * 0.85
+            let s = std.f32.tanh((body + wire) * 1.35) * taper
+            let u = std.num.clamp(std.f32.round(128.0 + s * 120.0).to_i32(), 4, 252).to_u8()
+            bank.push(u)
+        }
     }
+    let snare_len = bank.len() - snare_off
     (move bank, kick_len, snare_off, snare_len)
 }
 
@@ -191,6 +202,12 @@ priv fn midi_to_ym2612_fnum(pitch: u8) -> (u8, u16) {
 
 /// Export a RequiemDAW Project to a valid hardware-playable `.vgm` (v1.70, YM2612 + SN76489) byte vector!
 pub fn export_vgm_bytes(project: Project) -> Vec<u8> {
+    let empty: Vec<u8> = []
+    export_vgm_bytes_with_dac(project, empty.view_of(), empty.view_of())
+}
+
+/// Export `.vgm` v1.70 using optional custom 11,025 Hz 8-bit unsigned PCM Kick & Snare slices from the live project!
+pub fn export_vgm_bytes_with_dac(project: Project, custom_kick_pcm: [u8], custom_snare_pcm: [u8]) -> Vec<u8> {
     let sr: f64 = 44100.0
     let total_beats = std.f64.max(project.loop_end_beat, 4.0)
     let total_sec = project.beat_to_seconds(total_beats)
@@ -204,9 +221,11 @@ pub fn export_vgm_bytes(project: Project) -> Vec<u8> {
 
     let data = std.bytes.Bytes.with_capacity(12288u64)
 
-    // Pre-scan whether any unmuted drum track emits Kick/Snare so hat-only tracks don't sacrifice YM2612 Ch6!
+    // Pre-scan whether any unmuted drum track emits Kick/Snare (including custom-loaded Kick/Snare WAVs when PCM is provided)!
     let any_solo = false
     for tr in project.tracks { if tr.solo { any_solo = true; break } }
+    let has_custom_kick = custom_kick_pcm.len() >= 64u64
+    let has_custom_snare = custom_snare_pcm.len() >= 64u64
     let has_dac_drums = false
     for tr in project.tracks {
         if tr.mute || (any_solo && !tr.solo) || tr.clips.is_empty() { continue }
@@ -214,13 +233,20 @@ pub fn export_vgm_bytes(project: Project) -> Vec<u8> {
             .Sampler { params } => {
                 if params.drum_map_mode {
                     has_dac_drums = true; break
-                } else if params.sample_path.is_none() {
-                    let is_ks = match params.builtin_drum {
-                        .DanceKick | .Sub808Kick | .AcousticKick | .MetalKick
-                        | .PunchSnare | .ElectroSnare | .Clap909 | .MetalSnare => true
+                } else {
+                    let is_kick = match params.builtin_drum {
+                        .DanceKick | .Sub808Kick | .AcousticKick | .MetalKick => true
                         _ => false
                     }
-                    if is_ks { has_dac_drums = true; break }
+                    let is_snare = match params.builtin_drum {
+                        .PunchSnare | .ElectroSnare | .Clap909 | .MetalSnare => true
+                        _ => false
+                    }
+                    if params.sample_path.is_none() {
+                        if is_kick || is_snare { has_dac_drums = true; break }
+                    } else if (is_kick && has_custom_kick) || (is_snare && has_custom_snare) {
+                        has_dac_drums = true; break
+                    }
                 }
             }
             .Vst { params } => { if params.is_drum_kit { has_dac_drums = true; break } }
@@ -232,7 +258,7 @@ pub fn export_vgm_bytes(project: Project) -> Vec<u8> {
     let dac_snare_off: u64 = 0u64
     let dac_snare_len: u64 = 0u64
     if has_dac_drums {
-        let bank = build_genesis_dac_bank()
+        let bank = build_genesis_dac_bank(custom_kick_pcm, custom_snare_pcm)
         dac_kick_len = bank.1
         dac_snare_off = bank.2
         dac_snare_len = bank.3
@@ -285,6 +311,22 @@ pub fn export_vgm_bytes(project: Project) -> Vec<u8> {
                         .DanceKick | .Sub808Kick | .AcousticKick | .MetalKick => .Some(36u8)
                         .PunchSnare | .ElectroSnare | .Clap909 | .MetalSnare => .Some(38u8)
                         _ => .Some(42u8)
+                    }
+                } else {
+                    let is_kick = match params.builtin_drum {
+                        .DanceKick | .Sub808Kick | .AcousticKick | .MetalKick => true
+                        _ => false
+                    }
+                    let is_snare = match params.builtin_drum {
+                        .PunchSnare | .ElectroSnare | .Clap909 | .MetalSnare => true
+                        _ => false
+                    }
+                    if is_kick && has_custom_kick {
+                        is_drum = true
+                        fixed_drum_pitch = .Some(36u8)
+                    } else if is_snare && has_custom_snare {
+                        is_drum = true
+                        fixed_drum_pitch = .Some(38u8)
                     }
                 }
             }
@@ -559,7 +601,9 @@ pub fn parse_dmp_fm_patch(bytes: [u8], patch_name: str) -> Option<SynthParams> {
     let decay = std.f32.clamp(0.05 + (31.0 - op4_dr.to_f32()) * 0.032, 0.05, 1.2)
     let sustain = std.f32.clamp(1.0 - (op4_sl.to_f32() / 15.0), 0.05, 1.0)
     let release = std.f32.clamp(0.03 + (15.0 - op4_rr.to_f32()) * 0.045, 0.03, 0.85)
-    let detune = if op1_dt > 0u8 { 6.0 + (op1_dt & 0x03u8).to_f32() * 4.5 } else { 4.0 }
+    // DefleMask .dmp stores DT centered at 3 (0=-3 .. 3=0 .. 6=+3)
+    let dt_mag = if op1_dt >= 3u8 { op1_dt - 3u8 } else { 3u8 - op1_dt }
+    let detune = if dt_mag > 0u8 { 6.0 + dt_mag.to_f32() * 4.5 } else { 4.0 }
 
     let sp = SynthParams.preset_sovereign_16bit_lead()
     sp.preset_name = if patch_name.is_empty() { "DMP Genesis FM" } else { patch_name.clone() }
@@ -576,4 +620,62 @@ pub fn parse_dmp_fm_patch(bytes: [u8], patch_name: str) -> Option<SynthParams> {
     sp.filter_cutoff = std.f32.clamp(3800.0 + fm_amount * 7200.0, 2800.0, 12500.0)
     sp.drive = std.f32.clamp(0.15 + fm_feedback * 0.35, 0.12, 0.55)
     .Some(move sp)
+}
+
+/// Export any RequiemSynth patch to a valid 51-byte DefleMask v11 (`.dmp`) Sega Genesis YM2612 4-Op FM patch!
+/// Playable directly in DefleMask, Furnace Tracker, and SGDK!
+pub fn export_dmp_fm_patch(sp: SynthParams) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(51u64)
+    let alg: u8 = match sp.fm_algo % 4u8 {
+        1u8 => 0u8 // 4-op serial stack
+        2u8 => 4u8 // Dual 2-op Genesis Slap/Bass pair
+        3u8 => 5u8 // 1-mod -> 3-carriers
+        _ => 2u8   // Rich DX dual lead
+    }
+    let fb = std.num.clamp(std.f32.round(std.f32.clamp(sp.fm_feedback, 0.0, 1.0) * 7.0).to_u64(), 0u64, 7u64).to_u8()
+    // YM2612 MULT=0 represents 0.5x sub-octave!
+    let mod_mul: u8 = if sp.fm_ratio < 0.75 {
+        0u8
+    } else {
+        std.num.clamp(std.f32.round(std.f32.clamp(sp.fm_ratio, 1.0, 12.0)).to_u64(), 1u64, 12u64).to_u8()
+    }
+    let mod_tl = std.num.clamp(std.f32.round((1.0 - std.f32.clamp(sp.fm_amount, 0.0, 1.0)) * 64.0).to_u64(), 4u64, 60u64).to_u8()
+    let ar = std.num.clamp(31u64 - std.f32.round(std.f32.clamp(sp.attack / 0.012, 0.0, 26.0)).to_u64(), 5u64, 31u64).to_u8()
+    let dr = std.num.clamp(31u64 - std.f32.round(std.f32.clamp((sp.decay - 0.05) / 0.032, 0.0, 27.0)).to_u64(), 2u64, 31u64).to_u8()
+    let sl = std.num.clamp(std.f32.round((1.0 - std.f32.clamp(sp.sustain, 0.0, 1.0)) * 15.0).to_u64(), 0u64, 15u64).to_u8()
+    let rr = std.num.clamp(15u64 - std.f32.round(std.f32.clamp((sp.release - 0.03) / 0.045, 0.0, 13.0)).to_u64(), 2u64, 15u64).to_u8()
+    let d2r: u8 = if sp.sustain < 0.05 { 1u8 } else { 0u8 } // 0 keeps sustained notes holding cleanly in DefleMask/Furnace!
+    // DefleMask v11 stores DT centered at 3 (3 = zero detune, 4 = +1, 5 = +2, 2 = -1)!
+    let dt_pos: u8 = if sp.unison_detune > 10.0 { 5u8 } else if sp.unison_detune > 5.0 { 4u8 } else { 3u8 }
+    let dt_neg: u8 = if sp.unison_detune > 10.0 { 1u8 } else if sp.unison_detune > 5.0 { 2u8 } else { 3u8 }
+
+    out.push_byte(0x0Bu8) // Version 11
+    out.push_byte(0x02u8) // System: Sega Genesis (YM2612)
+    out.push_byte(0x01u8) // Mode: FM
+    out.push_byte(0x00u8) // LFO FMS
+    out.push_byte(fb)     // Feedback (0..7)
+    out.push_byte(alg)    // Algorithm (0..7)
+    out.push_byte(0x00u8) // LFO AMS
+
+    // 4 Operators in DefleMask order: [Op1, Op3, Op2, Op4], 11 bytes each: [MULT, TL, AR, DR, SL, RR, AM, RS, DT, D2R, SSG]
+    let op2_car = alg == 4u8 || alg == 5u8
+    let op3_car = alg == 5u8
+    let op2_mul: u8 = if op2_car { 1u8 } else if mod_mul == 0u8 { 1u8 } else { std.num.min(mod_mul * 2u8, 15u8) }
+    let muls: [u8] = [mod_mul, 1u8, op2_mul, 1u8]
+    let tls: [u8]  = [mod_tl, if op3_car { 10u8 } else { mod_tl }, if op2_car { 10u8 } else { mod_tl }, 8u8]
+    let dts: [u8]  = [dt_pos, 3u8, dt_neg, 3u8]
+    for oi in 0..4u64 {
+        out.push_byte(muls[oi]) // +0 MULT
+        out.push_byte(tls[oi])  // +1 TL
+        out.push_byte(ar)       // +2 AR
+        out.push_byte(dr)       // +3 DR
+        out.push_byte(sl)       // +4 SL
+        out.push_byte(rr)       // +5 RR
+        out.push_byte(0u8)      // +6 AM
+        out.push_byte(1u8)      // +7 RS
+        out.push_byte(dts[oi])  // +8 DT (DefleMask 3-centered)
+        out.push_byte(d2r)      // +9 D2R
+        out.push_byte(0u8)      // +10 SSG-EG off
+    }
+    std.bytes.Bytes.into_vec(move out)
 }

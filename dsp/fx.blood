@@ -138,19 +138,35 @@ pub fn make_kweight_hpf(sr_in: f32) -> (f32, f32, f32, f32, f32) {
 /// Synthesize a studio-calibrated minimum-phase 256-tap 4x12 Cabinet Impulse Response!
 /// mode 0 = Mesa Boogie OS 4x12 Vintage 30 (SM57 + R121 blend — modern death/djent metal standard!)
 /// mode 1 = Marshall 1960B 4x12 Greenback (bright upper-mid crunch — classic power metal & shred!)
+/// mode 2 = Engl Pro / Bogner Uberkab 4x12 (tight 104Hz low punch, carved 480Hz mud, razor 2.55kHz djent bite!)
 pub fn build_builtin_cab_ir(sample_rate: f32, mode: u8) -> Vec<f32> {
     let n: u64 = 256u64
     let ir = Vec.filled(n, 0.0f32)
 
-    let hp1 = Biquad.highpass(sample_rate, if mode == 0u8 { 88.0 } else { 96.0 }, 0.85)
-    let hp2 = Biquad.highpass(sample_rate, if mode == 0u8 { 74.0 } else { 82.0 }, 0.707)
-    let thump = Biquad.peaking(sample_rate, if mode == 0u8 { 112.0 } else { 135.0 }, 1.5, if mode == 0u8 { 6.2 } else { 4.8 })
-    let box_dip = Biquad.peaking(sample_rate, if mode == 0u8 { 380.0 } else { 430.0 }, 1.4, if mode == 0u8 { -4.8 } else { -3.2 })
-    let mid_bark = Biquad.peaking(sample_rate, if mode == 0u8 { 1950.0 } else { 1450.0 }, 1.6, if mode == 0u8 { 4.5 } else { 4.2 })
-    let mic_notch = Biquad.peaking(sample_rate, if mode == 0u8 { 4050.0 } else { 4300.0 }, 2.6, if mode == 0u8 { -9.5 } else { -7.5 })
-    let air_bump = Biquad.peaking(sample_rate, if mode == 0u8 { 2850.0 } else { 2650.0 }, 2.0, if mode == 0u8 { 1.8 } else { 2.6 })
-    let cone_lp1 = Biquad.lowpass(sample_rate, if mode == 0u8 { 4200.0 } else { 4650.0 }, 0.82)
-    let cone_lp2 = Biquad.lowpass(sample_rate, if mode == 0u8 { 4800.0 } else { 5300.0 }, 0.707)
+    let hp1_f: f32 = if mode == 2u8 { 92.0 } else if mode == 1u8 { 96.0 } else { 88.0 }
+    let hp2_f: f32 = if mode == 2u8 { 78.0 } else if mode == 1u8 { 82.0 } else { 74.0 }
+    let thump_f: f32 = if mode == 2u8 { 104.0 } else if mode == 1u8 { 135.0 } else { 112.0 }
+    let thump_g: f32 = if mode == 2u8 { 5.4 } else if mode == 1u8 { 4.8 } else { 6.2 }
+    let box_f: f32 = if mode == 2u8 { 480.0 } else if mode == 1u8 { 430.0 } else { 380.0 }
+    let box_g: f32 = if mode == 2u8 { -5.8 } else if mode == 1u8 { -3.2 } else { -4.8 }
+    let bark_f: f32 = if mode == 2u8 { 2550.0 } else if mode == 1u8 { 1450.0 } else { 1950.0 }
+    let bark_g: f32 = if mode == 2u8 { 5.2 } else if mode == 1u8 { 4.2 } else { 4.5 }
+    let notch_f: f32 = if mode == 2u8 { 4450.0 } else if mode == 1u8 { 4300.0 } else { 4050.0 }
+    let notch_g: f32 = if mode == 2u8 { -8.5 } else if mode == 1u8 { -7.5 } else { -9.5 }
+    let air_f: f32 = if mode == 2u8 { 3200.0 } else if mode == 1u8 { 2650.0 } else { 2850.0 }
+    let air_g: f32 = if mode == 2u8 { 2.4 } else if mode == 1u8 { 2.6 } else { 1.8 }
+    let lp1_f: f32 = if mode == 2u8 { 4950.0 } else if mode == 1u8 { 4650.0 } else { 4200.0 }
+    let lp2_f: f32 = if mode == 2u8 { 5600.0 } else if mode == 1u8 { 5300.0 } else { 4800.0 }
+
+    let hp1 = Biquad.highpass(sample_rate, hp1_f, 0.85)
+    let hp2 = Biquad.highpass(sample_rate, hp2_f, 0.707)
+    let thump = Biquad.peaking(sample_rate, thump_f, 1.5, thump_g)
+    let box_dip = Biquad.peaking(sample_rate, box_f, 1.4, box_g)
+    let mid_bark = Biquad.peaking(sample_rate, bark_f, 1.6, bark_g)
+    let mic_notch = Biquad.peaking(sample_rate, notch_f, 2.6, notch_g)
+    let air_bump = Biquad.peaking(sample_rate, air_f, 2.0, air_g)
+    let cone_lp1 = Biquad.lowpass(sample_rate, lp1_f, 0.82)
+    let cone_lp2 = Biquad.lowpass(sample_rate, lp2_f, 0.707)
 
     // Physical SM57 + R121 dual-mic phase comb taps + tight baffle reflection
     let tap_r121 = std.num.clamp((0.00042 * sample_rate).to_u64(), 4u64, 48u64)
@@ -269,12 +285,15 @@ pub struct TrackFxProcessor {
     ts_hi_l: OnePole = OnePole {}
     ts_lo_r: OnePole = OnePole {}
     ts_hi_r: OnePole = OnePole {}
-    // Real Zero-Latency FIR Stereo Cabinet IR Convolver (up to 512 taps!) + Dual-Cab Phase-Aligned Blender!
+    // Real Zero-Latency FIR Stereo Cabinet IR Convolver (up to 512 taps!) + Dual-Cab Phase-Aligned Blender / Stereo Split!
     ir_mesa: Vec<f32>
     ir_marshall: Vec<f32>
+    ir_engl: Vec<f32>
     ir_custom: Vec<f32>
     ir_blended: Vec<f32>
     ir_blended_len: u64 = 0u64
+    ir_b_shifted: Vec<f32>
+    ir_b_shifted_len: u64 = 0u64
     has_custom_ir: bool = false
     custom_ir_rev: u64 = 0u64
     blend_key_a: u8 = 255u8
@@ -282,6 +301,7 @@ pub struct TrackFxProcessor {
     blend_key_mix: f32 = -1.0
     blend_key_ms: f32 = -1.0
     blend_key_inv: bool = false
+    blend_key_split: bool = false
     blend_key_rev: u64 = 0u64
     conv_hist_l: Vec<f32>
     conv_hist_r: Vec<f32>
@@ -307,10 +327,11 @@ pub struct TrackFxProcessor {
     eq_hi_l: OnePole = OnePole {}
     eq_lo_r: OnePole = OnePole {}
     eq_hi_r: OnePole = OnePole {}
-    // Dynamic 190 Hz Guitar Palm-Mute Mud-Tamer (bandpass sidechain detector + dynamic cut!)
+    // Dynamic 190 Hz Guitar Palm-Mute Mud-Tamer (bandpass sidechain detector + dynamic cut + live GR telemetry!)
     mud_bp_l: Biquad = Biquad {}
     mud_bp_r: Biquad = Biquad {}
     mud_env: f32 = 0.0
+    pub mud_gr_db: f32 = 0.0
     // Tempo-Synced Ping-Pong Delay
     dly_l: Vec<f32>
     dly_r: Vec<f32>
@@ -357,8 +378,10 @@ pub fn TrackFxProcessor.new(sr_in: f32) -> TrackFxProcessor {
         sample_rate,
         ir_mesa: build_builtin_cab_ir(sample_rate, 0u8),
         ir_marshall: build_builtin_cab_ir(sample_rate, 1u8),
+        ir_engl: build_builtin_cab_ir(sample_rate, 2u8),
         ir_custom: [],
         ir_blended: Vec.filled(512u64, 0.0f32),
+        ir_b_shifted: Vec.filled(512u64, 0.0f32),
         conv_hist_l: Vec.filled(512u64, 0.0f32),
         conv_hist_r: Vec.filled(512u64, 0.0f32),
         room_buf_l: Vec.filled(std.num.max((743.0 * sc).to_u64(), 128u64), 0.0f32),
@@ -423,6 +446,38 @@ priv fn rebuild_dual_cab_ir_inplace(
     out_len
 }
 
+/// Build a fractional-delayed (+/- polarity-flipped) Cab B IR IN-PLACE for True Stereo Split Dual-Cab (`L=Cab A / R=Cab B`)!
+priv fn rebuild_shifted_cab_ir_inplace(
+    ir_b: [f32],
+    phase_ms: f32,
+    invert_b: bool,
+    sr: f32,
+    mut out: [f32],
+) -> u64 {
+    let sign: f32 = if invert_b { -1.0 } else { 1.0 }
+    let d_samps = std.f32.clamp(phase_ms, 0.0, 2.0) * 0.001 * std.f32.max(sr, 8000.0)
+    let d_int = std.f32.floor(d_samps).to_u64()
+    let d_frac = d_samps - std.f32.floor(d_samps)
+    let truncated = ir_b.len() + d_int + 2u64 > out.len()
+    let out_len = std.num.clamp(ir_b.len() + d_int + 2u64, 1u64, out.len())
+    for k in 0..out_len {
+        let vb: f32 = if k >= d_int {
+            let i0 = k - d_int
+            let s0: f32 = if i0 < ir_b.len() { ir_b[i0] } else { 0.0 }
+            let s1: f32 = if i0 > 0u64 && (i0 - 1u64) < ir_b.len() { ir_b[i0 - 1u64] } else { 0.0 }
+            s0 * (1.0 - d_frac) + s1 * d_frac
+        } else {
+            0.0
+        }
+        let w: f32 = if truncated && out_len > 32u64 && k + 16u64 >= out_len {
+            let t = (out_len - 1u64 - k).to_f32() / 16.0
+            0.5 - 0.5 * std.f32.cos(t * std.f32.PI)
+        } else { 1.0 }
+        out[k] = vb * sign * w
+    }
+    out_len
+}
+
 pub fn TrackFxProcessor.reset(mut p: TrackFxProcessor) {
     p.gate_env = 0.0
     p.prev_in_l = 0.0
@@ -438,7 +493,7 @@ pub fn TrackFxProcessor.reset(mut p: TrackFxProcessor) {
     p.eq_mid_l.z1 = 0.0; p.eq_mid_l.z2 = 0.0; p.eq_mid_r.z1 = 0.0; p.eq_mid_r.z2 = 0.0
     p.eq_lpf_l.z1 = 0.0; p.eq_lpf_l.z2 = 0.0; p.eq_lpf_r.z1 = 0.0; p.eq_lpf_r.z2 = 0.0
     p.eq_lo_l.z = 0.0; p.eq_hi_l.z = 0.0; p.eq_lo_r.z = 0.0; p.eq_hi_r.z = 0.0
-    p.mud_bp_l.z1 = 0.0; p.mud_bp_l.z2 = 0.0; p.mud_bp_r.z1 = 0.0; p.mud_bp_r.z2 = 0.0; p.mud_env = 0.0
+    p.mud_bp_l.z1 = 0.0; p.mud_bp_l.z2 = 0.0; p.mud_bp_r.z1 = 0.0; p.mud_bp_r.z2 = 0.0; p.mud_env = 0.0; p.mud_gr_db = 0.0
     p.crush_cnt = 0.0; p.crush_hold_l = 0.0; p.crush_hold_r = 0.0
     p.rev_hp.z = 0.0
     p.rev_lp0 = 0.0; p.rev_lp1 = 0.0; p.rev_lp2 = 0.0; p.rev_lp3 = 0.0
@@ -532,6 +587,7 @@ pub fn TrackFxProcessor.process_block(
     mut buf_r: [f32],
 ) {
     if !fx.any_active() {
+        p.mud_gr_db = 0.0
         return
     }
     let frames = std.num.min(buf_l.len(), buf_r.len())
@@ -624,37 +680,53 @@ pub fn TrackFxProcessor.process_block(
     let dt_mod_depth = std.f32.clamp(0.00075 * sr, 4.0, 36.0)
 
     let active_cab_mode: u8 = if fx.cab_model == 2u8 && p.has_custom_ir { 2u8 }
+        else if fx.cab_model == 3u8 { 3u8 }
         else if fx.cab_model == 1u8 { 1u8 }
         else { 0u8 }
     let use_dual_cab = (fx.amp_enabled || fx.nam_enabled) && fx.amp_cab && fx.cab_b_model > 0u8
     if use_dual_cab {
         let b_mix = std.f32.clamp(fx.cab_blend, 0.0, 1.0)
         let b_ms = std.f32.clamp(fx.cab_phase_ms, 0.0, 2.0)
-        let dirty = p.ir_blended_len == 0u64
+        let dirty = (if fx.cab_stereo_split { p.ir_b_shifted_len == 0u64 } else { p.ir_blended_len == 0u64 })
             || p.blend_key_a != active_cab_mode
             || p.blend_key_b != fx.cab_b_model
             || std.f32.abs(p.blend_key_mix - b_mix) > 0.0005
             || std.f32.abs(p.blend_key_ms - b_ms) > 0.0005
             || p.blend_key_inv != fx.cab_b_invert
+            || p.blend_key_split != fx.cab_stereo_split
             || p.blend_key_rev != p.custom_ir_rev
         if dirty {
             let ir_a = if active_cab_mode == 2u8 {
                 p.ir_custom.view_of()
+            } else if active_cab_mode == 3u8 {
+                p.ir_engl.view_of()
             } else if active_cab_mode == 1u8 {
                 p.ir_marshall.view_of()
             } else {
                 p.ir_mesa.view_of()
             }
-            let ir_b = if fx.cab_b_model == 2u8 { p.ir_marshall.view_of() } else { p.ir_mesa.view_of() }
-            p.ir_blended_len = rebuild_dual_cab_ir_inplace(ir_a, ir_b, b_mix, b_ms, fx.cab_b_invert, sr, mut p.ir_blended.items.slice_mut(0u64, 512u64))
+            let ir_b = if fx.cab_b_model == 3u8 {
+                p.ir_engl.view_of()
+            } else if fx.cab_b_model == 2u8 {
+                p.ir_marshall.view_of()
+            } else {
+                p.ir_mesa.view_of()
+            }
+            if fx.cab_stereo_split {
+                p.ir_b_shifted_len = rebuild_shifted_cab_ir_inplace(ir_b, b_ms, fx.cab_b_invert, sr, mut p.ir_b_shifted.items.slice_mut(0u64, 512u64))
+            } else {
+                p.ir_blended_len = rebuild_dual_cab_ir_inplace(ir_a, ir_b, b_mix, b_ms, fx.cab_b_invert, sr, mut p.ir_blended.items.slice_mut(0u64, 512u64))
+            }
             p.blend_key_a = active_cab_mode
             p.blend_key_b = fx.cab_b_model
             p.blend_key_mix = b_mix
             p.blend_key_ms = b_ms
             p.blend_key_inv = fx.cab_b_invert
+            p.blend_key_split = fx.cab_stereo_split
             p.blend_key_rev = p.custom_ir_rev
         }
     }
+    let mud_peak_cut: f32 = 0.0
 
     for i in 0..frames {
         let l = buf_l[i] * pre_gain
@@ -708,17 +780,32 @@ pub fn TrackFxProcessor.process_block(
             let hi_r = rst_r - mid_r
             r = lo_r * (1.0 + ab * 0.55) + mid_r * (1.0 + am * 0.55) + hi_r * (1.0 + at * 0.65)
 
-            // Real Zero-Latency FIR 4x12 Speaker Cabinet IR Convolver (+ Dual-Cab Stereo Blender & Phase Aligner)!
+            // Real Zero-Latency FIR 4x12 Speaker Cabinet IR Convolver (+ Dual-Cab Stereo Blender & True Stereo Split L/R)!
             if fx.amp_cab {
                 let h_idx = p.conv_idx & 511u64
                 p.conv_hist_l[h_idx] = l
                 p.conv_hist_r[h_idx] = r
-                if use_dual_cab && p.ir_blended_len > 0u64 {
+                if use_dual_cab && fx.cab_stereo_split && p.ir_b_shifted_len > 0u64 {
+                    // True Stereo Split: Left = Cab A, Right = Sub-Sample Phase-Aligned Cab B!
+                    if active_cab_mode == 2u8 {
+                        l = convolve_fir(p.conv_hist_l.view_of(), p.ir_custom.view_of(), h_idx)
+                    } else if active_cab_mode == 3u8 {
+                        l = convolve_fir(p.conv_hist_l.view_of(), p.ir_engl.view_of(), h_idx)
+                    } else if active_cab_mode == 1u8 {
+                        l = convolve_fir(p.conv_hist_l.view_of(), p.ir_marshall.view_of(), h_idx)
+                    } else {
+                        l = convolve_fir(p.conv_hist_l.view_of(), p.ir_mesa.view_of(), h_idx)
+                    }
+                    r = convolve_fir(p.conv_hist_r.view_of(), p.ir_b_shifted.view_of()[0u64..p.ir_b_shifted_len], h_idx)
+                } else if use_dual_cab && p.ir_blended_len > 0u64 {
                     l = convolve_fir(p.conv_hist_l.view_of(), p.ir_blended.view_of()[0u64..p.ir_blended_len], h_idx)
                     r = convolve_fir(p.conv_hist_r.view_of(), p.ir_blended.view_of()[0u64..p.ir_blended_len], h_idx)
                 } else if active_cab_mode == 2u8 {
                     l = convolve_fir(p.conv_hist_l.view_of(), p.ir_custom.view_of(), h_idx)
                     r = convolve_fir(p.conv_hist_r.view_of(), p.ir_custom.view_of(), h_idx)
+                } else if active_cab_mode == 3u8 {
+                    l = convolve_fir(p.conv_hist_l.view_of(), p.ir_engl.view_of(), h_idx)
+                    r = convolve_fir(p.conv_hist_r.view_of(), p.ir_engl.view_of(), h_idx)
                 } else if active_cab_mode == 1u8 {
                     l = convolve_fir(p.conv_hist_l.view_of(), p.ir_marshall.view_of(), h_idx)
                     r = convolve_fir(p.conv_hist_r.view_of(), p.ir_marshall.view_of(), h_idx)
@@ -826,6 +913,7 @@ pub fn TrackFxProcessor.process_block(
             let thresh = 0.16 - mud_amt * 0.10
             if p.mud_env > thresh {
                 let cut = std.f32.clamp((p.mud_env - thresh) * mud_amt * 3.2, 0.0, 0.62)
+                if cut > mud_peak_cut { mud_peak_cut = cut }
                 l -= bpl * cut
                 r -= bpr * cut
             }
@@ -952,6 +1040,14 @@ pub fn TrackFxProcessor.process_block(
 
         buf_l[i] = if l == l && l > -16.0 && l < 16.0 { l } else { 0.0 }
         buf_r[i] = if r == r && r > -16.0 && r < 16.0 { r } else { 0.0 }
+    }
+    if mud_amt <= 0.01 {
+        p.mud_gr_db = 0.0
+    } else {
+        let gr_dec = std.f32.exp(-frames.to_f32() / (0.12 * sr))
+        let inst_db = if mud_peak_cut > 0.002 { 20.0 * std.f32.log10(std.f32.max(1.0 - mud_peak_cut, 0.25)) } else { 0.0 }
+        p.mud_gr_db = if inst_db < p.mud_gr_db { inst_db } else { p.mud_gr_db * gr_dec }
+        if p.mud_gr_db > -0.01 { p.mud_gr_db = 0.0 }
     }
 }
 
@@ -1354,6 +1450,9 @@ pub struct MasterDynSculptor {
     env_lo: f32 = 0.0
     env_mid: f32 = 0.0
     env_hi: f32 = 0.0
+    pub gr_lo_db: f32 = 0.0
+    pub gr_mid_db: f32 = 0.0
+    pub gr_hi_db: f32 = 0.0
     cached_sr: f32 = 0.0
 }
 
@@ -1363,9 +1462,10 @@ pub fn MasterDynSculptor.reset(mut s: MasterDynSculptor) {
     s.mid_bp_r.z1 = 0.0; s.mid_bp_r.z2 = 0.0
     s.hi_x1_l = 0.0; s.hi_y1_l = 0.0; s.hi_x1_r = 0.0; s.hi_y1_r = 0.0
     s.env_lo = 0.0; s.env_mid = 0.0; s.env_hi = 0.0
+    s.gr_lo_db = 0.0; s.gr_mid_db = 0.0; s.gr_hi_db = 0.0
 }
 
-/// Process a full stereo block with hoisted sample-rate coefficients (zero per-sample exp()!).
+/// Process a full stereo block with hoisted sample-rate coefficients (zero per-sample exp()!) + live GR dB telemetry!
 pub fn MasterDynSculptor.process_block(
     mut s: MasterDynSculptor,
     sr_in: f32,
@@ -1378,9 +1478,9 @@ pub fn MasterDynSculptor.process_block(
     let lt = std.f32.clamp(low_tame, 0.0, 1.0)
     let mt = std.f32.clamp(mid_tame, 0.0, 1.0)
     let ht = std.f32.clamp(high_tame, 0.0, 1.0)
-    if lt < 0.01 { s.lo_l.z = 0.0; s.lo_r.z = 0.0; s.env_lo = 0.0 }
-    if mt < 0.01 { s.mid_bp_l.z1 = 0.0; s.mid_bp_l.z2 = 0.0; s.mid_bp_r.z1 = 0.0; s.mid_bp_r.z2 = 0.0; s.env_mid = 0.0 }
-    if ht < 0.01 { s.hi_x1_l = 0.0; s.hi_y1_l = 0.0; s.hi_x1_r = 0.0; s.hi_y1_r = 0.0; s.env_hi = 0.0 }
+    if lt < 0.01 { s.lo_l.z = 0.0; s.lo_r.z = 0.0; s.env_lo = 0.0; s.gr_lo_db = 0.0 }
+    if mt < 0.01 { s.mid_bp_l.z1 = 0.0; s.mid_bp_l.z2 = 0.0; s.mid_bp_r.z1 = 0.0; s.mid_bp_r.z2 = 0.0; s.env_mid = 0.0; s.gr_mid_db = 0.0 }
+    if ht < 0.01 { s.hi_x1_l = 0.0; s.hi_y1_l = 0.0; s.hi_x1_r = 0.0; s.hi_y1_r = 0.0; s.env_hi = 0.0; s.gr_hi_db = 0.0 }
     if lt < 0.01 && mt < 0.01 && ht < 0.01 { return }
     let sr = std.f32.max(sr_in, 8000.0)
     if std.f32.abs(s.cached_sr - sr) > 1.0 {
@@ -1399,6 +1499,9 @@ pub fn MasterDynSculptor.process_block(
     let thr_lo = 0.24 - lt * 0.14
     let thr_mid = 0.18 - mt * 0.11
     let thr_hi = 0.16 - ht * 0.10
+    let pk_lo: f32 = 0.0
+    let pk_mid: f32 = 0.0
+    let pk_hi: f32 = 0.0
     let n = std.num.min(out_l.len(), out_r.len())
     for i in 0..n {
         let l = out_l[i]
@@ -1410,6 +1513,7 @@ pub fn MasterDynSculptor.process_block(
             s.env_lo = flush_denorm_fx(s.env_lo + (pk - s.env_lo) * (if pk > s.env_lo { atk } else { rel }))
             if s.env_lo > thr_lo {
                 let cut = std.f32.clamp((s.env_lo - thr_lo) * 2.8 * lt, 0.0, 0.54)
+                if cut > pk_lo { pk_lo = cut }
                 l -= bl * cut
                 r -= br * cut
             }
@@ -1421,6 +1525,7 @@ pub fn MasterDynSculptor.process_block(
             s.env_mid = flush_denorm_fx(s.env_mid + (pk - s.env_mid) * (if pk > s.env_mid { atk } else { rel }))
             if s.env_mid > thr_mid {
                 let cut = std.f32.clamp((s.env_mid - thr_mid) * 3.0 * mt, 0.0, 0.54)
+                if cut > pk_mid { pk_mid = cut }
                 l -= ml * cut
                 r -= mr * cut
             }
@@ -1434,6 +1539,7 @@ pub fn MasterDynSculptor.process_block(
             s.env_hi = flush_denorm_fx(s.env_hi + (pk - s.env_hi) * (if pk > s.env_hi { atk } else { rel }))
             if s.env_hi > thr_hi {
                 let cut = std.f32.clamp((s.env_hi - thr_hi) * 3.0 * ht, 0.0, 0.54)
+                if cut > pk_hi { pk_hi = cut }
                 l -= hl * cut
                 r -= hr * cut
             }
@@ -1441,4 +1547,14 @@ pub fn MasterDynSculptor.process_block(
         out_l[i] = l
         out_r[i] = r
     }
+    let gr_decay = std.f32.exp(-n.to_f32() / (0.12 * sr))
+    let lo_db = if pk_lo > 0.002 { 20.0 * std.f32.log10(std.f32.max(1.0 - pk_lo, 0.25)) } else { 0.0 }
+    let mid_db = if pk_mid > 0.002 { 20.0 * std.f32.log10(std.f32.max(1.0 - pk_mid, 0.25)) } else { 0.0 }
+    let hi_db = if pk_hi > 0.002 { 20.0 * std.f32.log10(std.f32.max(1.0 - pk_hi, 0.25)) } else { 0.0 }
+    s.gr_lo_db = if lo_db < s.gr_lo_db { lo_db } else { s.gr_lo_db * gr_decay }
+    s.gr_mid_db = if mid_db < s.gr_mid_db { mid_db } else { s.gr_mid_db * gr_decay }
+    s.gr_hi_db = if hi_db < s.gr_hi_db { hi_db } else { s.gr_hi_db * gr_decay }
+    if s.gr_lo_db > -0.01 { s.gr_lo_db = 0.0 }
+    if s.gr_mid_db > -0.01 { s.gr_mid_db = 0.0 }
+    if s.gr_hi_db > -0.01 { s.gr_hi_db = 0.0 }
 }

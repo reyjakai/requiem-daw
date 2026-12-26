@@ -673,22 +673,28 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                         v.text("v", fmt_f1(mfx.ceiling_db), dim_st)
                     }
 
+                    let dgr = s.core.master_dyn_gr()
                     v.text("mfx_d3", "3-BAND DYNAMIC SCULPTOR (LO/FIZZ/AIR)", sec_st)
                     v.row("mf_dl", ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
                         v.text("l", "Lo <180Hz", dim_st)
-                        draw_h_slider(mut v, "s", 118.0, mfx.dyn_low_tame, c_amber()) { vn => .SetMasterParam { param: .DynLowTame, norm: vn } }
-                        v.text("v", "${(mfx.dyn_low_tame * 100.0).to_u64()}%", dim_st)
+                        draw_h_slider(mut v, "s", 112.0, mfx.dyn_low_tame, c_amber()) { vn => .SetMasterParam { param: .DynLowTame, norm: vn } }
+                        let lo_v = if dgr.0 < -0.15 { "${fmt_f1(dgr.0)}dB" } else { "${(mfx.dyn_low_tame * 100.0).to_u64()}%" }
+                        v.text("v", lo_v, dim_st)
                     }
                     v.row("mf_dm", ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
                         v.text("l", "Fizz 3.6k", dim_st)
-                        draw_h_slider(mut v, "s", 118.0, mfx.dyn_mid_tame, c_crimson_hi()) { vn => .SetMasterParam { param: .DynMidTame, norm: vn } }
-                        v.text("v", "${(mfx.dyn_mid_tame * 100.0).to_u64()}%", dim_st)
+                        draw_h_slider(mut v, "s", 112.0, mfx.dyn_mid_tame, c_crimson_hi()) { vn => .SetMasterParam { param: .DynMidTame, norm: vn } }
+                        let mid_v = if dgr.1 < -0.15 { "${fmt_f1(dgr.1)}dB" } else { "${(mfx.dyn_mid_tame * 100.0).to_u64()}%" }
+                        v.text("v", mid_v, dim_st)
                     }
                     v.row("mf_dh", ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
                         v.text("l", "Air >8kHz", dim_st)
-                        draw_h_slider(mut v, "s", 118.0, mfx.dyn_high_tame, c_emerald()) { vn => .SetMasterParam { param: .DynHighTame, norm: vn } }
-                        v.text("v", "${(mfx.dyn_high_tame * 100.0).to_u64()}%", dim_st)
+                        draw_h_slider(mut v, "s", 112.0, mfx.dyn_high_tame, c_emerald()) { vn => .SetMasterParam { param: .DynHighTame, norm: vn } }
+                        let hi_v = if dgr.2 < -0.15 { "${fmt_f1(dgr.2)}dB" } else { "${(mfx.dyn_high_tame * 100.0).to_u64()}%" }
+                        v.text("v", hi_v, dim_st)
                     }
+                    let worst_gr = std.f32.min(dgr.0, std.f32.min(dgr.1, dgr.2))
+                    draw_limiter_gr_meter(mut v, "mst_dyn_gr", 244.0, 7.0, worst_gr)
 
                     v.text("mfx_eq", "MASTERING TILT EQ & IMAGER", sec_st)
                     v.row("mf_lo", ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
@@ -778,7 +784,9 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                     draw_fx_row(mut v, "fx_em", "Mid dB", fmt_f1(fx.eq_mid_db), (fx.eq_mid_db + 12.0) / 24.0, c_amber(), .EqMid)
                     draw_fx_row(mut v, "fx_eh", "High dB", fmt_f1(fx.eq_high_db), (fx.eq_high_db + 12.0) / 24.0, c_text_pri(), .EqHigh)
                     draw_fx_row(mut v, "fx_lp", "Hi-Cut Hz", "${fx.eq_lpf_hz.to_u64()}", (fx.eq_lpf_hz - 2500.0) / 17500.0, c_emerald(), .EqLpfHz)
-                    draw_fx_row(mut v, "fx_mt", "190Hz Mud", "${(fx.dynamic_mud_tamer * 100.0).to_u64()}%", fx.dynamic_mud_tamer, c_amber(), .DynamicMudTamer)
+                    let mud_gr = s.core.track_mud_gr_db(tr.id)
+                    let mud_lbl = if mud_gr < -0.15 { "${fmt_f1(mud_gr)}dB" } else { "${(fx.dynamic_mud_tamer * 100.0).to_u64()}%" }
+                    draw_fx_row(mut v, "fx_mt", "190Hz Mud", mud_lbl, fx.dynamic_mud_tamer, c_amber(), .DynamicMudTamer)
 
                     // 0b. Channel Strip Utility + Bus Routing + Aux Sends
                     v.text("ut_h", "ROUTING, AUX SENDS & CHANNEL UTILITY", sec_st)
@@ -846,6 +854,8 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                     draw_fx_row(mut v, "fx_dt", "Double Track", fmt_f2(fx.double_track), fx.double_track, c_crimson_hi(), .DoubleTrack)
                     let cab_lbl = if fx.cab_model == 2u8 && tr.cab_ir_path is .Some(cp) {
                         "IR: ${requiem_core.file_basename(cp)}"
+                    } else if fx.cab_model == 3u8 {
+                        "Cab: Engl / Uberkab 4x12"
                     } else if fx.cab_model == 1u8 {
                         "Cab: Marshall 1960B"
                     } else {
@@ -856,24 +866,30 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                         draw_pill(mut v, "cab_mod", cab_lbl, fx.amp_cab, c_crimson_hi(), .ToggleFx { which: .CabModelCycle })
                     }
                     if fx.amp_cab {
-                        let cab_b_lbl = match fx.cab_b_model { 1u8 => "Cab B: Mesa V30", 2u8 => "Cab B: Marshall", _ => "Cab B: OFF" }
+                        let cab_b_lbl = match fx.cab_b_model { 1u8 => "Cab B: Mesa", 2u8 => "Cab B: Marsh", 3u8 => "Cab B: Engl", _ => "Cab B: OFF" }
                         v.row("cab_br", ui.Box { gap: 4.0 }) { mut v =>
                             draw_pill(mut v, "cab_bm", cab_b_lbl, fx.cab_b_model > 0u8, c_amber(), .ToggleFx { which: .CabBModelCycle })
                             if fx.cab_b_model > 0u8 {
-                                draw_pill(mut v, "cab_inv", if fx.cab_b_invert { "Ø INV" } else { "Ø Norm" }, fx.cab_b_invert, c_crimson_hi(), .ToggleFx { which: .CabBInvert })
+                                draw_pill(mut v, "cab_sp", if fx.cab_stereo_split { "L/R Split" } else { "Blend" }, fx.cab_stereo_split, c_emerald(), .ToggleFx { which: .CabStereoSplit })
+                                draw_pill(mut v, "cab_inv", if fx.cab_b_invert { "Ø INV" } else { "Ø" }, fx.cab_b_invert, c_crimson_hi(), .ToggleFx { which: .CabBInvert })
                             }
                         }
                         if fx.cab_b_model > 0u8 {
-                            draw_fx_row(mut v, "fx_cbl", "A/B Blend", "${(fx.cab_blend * 100.0).to_u64()}%", fx.cab_blend, c_amber(), .CabBlend)
+                            if !fx.cab_stereo_split {
+                                draw_fx_row(mut v, "fx_cbl", "A/B Blend", "${(fx.cab_blend * 100.0).to_u64()}%", fx.cab_blend, c_amber(), .CabBlend)
+                            }
                             draw_fx_row(mut v, "fx_cph", "Phase ms", fmt_f2(fx.cab_phase_ms), fx.cab_phase_ms / 2.0, c_emerald(), .CabPhaseMs)
                         }
                     }
                     draw_pill(mut v, "cab_ir_btn", "Load Cab IR (.wav)...", tr.cab_ir_path.is_some(), c_emerald(), .LoadCabIrDialog)
 
-                    // 1a. Guitar Articulation Keyswitch & Alternate-Picking Humanizer
+                    // 1a. Guitar Articulation Keyswitch Profiles & Alternate-Picking Humanizer
                     v.row("gtr_perf_h", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
-                        v.text("t", "METAL PICKING & KEYSWITCH", sec_st)
-                        draw_pill(mut v, "ks_on", if tr.keyswitch_enabled { "VST KS: ON" } else { "VST KS: OFF" }, tr.keyswitch_enabled, c_emerald(), .ToggleFx { which: .KeyswitchToggle })
+                        v.text("t", "PICKING & KS", sec_st)
+                        v.row("ks_btns", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
+                            draw_pill(mut v, "ks_on", if tr.keyswitch_enabled { "KS:ON" } else { "KS:OFF" }, tr.keyswitch_enabled, c_emerald(), .ToggleFx { which: .KeyswitchToggle })
+                            draw_pill(mut v, "ks_pr", requiem_core.keyswitch_profile_label(tr.keyswitch_profile), tr.keyswitch_enabled, c_amber(), .ToggleFx { which: .KeyswitchProfileCycle })
+                        }
                     }
                     draw_fx_row(mut v, "fx_aph", "Alt-Pick", "${(tr.alt_pick_humanize * 100.0).to_u64()}%", tr.alt_pick_humanize, c_amber(), .AltPickHumanize)
 
@@ -973,8 +989,11 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                         draw_param_row(mut v, "p_rv", "Reverb", fmt_f2(params.reverb_mix), params.reverb_mix, c_emerald(), .ReverbMix)
 
                         v.row("s_fm_r", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
-                            v.text("s_fm", "4-OP GENESIS / YM2612 FM", sec_st)
-                            draw_pill(mut v, "p_dmp", "Import .DMP", false, c_amber(), .ImportDmpPatchDialog)
+                            v.text("s_fm", "YM2612 FM", sec_st)
+                            v.row("s_dmp_b", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
+                                draw_pill(mut v, "p_dmp", "In .DMP", false, c_amber(), .ImportDmpPatchDialog)
+                                draw_pill(mut v, "p_dmpx", "Out .DMP", false, c_emerald(), .ExportDmpPatchDialog)
+                            }
                         }
                         let fm_al_lbl = match params.fm_algo % 4u8 {
                             1u8 => "Algo: YM2612 Serial"
@@ -1512,7 +1531,8 @@ pub fn draw_synth_rack_overlay(s: DawState, mut v: ui.View<Msg>) {
                     draw_pill(mut v, "rk_chaos", "CHAOS GEN", true, c_amber(), .ToggleSynth { which: .RandomizeArgent })
                     draw_pill(mut v, "rk_init", "Init", false, c_crimson(), .ToggleSynth { which: .InitClean })
                     draw_pill(mut v, "rk_wav", "WAV Resynth", false, c_crimson(), .LoadWavResynth)
-                    draw_pill(mut v, "rk_dmp", "Import .DMP", false, c_amber(), .ImportDmpPatchDialog)
+                    draw_pill(mut v, "rk_dmp", "In .DMP", false, c_amber(), .ImportDmpPatchDialog)
+                    draw_pill(mut v, "rk_dmpx", "Out .DMP", false, c_emerald(), .ExportDmpPatchDialog)
                     draw_pill(mut v, "rk_save", "Save", false, c_emerald(), .SaveCurrentPreset)
                     draw_pill(mut v, "rk_close", "Close", true, c_crimson(), .ToggleSynthRack)
                 }

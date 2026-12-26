@@ -232,6 +232,51 @@ pub fn SamplerInstrument.set_sample(mut s: SamplerInstrument, move sample: Optio
     s.loaded = move sample
 }
 
+pub fn SamplerInstrument.has_custom_sample(s: SamplerInstrument) -> bool {
+    s.loaded.is_some()
+}
+
+/// Resample a loaded Sampler WAV into 11,025 Hz cosine-tapered 8-bit unsigned PCM (0x80-centered) for Sega Genesis YM2612 Ch6 DAC!
+pub fn SamplerInstrument.export_dac_u8(s: SamplerInstrument, max_out: u64) -> Vec<u8> {
+    let .Some(smp) = s.loaded else { return [] }
+    let src_len = std.num.min(smp.left.len(), smp.right.len())
+    if src_len < 32u64 { return [] }
+    let src_sr = std.f64.clamp(smp.sample_rate.to_f64(), 8000.0, 192000.0)
+    let ratio = src_sr / 11025.0
+    let out_n = std.num.clamp(std.f64.floor(src_len.to_f64() / ratio).to_u64(), 64u64, std.num.max(max_out, 64u64))
+    let peak: f32 = 0.001
+    let mono = Vec.filled(out_n, 0.0f32)
+    // Anti-aliased boxcar-averaged decimation from src_sr -> 11,025 Hz prevents 6-20 kHz snare wire aliasing!
+    for i in 0..out_n {
+        let s0 = std.f64.floor(i.to_f64() * ratio).to_u64()
+        let s1 = std.num.min(std.num.max(std.f64.floor((i + 1u64).to_f64() * ratio).to_u64(), s0 + 1u64), src_len)
+        let acc: f32 = 0.0
+        let cnt: u64 = 0u64
+        let j = s0
+        while j < s1 {
+            acc += (smp.left[j] + smp.right[j]) * 0.5
+            cnt += 1u64
+            j += 1u64
+        }
+        let v: f32 = if cnt > 0u64 { acc / cnt.to_f32() } else { 0.0 }
+        let taper: f32 = if i + 64u64 >= out_n {
+            let k = (out_n - 1u64 - i).to_f32() / 64.0
+            0.5 - 0.5 * std.f32.cos(k * std.f32.PI)
+        } else { 1.0 }
+        let tv = v * taper
+        mono[i] = tv
+        let av = std.f32.abs(tv)
+        if av > peak { peak = av }
+    }
+    let scale = 1.0 / peak
+    let out: Vec<u8> = Vec.with_capacity(out_n)
+    for i in 0..out_n {
+        let u = std.num.clamp(std.f32.round(128.0 + mono[i] * scale * 120.0).to_i32(), 4, 252).to_u8()
+        out.push(u)
+    }
+    out
+}
+
 pub fn SamplerInstrument.note_on(mut s: SamplerInstrument, pitch: u8, velocity: f32, params: requiem_core.SamplerParams) {
     // Realistic Metal Drum Kit Hi-Hat Choke: Closed Hat (42) / Pedal Hat (44) chokes ringing Open Hat (46)!
     if params.drum_map_mode && (pitch == 42u8 || pitch == 44u8) {
