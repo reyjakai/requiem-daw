@@ -1,0 +1,1031 @@
+namespace requiem_core
+
+// ============================================================================
+// 1. Diatonic Twin-Guitar / VGM Counterpoint Harmonizer
+// ============================================================================
+
+priv fn id_in_slice(selected: [u64], id: u64) -> bool {
+    for s in selected {
+        if s == id { return true }
+    }
+    false
+}
+
+/// Shift `pitch` by `degree_steps` scale degrees (e.g. `+2` = diatonic 3rd above,
+/// `+5` = diatonic 6th above, `-2` = 3rd below, `+4` = diatonic 5th) strictly inside
+/// `(scale_root, scale_kind)`. Falls back to `NaturalMinor` intervals when
+/// `scale_kind == .Off`. Clamps cleanly to `12..108`.
+pub fn harmonize_pitch_in_scale(
+    pitch: u8,
+    scale_root: u8,
+    scale_kind: ScaleKind,
+    degree_steps: i32,
+) -> u8 {
+    let eff_scale = if scale_kind == .Off { ScaleKind.NaturalMinor } else { scale_kind }
+    let root = scale_root % 12u8
+    let clamped = std.num.clamp(pitch.to_i32(), 12, 108).to_u8()
+    let base = snap_pitch_to_scale(clamped, root, eff_scale)
+    if degree_steps == 0 {
+        return base
+    }
+    let dir: i32 = if degree_steps > 0 { 1 } else { -1 }
+    let rem: i32 = if degree_steps > 0 { degree_steps } else { -degree_steps }
+    let cur = base.to_i32()
+    while rem > 0 {
+        let nxt = cur + dir
+        while nxt >= 12 && nxt <= 108 && !is_in_scale(nxt.to_u8(), root, eff_scale) {
+            nxt += dir
+        }
+        if nxt < 12 || nxt > 108 {
+            break
+        }
+        cur = nxt
+        rem -= 1
+    }
+    std.num.clamp(cur, 12, 108).to_u8()
+}
+
+/// Add harmonized twin-guitar / lead counterpoint voice notes onto `selected` note IDs
+/// (or all notes in `pat_idx` when `selected` is empty). Preserves timing, slide,
+/// articulation, probability, ratchet, pan, and fine_pitch; skips duplicates at identical
+/// `(pitch, start_beat)`; scales harmony velocity by `0.90`; returns count of notes added.
+pub fn harmonize_pattern_notes(
+    mut proj: Project,
+    pat_idx: u64,
+    selected: [u64],
+    scale_root: u8,
+    scale_kind: ScaleKind,
+    degree_steps: i32,
+) -> u64 {
+    if pat_idx >= proj.patterns.len() { return 0u64 }
+    let use_all = selected.len() == 0u64
+    let orig_n = proj.patterns[pat_idx].notes.len()
+    let added: u64 = 0u64
+    for ni in 0..orig_n {
+        let n = proj.patterns[pat_idx].notes[ni]
+        if !use_all && !id_in_slice(selected, n.id) { continue }
+        let hp = harmonize_pitch_in_scale(n.pitch, scale_root, scale_kind, degree_steps)
+        let exists = false
+        for chk in proj.patterns[pat_idx].notes {
+            if chk.pitch == hp && std.f64.abs(chk.start_beat - n.start_beat) < 0.02 {
+                exists = true
+                break
+            }
+        }
+        if !exists {
+            let nid = proj.alloc_id()
+            proj.patterns[pat_idx].notes.push(Note {
+                id: nid,
+                pitch: hp,
+                start_beat: n.start_beat,
+                duration_beats: n.duration_beats,
+                velocity: std.f32.clamp(n.velocity * 0.90, 0.10, 1.0),
+                slide: n.slide,
+                pan: n.pan,
+                fine_pitch: n.fine_pitch,
+                articulation: n.articulation,
+                probability: n.probability,
+                ratchet: n.ratchet,
+            })
+            added += 1u64
+        }
+    }
+    added
+}
+
+// ============================================================================
+// 2. Pro VGM & Metal Chord Progression / Boss Riff Generator
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum ProgressionStyle {
+    JrpgBoss
+    CastlevaniaBaroque
+    MelodeathGothenburg
+    DjentPoly
+    PowerMetalAnthem
+    SynthwaveCyber
+}
+
+pub fn ProgressionStyle.label(s: ProgressionStyle) -> str {
+    match s {
+        .JrpgBoss => "JRPG Boss (i-bVI-bVII-V7#9)"
+        .CastlevaniaBaroque => "Castlevania Baroque (i-V/i-iv-V7)"
+        .MelodeathGothenburg => "Gothenburg Melodeath (i-bVI-bIII-bVII)"
+        .DjentPoly => "Djent Polyrhythm (PM + Accent)"
+        .PowerMetalAnthem => "Power Metal Gallop (i-bVI-bIII-bVII)"
+        .SynthwaveCyber => "Cyber Synthwave (vi-IV-I-V 9th)"
+    }
+}
+
+pub fn ProgressionStyle.short_label(s: ProgressionStyle) -> str {
+    match s {
+        .JrpgBoss => "JRPG Boss"
+        .CastlevaniaBaroque => "Baroque"
+        .MelodeathGothenburg => "Melodeath"
+        .DjentPoly => "Djent Poly"
+        .PowerMetalAnthem => "Power Mtl"
+        .SynthwaveCyber => "Synthwave"
+    }
+}
+
+pub fn ProgressionStyle.next(s: ProgressionStyle) -> ProgressionStyle {
+    match s {
+        .JrpgBoss => .CastlevaniaBaroque
+        .CastlevaniaBaroque => .MelodeathGothenburg
+        .MelodeathGothenburg => .DjentPoly
+        .DjentPoly => .PowerMetalAnthem
+        .PowerMetalAnthem => .SynthwaveCyber
+        .SynthwaveCyber => .JrpgBoss
+    }
+}
+
+priv fn push_prog_note(
+    mut proj: Project,
+    pat_idx: u64,
+    pitch_i: i32,
+    start_beat: f64,
+    duration_beats: f64,
+    velocity: f32,
+    articulation: u8,
+    slide: bool,
+) -> u64 {
+    let p = std.num.clamp(pitch_i, 24, 108).to_u8()
+    let d = std.f64.max(duration_beats, 0.0625)
+    let v = std.f32.clamp(velocity, 0.15, 1.0)
+    let nid = proj.alloc_id()
+    proj.patterns[pat_idx].notes.push(Note {
+        id: nid,
+        pitch: p,
+        start_beat,
+        duration_beats: d,
+        velocity: v,
+        slide,
+        articulation,
+    })
+    1u64
+}
+
+/// Replace `proj.patterns[pat_idx].notes` with a 16-beat (4-bar) VGM/Metal
+/// chord progression and riff in key `root_pc` (`0=C .. 11=B`). Returns notes created.
+pub fn generate_progression_into_pattern(
+    mut proj: Project,
+    pat_idx: u64,
+    style: ProgressionStyle,
+    root_pc: u8,
+) -> u64 {
+    if pat_idx >= proj.patterns.len() { return 0u64 }
+    proj.patterns[pat_idx].notes.clear()
+    if proj.patterns[pat_idx].length_beats < 16.0 {
+        proj.patterns[pat_idx].length_beats = 16.0
+    }
+    let rpc = (root_pc % 12u8).to_i32()
+    let created: u64 = 0u64
+
+    match style {
+        .JrpgBoss => {
+            // Iconic JRPG Boss progression: i - bVI - bVII - V7#9
+            let mid_r = 48 + rpc // C3..B3
+            let bass_roots: [i32] = [mid_r - 12, mid_r - 16, mid_r - 14, mid_r - 5]
+            let chord_roots: [i32] = [mid_r, mid_r - 4, mid_r - 2, mid_r - 5]
+            for bar in 0..4u64 {
+                let bb = bar.to_f64() * 4.0
+                let br = if bass_roots[bar] < 28 { bass_roots[bar] + 12 } else { bass_roots[bar] }
+                let cr = chord_roots[bar]
+                // Driving 8th-note ostinato boss bass line
+                for e in 0..8u64 {
+                    let st = bb + e.to_f64() * 0.5
+                    let accent = e == 0u64 || e == 3u64 || e == 6u64
+                    let vel: f32 = if accent { 0.94 } else { 0.78 }
+                    let art: u8 = if accent { 0u8 } else { 1u8 }
+                    created += push_prog_note(mut proj, pat_idx, br, st, 0.42, vel, art, false)
+                }
+                // Dramatic syncopated orchestral/guitar chord stabs
+                let hits: [f64] = if bar < 3u64 {
+                    [0.0, 1.5, 2.5, 3.0]
+                } else {
+                    [0.0, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5]
+                }
+                let durs: [f64] = if bar < 3u64 {
+                    [1.25, 0.85, 0.45, 0.90]
+                } else {
+                    [0.85, 0.42, 0.42, 0.42, 0.42, 0.42, 0.45]
+                }
+                let ivs: [i32] = if bar == 0u64 {
+                    [0, 3, 7, 12]       // i (minor)
+                } else if bar == 1u64 {
+                    [0, 4, 7, 12]       // bVI (major)
+                } else if bar == 2u64 {
+                    [0, 4, 7, 14]       // bVII add9
+                } else {
+                    [0, 4, 10, 15]      // V7#9 (Hendrix / Boss tension)
+                }
+                for hi in 0..hits.len() {
+                    let v_boost: f32 = if hi == 0u64 || bar == 3u64 { 0.92 } else { 0.82 }
+                    for iv in ivs {
+                        created += push_prog_note(mut proj, pat_idx, cr + iv, bb + hits[hi], durs[hi], v_boost, 0u8, false)
+                    }
+                }
+            }
+        }
+
+        .CastlevaniaBaroque => {
+            // Gothic harpsichord / shred arpeggio: i - V/i (tonic pedal) - iv - V7 (Harmonic Minor)
+            let mid_r = 48 + rpc // C3..B3
+            let bass_r = mid_r - 12
+            let bass_per_bar: [i32] = [bass_r, bass_r, bass_r + 5, bass_r + 7]
+            for bar in 0..4u64 {
+                let bb = bar.to_f64() * 4.0
+                let br = if bass_per_bar[bar] < 28 { bass_per_bar[bar] + 12 } else { bass_per_bar[bar] }
+                // Sustained Baroque pedal / cello bass on beats 1 and 3
+                created += push_prog_note(mut proj, pat_idx, br, bb, 1.90, 0.90, 0u8, false)
+                created += push_prog_note(mut proj, pat_idx, br, bb + 2.0, 1.90, 0.86, 0u8, false)
+                // Relentless 16th-note Baroque harpsichord arpeggio
+                let arp: [i32] = if bar == 0u64 {
+                    [0, 3, 7, 12, 7, 3, 7, 12, 15, 12, 7, 3, 7, 12, 15, 12]       // i
+                } else if bar == 1u64 {
+                    [7, 11, 14, 17, 14, 11, 14, 17, 19, 17, 14, 11, 14, 17, 14, 11] // V7/i
+                } else if bar == 2u64 {
+                    [5, 8, 12, 17, 12, 8, 12, 17, 20, 17, 12, 8, 12, 17, 15, 12]    // iv
+                } else {
+                    [7, 11, 14, 17, 14, 11, 14, 19, 23, 19, 17, 14, 11, 12, 11, 14] // V7 cadence
+                }
+                for s in 0..16u64 {
+                    let vel: f32 = if s % 4u64 == 0u64 { 0.92 } else if s % 2u64 == 0u64 { 0.82 } else { 0.74 }
+                    created += push_prog_note(mut proj, pat_idx, mid_r + arp[s], bb + s.to_f64() * 0.25, 0.22, vel, 0u8, false)
+                }
+            }
+        }
+
+        .MelodeathGothenburg => {
+            // Gothenburg twin-guitar pedal-point riff: i - bVI - bIII - bVII harmonized in diatonic 3rds!
+            let low_r = 36 + rpc // C2..B2 (E2=40 for E minor)
+            let pedal_r: [i32] = [
+                low_r,
+                if low_r >= 40 { low_r - 4 } else { low_r + 8 },
+                low_r + 3,
+                if low_r >= 38 { low_r - 2 } else { low_r + 10 },
+            ]
+            // Melodic upper notes (scale offsets above low_r + 12 in Natural Minor)
+            let mel_bar0: [i32] = [0, 3, 5, 7, 8, 7, 5, 3]
+            let mel_bar1: [i32] = [8, 10, 12, 15, 12, 10, 8, 7]
+            let mel_bar2: [i32] = [15, 14, 12, 10, 12, 14, 15, 12]
+            let mel_bar3: [i32] = [14, 12, 10, 8, 7, 5, 3, 2]
+
+            for bar in 0..4u64 {
+                let bb = bar.to_f64() * 4.0
+                let pr = pedal_r[bar]
+                for step in 0..8u64 {
+                    let sb = bb + step.to_f64() * 0.5
+                    // Tight palm-muted open/root pedal chug on the "and" (16th-note offset)
+                    created += push_prog_note(mut proj, pat_idx, pr, sb, 0.20, 0.90, 1u8, false)
+                    // Soaring twin-guitar melody note + diatonic 3rd harmony above!
+                    let m_off = if bar == 0u64 {
+                        mel_bar0[step]
+                    } else if bar == 1u64 {
+                        mel_bar1[step]
+                    } else if bar == 2u64 {
+                        mel_bar2[step]
+                    } else {
+                        mel_bar3[step]
+                    }
+                    let lead_p = std.num.clamp(low_r + 12 + m_off, 24, 100).to_u8()
+                    let harm_p = harmonize_pitch_in_scale(lead_p, root_pc, .NaturalMinor, 2)
+                    let is_pinch = bar == 3u64 && step == 7u64
+                    let art: u8 = if is_pinch { 3u8 } else { 0u8 }
+                    let dur = if is_pinch { 0.45 } else { 0.22 }
+                    created += push_prog_note(mut proj, pat_idx, lead_p.to_i32(), sb + 0.25, dur, 0.94, art, false)
+                    if harm_p != lead_p {
+                        created += push_prog_note(mut proj, pat_idx, harm_p.to_i32(), sb + 0.25, dur, 0.84, art, false)
+                    }
+                }
+            }
+        }
+
+        .DjentPoly => {
+            // Syncopated 5/16 & 7/16 polyrhythmic djent chugs: palm-muted low root (art=1)
+            // + open accented root/b2/b5 power stabs (art=0) + dead ghost scrapes (art=2) + pinch accent (art=3)
+            let dj_r = if rpc >= 7 { 24 + rpc } else { 36 + rpc } // G1(31)..F#2(42)
+            // 16-slot syncopated polyrhythmic groove mask repeated with variations over 4 bars:
+            // 0=rest, 1=PM chug, 2=Open accent root+5th, 3=Dead/ghost hit, 4=Open b2/b5 dissonant accent, 5=Pinch harmonic
+            let pat_a: [u8] = [2u8, 1u8, 1u8, 0u8, 2u8, 1u8, 3u8, 1u8, 1u8, 0u8, 2u8, 1u8, 1u8, 4u8, 0u8, 1u8]
+            let pat_b: [u8] = [1u8, 2u8, 1u8, 1u8, 0u8, 2u8, 1u8, 3u8, 1u8, 4u8, 0u8, 1u8, 2u8, 1u8, 5u8, 0u8]
+            for bar in 0..4u64 {
+                let bb = bar.to_f64() * 4.0
+                for s in 0..16u64 {
+                    let st = bb + s.to_f64() * 0.25
+                    let code = if bar % 2u64 == 0u64 { pat_a[s] } else { pat_b[s] }
+                    if code == 1u8 {
+                        // Tight palm-muted low-root chug
+                        created += push_prog_note(mut proj, pat_idx, dj_r, st, 0.18, 0.88, 1u8, false)
+                    } else if code == 2u8 {
+                        // Open low-root + octave/5th accent punch
+                        created += push_prog_note(mut proj, pat_idx, dj_r, st, 0.24, 0.98, 0u8, false)
+                        created += push_prog_note(mut proj, pat_idx, dj_r + 7, st, 0.24, 0.90, 0u8, false)
+                    } else if code == 3u8 {
+                        // Percussive dead/ghost mute hit
+                        created += push_prog_note(mut proj, pat_idx, dj_r, st, 0.14, 0.72, 2u8, false)
+                    } else if code == 4u8 {
+                        // Djent Phrygian b2 / tritone dissonant stab
+                        let iv = if bar == 3u64 { 6 } else { 1 }
+                        created += push_prog_note(mut proj, pat_idx, dj_r + iv, st, 0.35, 0.96, 0u8, false)
+                        created += push_prog_note(mut proj, pat_idx, dj_r + iv + 12, st, 0.35, 0.88, 0u8, false)
+                    } else if code == 5u8 {
+                        // Screaming pinch harmonic turnaround accent!
+                        created += push_prog_note(mut proj, pat_idx, dj_r + 15, st, 0.45, 0.98, 3u8, true)
+                    }
+                }
+            }
+        }
+
+        .PowerMetalAnthem => {
+            // Heroic Power Metal galloping power chords: i - bVI - bIII - bVII
+            let r0 = 36 + rpc // C2..B2 (E2=40)
+            let roots: [i32] = [
+                r0,
+                if r0 >= 40 { r0 - 4 } else { r0 + 8 },
+                r0 + 3,
+                if r0 >= 38 { r0 - 2 } else { r0 + 10 },
+            ]
+            for bar in 0..4u64 {
+                let bb = bar.to_f64() * 4.0
+                let cr = roots[bar]
+                for beat in 0..4u64 {
+                    let tb = bb + beat.to_f64()
+                    let is_down = beat == 0u64 || beat == 2u64
+                    // Gallop hit 1 (8th note): open ringing power chord on downbeats, PM on weak beats
+                    let art0: u8 = if is_down { 0u8 } else { 1u8 }
+                    let dur0 = if is_down { 0.45 } else { 0.28 }
+                    created += push_prog_note(mut proj, pat_idx, cr, tb, dur0, 0.96, art0, false)
+                    created += push_prog_note(mut proj, pat_idx, cr + 7, tb, dur0, 0.90, art0, false)
+                    if is_down {
+                        created += push_prog_note(mut proj, pat_idx, cr + 12, tb, dur0, 0.85, 0u8, false)
+                    }
+                    // Gallop hits 2 & 3 (two 16ths at +0.50 and +0.75)
+                    let sub_offs: [f64] = [0.50, 0.75]
+                    for si in 0..2u64 {
+                        let is_turn = bar == 3u64 && beat == 3u64 && si == 1u64
+                        let p_base = if is_turn { cr + 2 } else { cr }
+                        let art_s: u8 = if is_turn { 0u8 } else { 1u8 }
+                        created += push_prog_note(mut proj, pat_idx, p_base, tb + sub_offs[si], 0.20, 0.86, art_s, is_turn)
+                        created += push_prog_note(mut proj, pat_idx, p_base + 7, tb + sub_offs[si], 0.20, 0.80, art_s, is_turn)
+                    }
+                }
+            }
+        }
+
+        .SynthwaveCyber => {
+            // Neon Cyberpunk Synthwave: vi9 - IVmaj9 - Imaj9 - Vadd9 lush pads + pulsing 8th synth bass
+            let base = 48 + rpc // C3..B3
+            let chord_r: [i32] = [base - 3, base - 7, base, base - 5]
+            for bar in 0..4u64 {
+                let bb = bar.to_f64() * 4.0
+                let cr = chord_r[bar]
+                let bass_p = if cr - 12 < 26 { cr } else { cr - 12 }
+                // Lush 4-beat sustained 9th pad chord
+                let pad_ivs: [i32] = if bar == 0u64 {
+                    [0, 3, 7, 10, 14]      // vi9 (minor 9)
+                } else if bar == 1u64 {
+                    [0, 4, 7, 11, 14]      // IVmaj9
+                } else if bar == 2u64 {
+                    [0, 4, 7, 11, 14]      // Imaj9
+                } else {
+                    [0, 4, 7, 14, 16]      // Vadd9 + high 3rd shimmer
+                }
+                for iv in pad_ivs {
+                    created += push_prog_note(mut proj, pat_idx, cr + iv, bb, 3.85, 0.78, 0u8, false)
+                }
+                // Classic outrun pulsing 8th-note synth bass
+                for e in 0..8u64 {
+                    let vel: f32 = if e % 2u64 == 0u64 { 0.88 } else { 0.72 }
+                    created += push_prog_note(mut proj, pat_idx, bass_p, bb + e.to_f64() * 0.5, 0.38, vel, 0u8, false)
+                }
+            }
+        }
+    }
+
+    created
+}
+
+// ============================================================================
+// 3. Playable ASCII Guitar Tablature Exporter
+// ============================================================================
+
+@derive(Copy)
+priv struct TabEvent {
+    beat: f64
+    pitch: u8
+    articulation: u8
+    slide: bool
+}
+
+@derive(Copy)
+priv struct TabCell {
+    occupied: bool = false
+    fret: u8 = 0u8
+    articulation: u8 = 0u8
+    slide: bool = false
+}
+
+priv fn int_abs(x: i32) -> i32 {
+    if x < 0 { -x } else { x }
+}
+
+/// Normalize a MIDI pitch into the playable range `[min_open, max_open + 24]` by octave shifts when needed.
+priv fn fit_pitch_to_tuning(pitch: u8, strings: [u8]) -> Option<u8> {
+    if strings.len() == 0u64 { return .None }
+    let highest_open = strings[0u64].to_i32()
+    let lowest_open = strings[strings.len() - 1u64].to_i32()
+    let p = pitch.to_i32()
+    while p < lowest_open && p + 12 <= highest_open + 24 {
+        p += 12
+    }
+    while p > highest_open + 24 && p - 12 >= lowest_open {
+        p -= 12
+    }
+    if p < lowest_open || p > highest_open + 24 {
+        return .None
+    }
+    .Some(p.to_u8())
+}
+
+/// Choose the optimal `(string_idx, fret)` in `0..24` minimizing hand position jump from `hand_pos`,
+/// while avoiding strings already occupied by another note in the same simultaneous chord slot.
+priv fn pick_optimal_fret(
+    pitch: u8,
+    strings: [u8],
+    hand_pos: i32,
+    used_strings: [bool],
+    prefer_fretted_anchor: i32,
+) -> Option<(u64, u8)> {
+    let best_si: u64 = 0u64
+    let best_fret: u8 = 0u8
+    let best_cost: i32 = 1000000
+    let found = false
+
+    for si in 0..strings.len() {
+        if si < used_strings.len() && used_strings[si] { continue }
+        let open_p = strings[si]
+        if pitch < open_p { continue }
+        let diff = pitch - open_p
+        if diff > 24u8 { continue }
+        let fret_i = diff.to_i32()
+        let cost: i32 = if fret_i == 0 {
+            if prefer_fretted_anchor > 0 {
+                // In a fretted chord shape, slightly prefer keeping fingers together over jumping to open string
+                int_abs(prefer_fretted_anchor) + 2
+            } else if hand_pos <= 4 {
+                0
+            } else {
+                hand_pos
+            }
+        } else {
+            let anchor = if prefer_fretted_anchor > 0 { prefer_fretted_anchor } else { hand_pos }
+            let dist = int_abs(fret_i - anchor)
+            let span_bonus = if dist <= 3 { 0 } else { (dist - 3) * 2 }
+            dist * 3 + span_bonus + (fret_i / 4)
+        }
+        if !found || cost < best_cost {
+            found = true
+            best_cost = cost
+            best_si = si
+            best_fret = diff
+        }
+    }
+    if found { .Some((best_si, best_fret)) } else { .None }
+}
+
+priv fn format_tab_token(cell: TabCell) -> str {
+    if !cell.occupied { return "" }
+    if cell.articulation == 2u8 {
+        if cell.slide { return "x/" }
+        return "x"
+    }
+    if cell.articulation == 3u8 {
+        if cell.slide { return "<${cell.fret}>/" }
+        return "<${cell.fret}>"
+    }
+    if cell.slide {
+        return "${cell.fret}/"
+    }
+    "${cell.fret}"
+}
+
+priv fn format_bpm_label(bpm: f64) -> str {
+    let rounded = std.f64.round(bpm)
+    if std.f64.abs(bpm - rounded) < 0.05 {
+        "${rounded.to_i64()}"
+    } else {
+        let tenths = std.f64.round(bpm * 10.0).to_i64()
+        "${tenths / 10}.${tenths % 10}"
+    }
+}
+
+priv fn push_repeat_byte(mut buf: std.bytes.Bytes, ch: u8, count: u64) {
+    for _ in 0..count {
+        buf.push_byte(ch)
+    }
+}
+
+/// Export a clean, playable, bar-divided 6-, 7-, or 8-string monospace ASCII guitar tab
+/// for `proj.tracks[track_idx]` in `tuning`, mapping notes to optimal frets `0..24`
+/// minimizing hand position jumps and annotating Palm Mutes (`PM`), Dead/Ghost notes (`x`),
+/// Pinch Harmonics (`<fret>`), and Slides (`/`).
+pub fn export_ascii_tab(proj: Project, track_idx: u64, tuning: GuitarTuning) -> str {
+    let strings = tuning.string_pitches()
+    let s_names = tuning.string_names()
+    let n_str = strings.len()
+    let tr_name = if track_idx < proj.tracks.len() {
+        proj.tracks[track_idx].name.clone()
+    } else {
+        "Track ${track_idx + 1u64}"
+    }
+
+    // 1. Collect all timeline note events from the track's playlist clips
+    let events: Vec<TabEvent> = []
+    let max_note_beat: f64 = 0.0
+    if track_idx < proj.tracks.len() {
+        let tr = proj.tracks[track_idx]
+        for cl in tr.clips {
+            if proj.pattern_index(cl.pattern_id) is .Some(pix) {
+                let pat = proj.patterns[pix]
+                let pat_len = std.f64.max(pat.length_beats, 0.25)
+                let offset: f64 = 0.0
+                while offset < cl.length_beats - 0.000001 {
+                    for note in pat.notes {
+                        let rel = offset + note.start_beat
+                        if rel >= cl.length_beats - 0.000001 { continue }
+                        let abs_start = cl.start_beat + rel
+                        let dur = std.f64.max(std.f64.min(note.duration_beats, cl.length_beats - rel), 0.05)
+                        let r_cnt = std.num.clamp(note.ratchet.to_u64(), 1u64, 8u64)
+                        let r_step = dur / r_cnt.to_f64()
+                        for ri in 0..r_cnt {
+                            let sb = abs_start + ri.to_f64() * r_step
+                            if sb > max_note_beat { max_note_beat = sb }
+                            events.push(TabEvent {
+                                beat: sb,
+                                pitch: note.pitch,
+                                articulation: note.articulation % 4u8,
+                                slide: note.slide,
+                            })
+                        }
+                    }
+                    offset += pat_len
+                }
+            }
+        }
+        // Fallback: if track has no clips yet but a matching pattern exists at track_idx (or 0), read it directly
+        if events.is_empty() && tr.clips.is_empty() && track_idx < proj.patterns.len() {
+            for note in proj.patterns[track_idx].notes {
+                if note.start_beat > max_note_beat { max_note_beat = note.start_beat }
+                events.push(TabEvent {
+                    beat: note.start_beat,
+                    pitch: note.pitch,
+                    articulation: note.articulation % 4u8,
+                    slide: note.slide,
+                })
+            }
+        }
+    }
+
+    // Sort events chronologically, then lowest pitch first for ergonomic chord fingering
+    events.sort_by { (a: TabEvent, b: TabEvent) -> Ordering =>
+        if a.beat < b.beat - 0.0001 { .Less }
+        else if a.beat > b.beat + 0.0001 { .Greater }
+        else if a.pitch < b.pitch { .Less }
+        else if a.pitch > b.pitch { .Greater }
+        else { .Equal }
+    }
+
+    // 2. Build bar map covering all notes (at least 1 bar, capped at 64 bars for readability)
+    let span_beats = if events.is_empty() { 4.0 } else { std.f64.max(max_note_beat + 0.25, 4.0) }
+    let raw_bars = proj.bar_map(span_beats)
+    let bars: Vec<BarLine> = []
+    for bl in raw_bars {
+        if bl.start_beat > max_note_beat + 0.001 && !bars.is_empty() {
+            break
+        }
+        bars.push(bl)
+        if bars.len() >= 64u64 { break }
+    }
+    if bars.is_empty() {
+        bars.push(BarLine {
+            bar_num: 1u64,
+            start_beat: 0.0,
+            length_beats: 4.0,
+            sig_num: proj.time_sig_num,
+            sig_den: proj.time_sig_den,
+        })
+    }
+
+    // Compute 16th-note slot layout across all bars
+    let bar_slot_start: Vec<u64> = []
+    let bar_slot_count: Vec<u64> = []
+    let total_slots: u64 = 0u64
+    for bl in bars {
+        bar_slot_start.push(total_slots)
+        let cnt = std.num.max(std.f64.round(bl.length_beats * 4.0).to_u64(), 1u64)
+        bar_slot_count.push(cnt)
+        total_slots += cnt
+    }
+
+    // Flat grid `[slot * n_str + string_idx]` + per-slot PM marker flag
+    let grid: Vec<TabCell> = Vec.filled(total_slots * n_str, TabCell {})
+    let slot_pm: Vec<bool> = Vec.filled(total_slots, false)
+
+    // Group events by quantized 16th-note slot and assign optimal frets minimizing hand jumps
+    // Filter out any events past the 64-bar export cap so they never pile onto bar 64's final slot!
+    let ev_kept: Vec<TabEvent> = []
+    let ev_slots: Vec<u64> = []
+    for ev in events {
+        let matched = false
+        let chosen_slot: u64 = 0u64
+        for bi in 0..bars.len() {
+            let bl = bars[bi]
+            if ev.beat >= bl.start_beat - 0.001 && ev.beat < bl.start_beat + bl.length_beats - 0.001 {
+                let rel_16 = std.f64.round((ev.beat - bl.start_beat) * 4.0).to_u64()
+                let clamped_16 = std.num.min(rel_16, bar_slot_count[bi] - 1u64)
+                chosen_slot = bar_slot_start[bi] + clamped_16
+                matched = true
+                break
+            }
+        }
+        if matched {
+            ev_kept.push(ev)
+            ev_slots.push(chosen_slot)
+        }
+    }
+    events = move ev_kept
+
+    let hand_pos: i32 = 2
+    let ei: u64 = 0u64
+    while ei < events.len() {
+        let sl = ev_slots[ei]
+        let ej = ei + 1u64
+        while ej < events.len() && ev_slots[ej] == sl {
+            ej += 1u64
+        }
+        let used = Vec.filled(n_str, false)
+        let chord_anchor: i32 = 0
+        let fret_sum: i32 = 0
+        let fret_cnt: i32 = 0
+
+        for k in ei..ej {
+            let ev = events[k]
+            if ev.articulation == 1u8 {
+                slot_pm[sl] = true
+            }
+            if fit_pitch_to_tuning(ev.pitch, strings.view_of()) is .Some(fit_p) {
+                let picked = pick_optimal_fret(fit_p, strings.view_of(), hand_pos, used.view_of(), chord_anchor)
+                if picked is .Some(sf) {
+                    let si = sf.0
+                    let fr = sf.1
+                    used[si] = true
+                    grid[sl * n_str + si] = TabCell {
+                        occupied: true,
+                        fret: fr,
+                        articulation: ev.articulation,
+                        slide: ev.slide,
+                    }
+                    if fr > 0u8 {
+                        if chord_anchor == 0 { chord_anchor = fr.to_i32() }
+                        fret_sum += fr.to_i32()
+                        fret_cnt += 1
+                    }
+                }
+            }
+        }
+        if fret_cnt > 0 {
+            hand_pos = fret_sum / fret_cnt
+        }
+        ei = ej
+    }
+
+    // 3. Render formatted header + bar-aligned monospace ASCII tablature systems (2 bars per system)
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    let bpm_str = format_bpm_label(proj.bpm)
+    out.push_str("# ${proj.name} - ${tr_name}\n")
+    out.push_str("# Tempo: ${bpm_str} BPM | Time: ${proj.time_sig_num}/${proj.time_sig_den} | Tuning: ${tuning.label()}\n")
+    out.push_str("# Legend: PM = Palm Mute | x = Dead/Ghost | <n> = Pinch Harmonic | / = Slide\n")
+
+    let label_w: u64 = 1u64
+    for sn in s_names {
+        if sn.len() > label_w { label_w = sn.len() }
+    }
+
+    let bars_per_sys: u64 = 2u64
+    let sys_start: u64 = 0u64
+    while sys_start < bars.len() {
+        let sys_end = std.num.min(sys_start + bars_per_sys, bars.len())
+        out.push_byte(10u8) // '\n'
+        if sys_start + 1u64 == sys_end {
+            out.push_str("[Bar ${bars[sys_start].bar_num}]\n")
+        } else {
+            out.push_str("[Bars ${bars[sys_start].bar_num}-${bars[sys_end - 1u64].bar_num}]\n")
+        }
+
+        // Precompute exact column width for every slot in this system & whether any PM exists
+        let sys_has_pm = false
+        let slot_widths: Vec<u64> = []
+        let sys_first_slot = bar_slot_start[sys_start]
+        let sys_last_slot = bar_slot_start[sys_end - 1u64] + bar_slot_count[sys_end - 1u64]
+        for sl in sys_first_slot..sys_last_slot {
+            if slot_pm[sl] { sys_has_pm = true }
+            let w: u64 = 2u64
+            for si in 0..n_str {
+                let tok = format_tab_token(grid[sl * n_str + si])
+                if tok.len() + 1u64 > w {
+                    w = tok.len() + 1u64
+                }
+            }
+            slot_widths.push(w)
+        }
+
+        // Optional PM (Palm Mute) line directly above the strings, aligned to exact columns
+        if sys_has_pm {
+            push_repeat_byte(mut out, 32u8, label_w + 1u64) // spaces matching "<str>|"
+            let in_pm = false
+            for bi in sys_start..sys_end {
+                let s0 = bar_slot_start[bi]
+                let sc = bar_slot_count[bi]
+                for off in 0..sc {
+                    let sl = s0 + off
+                    let cw = slot_widths[sl - sys_first_slot]
+                    if slot_pm[sl] {
+                        if !in_pm {
+                            out.push_str("PM")
+                            if cw > 2u64 { push_repeat_byte(mut out, 46u8, cw - 2u64) } // '.'
+                            in_pm = true
+                        } else {
+                            push_repeat_byte(mut out, 46u8, cw) // '.'
+                        }
+                    } else {
+                        push_repeat_byte(mut out, 32u8, cw) // ' '
+                        in_pm = false
+                    }
+                }
+                if bi + 1u64 < sys_end {
+                    let next_s = bar_slot_start[bi + 1u64]
+                    if in_pm && slot_pm[next_s] {
+                        out.push_byte(46u8) // '.' across barline
+                    } else {
+                        out.push_byte(32u8) // ' '
+                        in_pm = false
+                    }
+                }
+            }
+            out.push_byte(10u8)
+        }
+
+        // Render each string row from highest string to lowest string
+        for si in 0..n_str {
+            let sname = s_names[si]
+            if sname.len() < label_w {
+                push_repeat_byte(mut out, 32u8, label_w - sname.len())
+            }
+            out.push_str(sname)
+            out.push_byte(124u8) // '|'
+            for bi in sys_start..sys_end {
+                let s0 = bar_slot_start[bi]
+                let sc = bar_slot_count[bi]
+                for off in 0..sc {
+                    let sl = s0 + off
+                    let cw = slot_widths[sl - sys_first_slot]
+                    let tok = format_tab_token(grid[sl * n_str + si])
+                    out.push_str(tok)
+                    if cw > tok.len() {
+                        push_repeat_byte(mut out, 45u8, cw - tok.len()) // '-'
+                    }
+                }
+                out.push_byte(124u8) // '|'
+            }
+            out.push_byte(10u8)
+        }
+
+        sys_start = sys_end
+    }
+
+    out.to_str() catch { _ => "" }
+}
+
+// ============================================================================
+// Self-Contained Tests
+// ============================================================================
+
+test "diatonic twin-guitar harmonize pitch and pattern notes" {
+    // E Natural Minor (root = 4): E, F#, G, A, B, C, D
+    assert(harmonize_pitch_in_scale(64u8, 4u8, .NaturalMinor, 2) == 67u8) // E4 +2 -> G4
+    assert(harmonize_pitch_in_scale(66u8, 4u8, .NaturalMinor, 2) == 69u8) // F#4 +2 -> A4
+    assert(harmonize_pitch_in_scale(67u8, 4u8, .NaturalMinor, 2) == 71u8) // G4 +2 -> B4
+    assert(harmonize_pitch_in_scale(71u8, 4u8, .NaturalMinor, 2) == 74u8) // B4 +2 -> D5
+
+    // Diatonic 6th above (+5) and 3rd below (-2) and 5th above (+4) in E Natural Minor
+    assert(harmonize_pitch_in_scale(64u8, 4u8, .NaturalMinor, 5) == 72u8) // E4 +5 -> C5
+    assert(harmonize_pitch_in_scale(66u8, 4u8, .NaturalMinor, 5) == 74u8) // F#4 +5 -> D5
+    assert(harmonize_pitch_in_scale(67u8, 4u8, .NaturalMinor, 5) == 76u8) // G4 +5 -> E5
+    assert(harmonize_pitch_in_scale(67u8, 4u8, .NaturalMinor, -2) == 64u8) // G4 -2 -> E4
+    assert(harmonize_pitch_in_scale(64u8, 4u8, .NaturalMinor, 4) == 71u8)  // E4 +4 -> B4
+
+    // E Phrygian (root = 4): E, F, G, A, B, C, D
+    assert(harmonize_pitch_in_scale(64u8, 4u8, .Phrygian, 2) == 67u8) // E4 +2 -> G4
+    assert(harmonize_pitch_in_scale(65u8, 4u8, .Phrygian, 2) == 69u8) // F4 +2 -> A4
+    assert(harmonize_pitch_in_scale(65u8, 4u8, .Phrygian, 5) == 74u8) // F4 +5 -> D5
+
+    // Fallback to Natural Minor when ScaleKind == .Off + clamping to 12..108
+    assert(harmonize_pitch_in_scale(64u8, 4u8, .Off, 2) == 67u8)
+    assert(harmonize_pitch_in_scale(108u8, 4u8, .NaturalMinor, 5) <= 108u8)
+    assert(harmonize_pitch_in_scale(12u8, 4u8, .NaturalMinor, -5) >= 12u8)
+
+    // Pattern-level harmonization: preserves attributes, scales vel * 0.90, skips duplicates, respects selection
+    let p = Project.new_empty()
+    let id1 = p.alloc_id()
+    let id2 = p.alloc_id()
+    p.patterns[0u64].notes.push(Note {
+        id: id1,
+        pitch: 64u8,
+        start_beat: 0.0,
+        duration_beats: 0.5,
+        velocity: 0.80,
+        slide: true,
+        articulation: 3u8,
+        probability: 0.75,
+        ratchet: 2u8,
+    })
+    p.patterns[0u64].notes.push(Note {
+        id: id2,
+        pitch: 66u8,
+        start_beat: 1.0,
+        duration_beats: 1.0,
+        velocity: 0.90,
+        articulation: 1u8,
+    })
+
+    // Harmonize only selected note id1
+    let sel_only: Vec<u64> = [id1]
+    let added1 = harmonize_pattern_notes(mut p, 0u64, sel_only.view_of(), 4u8, .NaturalMinor, 2)
+    assert(added1 == 1u64)
+    assert(p.patterns[0u64].notes.len() == 3u64)
+    let h1 = p.patterns[0u64].notes[2u64]
+    assert(h1.pitch == 67u8) // G4
+    assert(std.f64.abs(h1.start_beat - 0.0) < 0.001)
+    assert(std.f64.abs(h1.duration_beats - 0.5) < 0.001)
+    assert(std.f32.abs(h1.velocity - 0.72) < 0.005)
+    assert(h1.slide)
+    assert(h1.articulation == 3u8)
+    assert(std.f32.abs(h1.probability - 0.75) < 0.005)
+    assert(h1.ratchet == 2u8)
+
+    // Harmonize all (empty selection) — skips existing G4 at beat 0.0, adds A4 for F#4 and B4 for G4
+    let empty_sel: Vec<u64> = []
+    let added2 = harmonize_pattern_notes(mut p, 0u64, empty_sel.view_of(), 4u8, .NaturalMinor, 2)
+    assert(added2 == 2u64)
+    assert(p.patterns[0u64].notes.len() == 5u64)
+
+    // Running again on id1 alone must add 0 (duplicate skipped)
+    let added3 = harmonize_pattern_notes(mut p, 0u64, sel_only.view_of(), 4u8, .NaturalMinor, 2)
+    assert(added3 == 0u64)
+}
+
+test "vgm and metal progression style generators" {
+    let styles: [ProgressionStyle] = [
+        .JrpgBoss,
+        .CastlevaniaBaroque,
+        .MelodeathGothenburg,
+        .DjentPoly,
+        .PowerMetalAnthem,
+        .SynthwaveCyber,
+    ]
+    // Verify next() cycles cleanly through all 6 styles and labels are non-empty
+    let cur = ProgressionStyle.JrpgBoss
+    for si in 0..6u64 {
+        assert(cur == styles[si])
+        assert(cur.label().len() > 4u64)
+        cur = cur.next()
+    }
+    assert(cur == .JrpgBoss)
+
+    // Test every style across multiple keys (E=4, C=0, B=11)
+    let roots: [u8] = [4u8, 0u8, 11u8]
+    for st in styles {
+        for r in roots {
+            let p = Project.new_empty()
+            let count = generate_progression_into_pattern(mut p, 0u64, st, r)
+            assert(count >= 24u64)
+            assert(p.patterns[0u64].notes.len() == count)
+            assert(p.patterns[0u64].length_beats >= 16.0)
+            let has_pm = false
+            let has_open = false
+            for n in p.patterns[0u64].notes {
+                assert(n.pitch >= 24u8 && n.pitch <= 108u8)
+                assert(n.duration_beats > 0.0)
+                assert(n.start_beat >= 0.0 && n.start_beat < 16.0)
+                if n.articulation == 1u8 { has_pm = true }
+                if n.articulation == 0u8 { has_open = true }
+            }
+            if st == .DjentPoly {
+                assert(has_pm && has_open)
+            }
+        }
+    }
+}
+
+priv fn assert_tab_aligned(tab_text: str, expected_strings: u64) {
+    let bs = std.bytes.of_str(tab_text)
+    let row_cnt: u64 = 0u64
+    let expected_len: u64 = 0u64
+    let line_start: u64 = 0u64
+    for i in 0..bs.len() {
+        if bs[i] == 10u8 {
+            let line_len = i - line_start
+            if line_len >= 4u64 && bs[line_start] != 35u8 && bs[line_start] != 91u8 && bs[i - 1u64] == 124u8 {
+                row_cnt += 1u64
+                if expected_len == 0u64 {
+                    expected_len = line_len
+                } else {
+                    assert(line_len == expected_len)
+                }
+            }
+            line_start = i + 1u64
+        }
+    }
+    assert(row_cnt == expected_strings)
+}
+
+test "export ascii_tab 6-string and 7-string with articulations" {
+    let p = Project.new_empty()
+    p.name = "Crimson Boss"
+    p.bpm = 180.0
+    p.tracks[0u64].name = "Lead Guitar"
+
+    // Bar 1: Palm-muted E2 (40), Dead note A2 (45), Pinch harmonic B2 (47 -> fret 7 on E or fret 2 on A), Slide G3 (55)
+    let n1 = p.alloc_id()
+    let n2 = p.alloc_id()
+    let n3 = p.alloc_id()
+    let n4 = p.alloc_id()
+    let n5 = p.alloc_id()
+    p.patterns[0u64].notes.push(Note { id: n1, pitch: 40u8, start_beat: 0.0, duration_beats: 0.25, velocity: 0.92, articulation: 1u8 })
+    p.patterns[0u64].notes.push(Note { id: n2, pitch: 40u8, start_beat: 0.25, duration_beats: 0.25, velocity: 0.90, articulation: 1u8 })
+    p.patterns[0u64].notes.push(Note { id: n3, pitch: 45u8, start_beat: 1.0, duration_beats: 0.25, velocity: 0.80, articulation: 2u8 })
+    p.patterns[0u64].notes.push(Note { id: n4, pitch: 47u8, start_beat: 2.0, duration_beats: 0.50, velocity: 0.98, articulation: 3u8 })
+    p.patterns[0u64].notes.push(Note { id: n5, pitch: 55u8, start_beat: 3.0, duration_beats: 0.50, velocity: 0.90, slide: true })
+
+    // 1. 6-string E Standard export
+    let tab6 = export_ascii_tab(p, 0u64, .EStd6)
+    assert(tab6.contains("Crimson Boss"))
+    assert(tab6.contains("Lead Guitar"))
+    assert(tab6.contains("180 BPM"))
+    assert(tab6.contains("4/4"))
+    assert(tab6.contains("6-Str E Std"))
+    assert(tab6.contains("PM"))
+    assert(tab6.contains("x"))
+    assert(tab6.contains("<2>") || tab6.contains("<7>"))
+    assert(tab6.contains("/"))
+    assert(tab6.contains("e|"))
+    assert(tab6.contains("B|"))
+    assert(tab6.contains("G|"))
+    assert(tab6.contains("D|"))
+    assert(tab6.contains("A|"))
+    assert(tab6.contains("E|"))
+
+    // 2. 7-string B Standard export with low B1 (35) palm-muted chug
+    let p7 = Project.new_empty()
+    p7.name = "Djent Titan"
+    p7.bpm = 145.0
+    p7.tracks[0u64].name = "7-Str Rhythm"
+    let b1 = p7.alloc_id()
+    let b2 = p7.alloc_id()
+    p7.patterns[0u64].notes.push(Note { id: b1, pitch: 35u8, start_beat: 0.0, duration_beats: 0.25, velocity: 0.95, articulation: 1u8 })
+    p7.patterns[0u64].notes.push(Note { id: b2, pitch: 42u8, start_beat: 0.5, duration_beats: 0.50, velocity: 0.92, articulation: 3u8 })
+    let tab7 = export_ascii_tab(p7, 0u64, .BStd7)
+    assert(tab7.contains("Djent Titan"))
+    assert(tab7.contains("7-Str B Std"))
+    assert(tab7.contains("PM"))
+    assert(tab7.contains("<"))
+    assert(tab7.contains("e|"))
+    assert(tab7.contains("E|"))
+    assert(tab7.contains("B|"))
+
+    // 3. 8-string F# export verifying F#| header alignment
+    let tab8 = export_ascii_tab(p7, 0u64, .FSharp8)
+    assert(tab8.contains("8-Str F#"))
+    assert(tab8.contains("F#|"))
+    assert(tab8.contains("e|"))
+
+    // 4. Verify exact string row counts & vertical barline alignment across 6-, 7-, and 8-string tabs
+    assert_tab_aligned(tab6, 6u64)
+    assert_tab_aligned(tab7, 7u64)
+    assert_tab_aligned(tab8, 8u64)
+
+    // 5. Verify hand-position jump minimization: E5 (76) -> B4 (71) -> G4 (67) stays at fret 12 across e/B/G strings
+    let p_pos = Project.new_empty()
+    let q1 = p_pos.alloc_id()
+    let q2 = p_pos.alloc_id()
+    let q3 = p_pos.alloc_id()
+    p_pos.patterns[0u64].notes.push(Note { id: q1, pitch: 76u8, start_beat: 0.0, duration_beats: 0.5, velocity: 0.9 })
+    p_pos.patterns[0u64].notes.push(Note { id: q2, pitch: 71u8, start_beat: 0.5, duration_beats: 0.5, velocity: 0.9 })
+    p_pos.patterns[0u64].notes.push(Note { id: q3, pitch: 67u8, start_beat: 1.0, duration_beats: 0.5, velocity: 0.9 })
+    let tab_pos = export_ascii_tab(p_pos, 0u64, .EStd6)
+    assert(tab_pos.contains("e|12-"))
+    assert(tab_pos.contains("B|---") && tab_pos.contains("12-"))
+    assert(tab_pos.contains("G|---"))
+}

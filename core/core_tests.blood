@@ -44,9 +44,9 @@ test "midi export and import round-trip" {
     assert(std.f64.abs(imp.bpm - 136.0) < 1.0)
 }
 
-test "all 20 drums and 42 presets are registered" {
+test "all 20 drums and 46 presets are registered" {
     assert(BuiltinDrum.all().len() == 20u64)
-    assert(SynthParams.presets().len() == 42u64)
+    assert(SynthParams.presets().len() == 46u64)
     assert(note_name(60u8) == "C4")
     assert(is_in_scale(65u8, 4u8, .Phrygian))
 }
@@ -343,9 +343,9 @@ test "8-bit and 16-bit retro suites and cyberspace retro edition load cleanly" {
     }
 }
 
-test "all 42 synth presets, Chiptune Arp JSON, and Argent chaos generator round-trip cleanly" {
+test "all 46 synth presets, Chiptune Arp JSON, and Argent chaos generator round-trip cleanly" {
     let presets = SynthParams.presets()
-    assert(presets.len() == 42u64)
+    assert(presets.len() == 46u64)
     let nes = SynthParams.preset_nes_037_arp()
     let dec_nes = decode_synth_json(encode_synth_json(nes)) catch { _ => SynthParams {} }
     assert(dec_nes.arp_mode == 1u8 && dec_nes.arp_rate_mode == 0u8 && dec_nes.arp_semi_x == 3u8 && dec_nes.arp_semi_y == 7u8)
@@ -1056,5 +1056,32 @@ test "v1.0.0 Swarm: Automation Tension/Step/LFO, Swipe Comping, Live Chord Detec
     assert(dec.patterns[0u64].notes[0u64].ratchet == 3u8 && std.f32.abs(dec.patterns[0u64].notes[0u64].probability - 0.72) < 0.01)
     if dec.tracks[0u64].instrument is .Synth { params } {
         assert(params.retro_chip_mode == 4u8 && params.retro_chip_duty == 1u8)
+    } else { assert(false) }
+}
+
+test "v2.0.0 JSON round-trip: Physical Modeling / Organ, Studio FX V2 & Hardware MIDI Out" {
+    let p = Project.castlevania_gothic_v2()
+    p.tracks[0u64].midi_out_ch = 7u8
+    p.tracks[0u64].fx.velvet_mix = 0.42
+    p.tracks[0u64].fx.velvet_preset = 3u8
+    p.tracks[0u64].fx.velvet_predelay_ms = 24.0
+    p.tracks[0u64].fx.exciter_amt = 0.55
+    p.tracks[0u64].fx.vocoder_mix = 0.35
+    p.tracks[0u64].fx.vocoder_vowel = 2.4
+    p.tracks[0u64].fx.vocoder_shift = -0.35
+    let sp = SynthParams.preset_karplus_metal_guitar()
+    sp.pluck_pick_pos = 0.36
+    sp.organ_rotary_fast = true
+    p.tracks[0u64].instrument = .Synth { params: move sp }
+    let dec = decode_project_json(encode_project_json(p)) catch { _ => Project.new_empty() }
+    assert(dec.tracks[0u64].midi_out_ch == 7u8)
+    assert(std.f32.abs(dec.tracks[0u64].fx.velvet_mix - 0.42) < 0.01 && dec.tracks[0u64].fx.velvet_preset == 3u8)
+    assert(std.f32.abs(dec.tracks[0u64].fx.velvet_predelay_ms - 24.0) < 0.1)
+    assert(std.f32.abs(dec.tracks[0u64].fx.exciter_amt - 0.55) < 0.01)
+    assert(std.f32.abs(dec.tracks[0u64].fx.vocoder_mix - 0.35) < 0.01)
+    assert(std.f32.abs(dec.tracks[0u64].fx.vocoder_vowel - 2.4) < 0.02)
+    assert(std.f32.abs(dec.tracks[0u64].fx.vocoder_shift - (-0.35)) < 0.02)
+    if dec.tracks[0u64].instrument is .Synth { params } {
+        assert(params.phys_mode == 1u8 && std.f32.abs(params.pluck_pick_pos - 0.36) < 0.01 && params.organ_rotary_fast)
     } else { assert(false) }
 }

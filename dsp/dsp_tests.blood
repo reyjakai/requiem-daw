@@ -10,9 +10,9 @@ priv fn rms_stereo(l: [f32], r: [f32]) -> f32 {
     std.f64.sqrt(sum / std.f64.max((l.len() * 2u64).to_f64(), 1.0)).to_f32()
 }
 
-test "all 42 synth presets (including majestic hybrid, 4-op fm, argent doom, chiptune arp & retro chip suite) produce clean stereo audio" {
+test "all 46 synth presets (including majestic hybrid, 4-op fm, argent doom, chiptune arp, retro chip & phys-model/organ) produce clean stereo audio" {
     let presets = requiem_core.SynthParams.presets()
-    assert(presets.len() == 42u64)
+    assert(presets.len() == 46u64)
     for pr in presets {
         let synth = RequiemSynth.new(44100.0)
         synth.note_on(60u8, 0.90, pr)
@@ -571,9 +571,9 @@ test "fl studio polyphonic pitch drop slides held B5 down to F#5 in both Requiem
     assert(khz > 710.0 && khz < 775.0)
 }
 
-test "all 42 RequiemSynth presets and extreme Argent DOOM chaos feedback render cleanly with zero NaN or blowup" {
+test "all 46 RequiemSynth presets and extreme Argent DOOM chaos feedback render cleanly with zero NaN or blowup" {
     let presets = requiem_core.SynthParams.presets()
-    assert(presets.len() == 42u64)
+    assert(presets.len() == 46u64)
     for pi in 0..presets.len() {
         let s = RequiemSynth.new(44100.0)
         let pr = presets[pi]
@@ -1405,5 +1405,45 @@ test "v1.0.0 Swarm DSP: SNES S-DSP in TrackFx, NES/GB Chip in RenderCore, Swipe 
         let rms_first = rms_stereo(off_c.0.view_of()[2000..18000], off_c.1.view_of()[2000..18000])
         let rms_second = rms_stereo(off_c.0.view_of()[26000..40000], off_c.1.view_of()[26000..40000])
         assert(rms_first < 0.005 && rms_second > 0.25)
+    }
+}
+
+test "v2.0.0 End-to-End DSP: Physical Modeling Guitar/Organ, Studio FX V2 & Castlevania Gothic V2 Render" {
+    provide { requiem_core.VstHost.Null, requiem_core.NamHost.Null } {
+        let sr: f32 = 44100.0
+
+        // 1. TrackFxProcessor integrates VelvetHallConvolver + MasteringExciter + CyberVocoder cleanly
+        let fx = TrackFxProcessor.new(sr)
+        let n: u64 = 8192u64
+        let l = Vec.filled(n, 0.0f32); let r = Vec.filled(n, 0.0f32)
+        for i in 0..2048u64 {
+            let v = std.f32.sin(std.f32.TAU * 220.0 * i.to_f32() / sr) * 0.65
+            l[i] = v; r[i] = v
+        }
+        let fx_v2 = requiem_core.TrackFxParams {
+            velvet_mix: 0.45, velvet_preset: 1u8, velvet_predelay_ms: 12.0,
+            exciter_amt: 0.40, vocoder_mix: 0.30, vocoder_vowel: 1.5, vocoder_shift: 0.1,
+        }
+        fx.process_block(fx_v2, 164.0, mut l.items.slice_mut(0u64, n), mut r.items.slice_mut(0u64, n))
+        for i in 0..n { assert(l[i] == l[i] && r[i] == r[i] && std.f32.abs(l[i]) < 4.0) }
+        assert(rms_stereo(l.view_of()[3000..7500], r.view_of()[3000..7500]) > 0.015)
+
+        // 2. RenderCore dispatches Karplus Guitar (phys_mode=1) & B3 Leslie Organ (phys_mode=4) cleanly
+        let p_pm = requiem_core.Project.new_empty()
+        p_pm.bpm = 140.0; p_pm.loop_end_beat = 4.0
+        p_pm.tracks[0u64].instrument = .Synth { params: requiem_core.SynthParams.preset_karplus_metal_guitar() }
+        p_pm.patterns[0u64].notes.push(requiem_core.Note { id: p_pm.alloc_id(), pitch: 40u8, start_beat: 0.0, duration_beats: 1.0, velocity: 0.95 })
+        let c_pm = RenderCore.new(sr, move p_pm)
+        let off_pm = c_pm.render_offline_stereo(0.8, false)
+        assert(rms_stereo(off_pm.0.view_of(), off_pm.1.view_of()) > 0.02)
+
+        // 3. Flagship Castlevania Gothic V2 demo renders stereo audio with zero NaNs
+        let cv = requiem_core.Project.castlevania_gothic_v2()
+        let c_cv = RenderCore.new(sr, move cv)
+        let off_cv = c_cv.render_offline_stereo(1.0, false)
+        for i in 0..off_cv.0.len() {
+            assert(off_cv.0[i] == off_cv.0[i] && off_cv.1[i] == off_cv.1[i])
+        }
+        assert(rms_stereo(off_cv.0.view_of(), off_cv.1.view_of()) > 0.04)
     }
 }

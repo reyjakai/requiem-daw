@@ -35,6 +35,9 @@ pub enum PendingSongAction {
     LoadCyberspace16Bit
     LoadCyberspaceRetro
     LoadStarterBeat
+    LoadCastlevaniaV2
+    LoadChronoSnesV2
+    LoadCyberIndustrialV2
     LoadPath { path: str }
     OpenFileDialog
     RecoverAutosave
@@ -167,6 +170,8 @@ pub enum SynthToggleId {
     ArpYInc
     RetroChipModeCycle
     RetroChipDutyCycle
+    PhysModeCycle
+    OrganRotaryToggle
     RandomizeArgent
     InitClean
 }
@@ -246,6 +251,7 @@ pub enum SynthParamId {
     EqHighDb
     StereoWidth
     RetroChipVib
+    PluckPickPos
 }
 
 @derive(Copy, Eq)
@@ -297,6 +303,12 @@ pub enum FxParamId {
     SnesEchoMix
     SnesEchoMs
     SnesEchoFb
+    VelvetMix
+    VelvetPredelayMs
+    ExciterAmt
+    VocoderMix
+    VocoderVowel
+    VocoderShift
 }
 
 @derive(Copy, Eq)
@@ -322,6 +334,8 @@ pub enum FxToggleId {
     VstFxToggle
     SnesEchoToggle
     SnesFirCycle
+    VelvetPresetCycle
+    CycleTrackMidiOut
 }
 
 @derive(Copy, Eq)
@@ -391,6 +405,9 @@ pub enum Msg {
     LoadCyberspace16Bit
     LoadCyberspaceRetro
     LoadStarterBeat
+    LoadCastlevaniaV2
+    LoadChronoSnesV2
+    LoadCyberIndustrialV2
     OpenFile
     SaveProject
     CollectAndSaveBundle
@@ -402,6 +419,7 @@ pub enum Msg {
     ImportMidi
     ExportMidi
     ExportVgm
+    ExportAsciiTab
     ExportWav
     ExportStems
     OpenExportModal
@@ -480,6 +498,7 @@ pub enum Msg {
     SetFxParam { param: FxParamId, norm: f32 }
     SetEqMidPoint { freq_norm: f32, gain_norm: f32 }
     ApplyFxPreset { kind: FxPresetKind }
+    ApplyTrackChain { kind: requiem_core.TrackChainKind }
     LoadCabIrDialog
     LoadNamDialog
     BrowseTrackVstFx
@@ -605,6 +624,9 @@ pub enum Msg {
     ToggleVel
     CycleScaleRoot
     CycleScaleKind
+    HarmonizePattern { degrees: i32 }
+    CycleProgressionStyle
+    GenerateProgression
     DuplicatePattern
     ClearPattern
     PrZoomX { factor: f32 }
@@ -640,6 +662,9 @@ pub struct DawState {
     pub audio_in_active: bool = false
     pub input_monitor: bool = false
     pub midi_in_active: bool = false
+    pub midi_out_active: bool = false
+    pub dsp_cpu_pct: f32 = 0.0
+    pub prog_style: requiem_core.ProgressionStyle = requiem_core.ProgressionStyle.JrpgBoss
     pub audio_buf_l: Vec<f32>
     pub audio_buf_r: Vec<f32>
     pub in_tmp_l: Vec<f32>
@@ -967,6 +992,8 @@ pub fn scan_custom_folder(dir: str, depth: u64, max_items: u64, mut out: Vec<Bro
         let ok = n.ends_with(".wav") || n.ends_with(".WAV") ||
                  n.ends_with(".flp") || n.ends_with(".FLP") ||
                  n.ends_with(".gp5") || n.ends_with(".GP5") ||
+                 n.ends_with(".mod") || n.ends_with(".MOD") ||
+                 n.ends_with(".xm") || n.ends_with(".XM") ||
                  n.ends_with(".mid") || n.ends_with(".midi") ||
                  n.ends_with(".fst") || n.ends_with(".FST") ||
                  n.ends_with(".prismkit") || n.ends_with(".requiemkit") ||
@@ -1207,10 +1234,12 @@ pub fn DawState.sync_selection_and_track_states(mut s: DawState) {
     s.step_seq_bar = 0u64
 }
 
-pub fn DawState.queue_track_loads(mut s: DawState) needs { requiem_core.VstHost, requiem_core.NamHost } {
+pub fn DawState.queue_track_loads(mut s: DawState) needs { requiem_native.NativeSys, requiem_core.VstHost, requiem_core.NamHost } {
     s.core.clear_slots_for_project()
     s.track_states.clear()
+    let need_midi_out = false
     for tr in s.core.project.tracks {
+        if tr.midi_out_ch > 0u8 { need_midi_out = true }
         let has_fx_assets = tr.cab_ir_path.is_some() || tr.nam_model_path.is_some() || tr.vst_fx_path.is_some()
         let state = match tr.instrument {
             .Synth { .. } => if has_fx_assets { TrackLoadState.Loading } else { TrackLoadState.Ready }
@@ -1221,6 +1250,9 @@ pub fn DawState.queue_track_loads(mut s: DawState) needs { requiem_core.VstHost,
             .AudioTrack { .. } => if has_fx_assets || !tr.audio_clip_paths.is_empty() { TrackLoadState.Loading } else { TrackLoadState.Ready }
         }
         s.track_states.push(state)
+    }
+    if need_midi_out && !s.midi_out_active {
+        s.midi_out_active = requiem_native.midi_out_open()
     }
     s.mixer_scroll_idx = 0u64
     s.playlist_scroll_y = 0.0
@@ -1359,10 +1391,16 @@ pub fn DawState.pump_audio(mut s: DawState) needs { requiem_native.NativeSys, re
     let blocks: u64 = 0u64
     let target: u32 = if s.core.playing { 8192u32 } else { 2048u32 }
     while requiem_native.audio_queued_frames() < target && blocks < 6u64 {
+        let t0 = requiem_native.monotonic_us()
         s.core.render_block(
             mut s.audio_buf_l.items.slice_mut(0u64, 512u64),
             mut s.audio_buf_r.items.slice_mut(0u64, 512u64),
         )
+        let t1 = requiem_native.monotonic_us()
+        let dt_us = if t1 >= t0 { t1 - t0 } else { 0u64 }
+        // 512 frames @ 44.1 kHz = 11610 us real-time budget
+        let inst_pct = std.f32.clamp((dt_us.to_f32() / 11610.0) * 100.0, 0.0, 200.0)
+        s.dsp_cpu_pct = s.dsp_cpu_pct * 0.88 + inst_pct * 0.12
         let _ = requiem_native.audio_push(s.audio_buf_l.view_of(), s.audio_buf_r.view_of())
         blocks += 1u64
     }
@@ -2247,6 +2285,21 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             s.ctx_menu = .None
             s.request_song_action(.LoadStarterBeat)
         }
+        .LoadCastlevaniaV2 => {
+            s.open_menu = .None
+            s.ctx_menu = .None
+            s.request_song_action(.LoadCastlevaniaV2)
+        }
+        .LoadChronoSnesV2 => {
+            s.open_menu = .None
+            s.ctx_menu = .None
+            s.request_song_action(.LoadChronoSnesV2)
+        }
+        .LoadCyberIndustrialV2 => {
+            s.open_menu = .None
+            s.ctx_menu = .None
+            s.request_song_action(.LoadCyberIndustrialV2)
+        }
         .OpenFile => {
             s.open_menu = .None
             s.request_song_action(.OpenFileDialog)
@@ -2280,6 +2333,9 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 else if kind == 7u8 { s.request_song_action(.LoadProgDjent78) }
                 else if kind == 8u8 { s.request_song_action(.LoadNesArpCastle) }
                 else if kind == 9u8 { s.request_song_action(.LoadOrchestralBoss54) }
+                else if kind == 10u8 { s.request_song_action(.LoadCastlevaniaV2) }
+                else if kind == 11u8 { s.request_song_action(.LoadChronoSnesV2) }
+                else if kind == 12u8 { s.request_song_action(.LoadCyberIndustrialV2) }
                 else { s.request_song_action(.LoadPath { path: move path }) }
             } else {
                 s.status_msg = "Selected '${name}' — double-click or right-click -> Load to open"
@@ -2363,6 +2419,18 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                     "Exported Sega Genesis VGM v1.70 (YM2612 FM + Ch6 8-bit PCM DAC + PSG): ${requiem_core.file_basename(path)}"
                 } else {
                     "Failed to write VGM file"
+                }
+            }
+        }
+        .ExportAsciiTab => {
+            s.open_menu = .None
+            if requiem_native.save_file_dialog(18) is .Some(path) {
+                let tab_txt = requiem_core.export_ascii_tab(s.core.project, s.selected_track, s.guitar_tuning)
+                let wrote = try { std.sys.write_text(path, tab_txt)?; true } catch { _ => false }
+                s.status_msg = if wrote {
+                    "Exported ASCII Guitar Tab (${s.guitar_tuning.label()}): ${requiem_core.file_basename(path)}"
+                } else {
+                    "Failed to write ASCII Guitar Tab file"
                 }
             }
         }
@@ -3446,6 +3514,30 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                         s.core.project.tracks[s.selected_track].fx.snes_fir_preset = nxt
                         s.status_msg = "SNES S-DSP 8-Tap FIR: ${requiem_core.snes_fir_preset_label(nxt)}"
                     }
+                    .VelvetPresetCycle => {
+                        let cur = s.core.project.tracks[s.selected_track].fx.velvet_preset
+                        let nxt = (cur + 1u8) % 4u8
+                        s.core.project.tracks[s.selected_track].fx.velvet_preset = nxt
+                        s.status_msg = "Velvet Hall Space: ${requiem_core.velvet_preset_label(nxt)}"
+                    }
+                    .CycleTrackMidiOut => {
+                        let cur = s.core.project.tracks[s.selected_track].midi_out_ch
+                        if cur >= 1u8 && cur <= 16u8 {
+                            requiem_core.VstHost.midi_out_send(0xB0u32 | (cur - 1u8).to_u32(), 123u32, 0u32)
+                        }
+                        let nxt = (cur + 1u8) % 17u8
+                        s.core.project.tracks[s.selected_track].midi_out_ch = nxt
+                        if nxt > 0u8 && !s.midi_out_active {
+                            s.midi_out_active = requiem_native.midi_out_open()
+                        }
+                        s.status_msg = if nxt == 0u8 {
+                            "Hardware MIDI Out: OFF"
+                        } else if s.midi_out_active {
+                            "Hardware MIDI Out -> Channel ${nxt} (Live!)"
+                        } else {
+                            "Hardware MIDI Out -> Channel ${nxt} (No OS MIDI Out port found)"
+                        }
+                    }
                 }
                 s.project_dirty = true
                 s.autosave_dirty = true
@@ -3582,6 +3674,12 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                     .SnesEchoMix => s.core.project.tracks[s.selected_track].fx.snes_echo_mix = v
                     .SnesEchoMs => s.core.project.tracks[s.selected_track].fx.snes_echo_ms = 16.0 + v * 224.0
                     .SnesEchoFb => s.core.project.tracks[s.selected_track].fx.snes_echo_fb = v * 0.88
+                    .VelvetMix => s.core.project.tracks[s.selected_track].fx.velvet_mix = v
+                    .VelvetPredelayMs => s.core.project.tracks[s.selected_track].fx.velvet_predelay_ms = v * 60.0
+                    .ExciterAmt => s.core.project.tracks[s.selected_track].fx.exciter_amt = v
+                    .VocoderMix => s.core.project.tracks[s.selected_track].fx.vocoder_mix = v
+                    .VocoderVowel => s.core.project.tracks[s.selected_track].fx.vocoder_vowel = v * 4.0
+                    .VocoderShift => s.core.project.tracks[s.selected_track].fx.vocoder_shift = v * 2.0 - 1.0
                 }
                 s.project_dirty = true
                 s.autosave_dirty = true
@@ -3641,6 +3739,13 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                     .BypassAll => s.core.project.tracks[s.selected_track].fx = requiem_core.TrackFxParams {}
                 }
                 s.status_msg = "Applied FX / EQ preset to active track"
+            }
+        }
+        .ApplyTrackChain { kind } => {
+            if s.selected_track < s.core.project.tracks.len() {
+                s.push_undo()
+                s.core.project.tracks[s.selected_track].fx = requiem_core.track_chain_fx(kind)
+                s.status_msg = "Applied Studio FX Chain: ${kind.label()}"
             }
         }
         .SetMasterParam { param, norm } => {
@@ -4020,6 +4125,7 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
 
         .ApplySynthPreset { preset_idx } => {
             if s.selected_track < s.core.project.tracks.len() {
+                s.push_undo()
                 let presets = requiem_core.SynthParams.presets()
                 let pr = presets[preset_idx % presets.len()].clone()
                 let nm = pr.preset_name.clone()
@@ -4032,6 +4138,7 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 let txt = std.sys.Fs.read_text(path) catch { _ => "" }
                 if !txt.is_empty() {
                     if (try requiem_core.decode_synth_json(txt)) is .Ok(pr) {
+                        s.push_undo()
                         let nm = pr.preset_name.clone()
                         s.core.project.tracks[s.selected_track].instrument = .Synth { params: move pr }
                         s.status_msg = "Loaded user preset: ${nm}"
@@ -4060,6 +4167,7 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
         .ToggleSynth { which } => {
             if s.selected_track < s.core.project.tracks.len() {
                 if s.core.project.tracks[s.selected_track].instrument is .Synth { params } {
+                    s.push_undo()
                     match which {
                         .RandomizeArgent => {
                             s.argent_chaos_seed = s.argent_chaos_seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
@@ -4107,6 +4215,18 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                                     next.retro_chip_duty = (next.retro_chip_duty + 1u8) % 4u8
                                     s.status_msg = "Retro Chip Duty/Wave: ${requiem_core.synth_retro_duty_label(next.retro_chip_mode, next.retro_chip_duty)}"
                                 }
+                                .PhysModeCycle => {
+                                    next.phys_mode = (next.phys_mode + 1u8) % 5u8
+                                    s.status_msg = "Physical/Organ Engine: ${requiem_core.synth_phys_mode_label(next.phys_mode)}"
+                                }
+                                .OrganRotaryToggle => {
+                                    next.organ_rotary_fast = !next.organ_rotary_fast
+                                    s.status_msg = if next.organ_rotary_fast {
+                                        "Leslie Rotary Speaker: FAST (6.2 Hz Tremolo)"
+                                    } else {
+                                        "Leslie Rotary Speaker: SLOW (0.8 Hz Chorale)"
+                                    }
+                                }
                                 _ => {}
                             }
                             s.core.project.tracks[s.selected_track].instrument = .Synth { params: move next }
@@ -4119,6 +4239,7 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
         .StepUnisonVoices { delta } => {
             if s.selected_track < s.core.project.tracks.len() {
                 if s.core.project.tracks[s.selected_track].instrument is .Synth { params } {
+                    s.push_undo()
                     let next = params.clone()
                     next.unison_voices = std.num.clamp(next.unison_voices.to_i32() + delta, 1, 7).to_u8()
                     s.core.project.tracks[s.selected_track].instrument = .Synth { params: move next }
@@ -5089,6 +5210,42 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 let cnt = requiem_core.apply_pr_tool(mut s.core.project, pix, s.selected_notes.view_of(), kind)
                 if kind == .Arpeggiate { s.selected_notes.clear() }
                 s.status_msg = "Applied ${kind.label()} (${cnt} notes affected)"
+            }
+        }
+        .HarmonizePattern { degrees } => {
+            if s.active_pattern_index() is .Some(pix) {
+                if !s.core.project.patterns[pix].notes.is_empty() {
+                    s.push_undo()
+                    let added = requiem_core.harmonize_pattern_notes(mut s.core.project, pix, s.selected_notes.view_of(), s.scale_root, s.scale_kind, degrees)
+                    let lbl = if degrees == 2 { "+3rd" } else if degrees == 5 { "+6th" } else { "+${degrees}" }
+                    s.status_msg = "Twin-Guitar Scale Harmonizer (${lbl}): added ${added} harmony notes"
+                } else {
+                    s.status_msg = "Pattern is empty — place notes before harmonizing"
+                }
+            }
+        }
+        .CycleProgressionStyle => {
+            s.prog_style = s.prog_style.next()
+            s.status_msg = "Progression Generator Style: ${s.prog_style.label()}"
+        }
+        .GenerateProgression => {
+            if s.active_pattern_index() is .Some(pix) {
+                s.push_undo()
+                s.selected_notes.clear()
+                s.props_note_id = .None
+                let added = requiem_core.generate_progression_into_pattern(mut s.core.project, pix, s.prog_style, s.scale_root)
+                let pat_id = s.core.project.patterns[pix].id
+                let plen = s.core.project.patterns[pix].length_beats
+                for ti in 0..s.core.project.tracks.len() {
+                    for ci in 0..s.core.project.tracks[ti].clips.len() {
+                        if s.core.project.tracks[ti].clips[ci].pattern_id == pat_id && s.core.project.tracks[ti].clips[ci].length_beats < plen {
+                            s.core.project.tracks[ti].clips[ci].length_beats = plen
+                        }
+                    }
+                }
+                if plen > s.core.project.loop_end_beat { s.core.project.loop_end_beat = plen }
+                s.auto_focus_roll_pitch()
+                s.status_msg = "Generated ${s.prog_style.label()} progression (${added} notes)"
             }
         }
         .ToggleDrawSlideMode => {
@@ -6221,17 +6378,61 @@ priv fn DawState.execute_song_action(mut s: DawState, move action: PendingSongAc
             s.autosave_dirty = false
             s.status_msg = "Loaded Nocturne Starter Beat (136 BPM)"
         }
+        .LoadCastlevaniaV2 => {
+            s.core.playing = false
+            s.core.panic()
+            s.core.set_project(requiem_core.Project.castlevania_gothic_v2())
+            s.queue_track_loads()
+            s.core.seek_beat(0.0)
+            s.selected_track = 0u64
+            s.scale_root = 4u8
+            s.scale_kind = .HarmonicMinor
+            s.reset_view_for_project()
+            s.undo_stack.clear()
+            s.redo_stack.clear()
+            s.project_dirty = false
+            s.autosave_dirty = false
+            s.status_msg = "Loaded Castlevania Gothic V2 (148 BPM, E Harmonic Minor — Baroque Organ + SNES Dark Cavern + Dual-Cab!)"
+        }
+        .LoadChronoSnesV2 => {
+            s.core.playing = false
+            s.core.panic()
+            s.core.set_project(requiem_core.Project.chrono_snes_rpg_v2())
+            s.queue_track_loads()
+            s.core.seek_beat(0.0)
+            s.selected_track = 0u64
+            s.scale_root = 2u8
+            s.scale_kind = .NaturalMinor
+            s.reset_view_for_project()
+            s.undo_stack.clear()
+            s.redo_stack.clear()
+            s.project_dirty = false
+            s.autosave_dirty = false
+            s.status_msg = "Loaded Chrono SNES Overworld V2 (116 BPM, 3/4 Waltz — Aether Harp + NES Triangle + GB DMG + SNES Hall!)"
+        }
+        .LoadCyberIndustrialV2 => {
+            s.core.playing = false
+            s.core.panic()
+            s.core.set_project(requiem_core.Project.cyber_industrial_boss_v2())
+            s.queue_track_loads()
+            s.core.seek_beat(0.0)
+            s.selected_track = 0u64
+            s.scale_root = 4u8
+            s.scale_kind = .Phrygian
+            s.reset_view_for_project()
+            s.undo_stack.clear()
+            s.redo_stack.clear()
+            s.project_dirty = false
+            s.autosave_dirty = false
+            s.status_msg = "Loaded Cyber Industrial Boss V2 (138 BPM, E Phrygian — BFG Chainsaw + Argent Djent + 4x Ratchet Drums!)"
+        }
         .OpenFileDialog => {
             if requiem_native.open_file_dialog(0) is .Some(path) {
                 s.load_any_path(path)
-                s.project_dirty = false
-                s.autosave_dirty = false
             }
         }
         .LoadPath { path } => {
             s.load_any_path(path)
-            s.project_dirty = false
-            s.autosave_dirty = false
         }
         .RecoverAutosave => {
             if requiem_native.env_appdata() is .Some(ad) {
@@ -6363,7 +6564,7 @@ priv fn DawState.load_dmp_patch_onto_selected(mut s: DawState, path: str) needs 
     }
 }
 
-priv fn DawState.load_any_path(mut s: DawState, path: str) needs { std.sys.Fs, requiem_core.VstHost, requiem_core.NamHost } {
+priv fn DawState.load_any_path(mut s: DawState, path: str) needs { std.sys.Fs, requiem_native.NativeSys, requiem_core.VstHost, requiem_core.NamHost } {
     if path.ends_with(".fst") || path.ends_with(".FST") {
         s.load_harmor_fst_onto_selected(path)
         return
@@ -6383,6 +6584,8 @@ priv fn DawState.load_any_path(mut s: DawState, path: str) needs { std.sys.Fs, r
             s.core.seek_beat(0.0)
             s.selected_track = 0u64
             s.reset_view_for_project()
+            s.undo_stack.clear(); s.redo_stack.clear()
+            s.project_dirty = false; s.autosave_dirty = false
             s.status_msg = "Imported FL Studio project: ${nm}"
         } else {
             s.status_msg = "Failed to parse FLP file"
@@ -6399,9 +6602,28 @@ priv fn DawState.load_any_path(mut s: DawState, path: str) needs { std.sys.Fs, r
             s.selected_track = 0u64
             s.show_guitar_tab = true
             s.reset_view_for_project()
+            s.undo_stack.clear(); s.redo_stack.clear()
+            s.project_dirty = false; s.autosave_dirty = false
             s.status_msg = "Imported Guitar Pro 5 Tab: ${nm} (Tablature view enabled!)"
         } else {
             s.status_msg = "Failed to parse Guitar Pro (.gp5) file"
+        }
+    } else if path.ends_with(".mod") || path.ends_with(".MOD") || path.ends_with(".xm") || path.ends_with(".XM") {
+        let trk_opt: Option<requiem_core.Project> = requiem_core.import_tracker_file(path)
+        if move trk_opt is .Some(proj) {
+            let nm = proj.name.clone()
+            s.core.playing = false
+            s.core.panic()
+            s.core.set_project(move proj)
+            s.queue_track_loads()
+            s.core.seek_beat(0.0)
+            s.selected_track = 0u64
+            s.reset_view_for_project()
+            s.undo_stack.clear(); s.redo_stack.clear()
+            s.project_dirty = false; s.autosave_dirty = false
+            s.status_msg = "Imported Hardware Tracker Module (.MOD/.XM): ${nm}"
+        } else {
+            s.status_msg = "Failed to parse ProTracker (.mod) / FastTracker II (.xm) file"
         }
     } else if path.ends_with(".mid") || path.ends_with(".midi") {
         let mid_opt: Option<requiem_core.Project> = try requiem_core.import_midi_file(path)
@@ -6414,6 +6636,8 @@ priv fn DawState.load_any_path(mut s: DawState, path: str) needs { std.sys.Fs, r
             s.core.seek_beat(0.0)
             s.selected_track = 0u64
             s.reset_view_for_project()
+            s.undo_stack.clear(); s.redo_stack.clear()
+            s.project_dirty = false; s.autosave_dirty = false
             s.status_msg = "Imported MIDI: ${nm}"
         } else {
             s.status_msg = "Failed to import MIDI file"
@@ -6431,6 +6655,8 @@ priv fn DawState.load_any_path(mut s: DawState, path: str) needs { std.sys.Fs, r
                 s.core.seek_beat(0.0)
                 s.selected_track = 0u64
                 s.reset_view_for_project()
+                s.undo_stack.clear(); s.redo_stack.clear()
+                s.project_dirty = false; s.autosave_dirty = false
                 s.status_msg = "Opened project: ${nm}"
             } else {
                 s.status_msg = "Invalid project JSON file"
@@ -6516,7 +6742,10 @@ priv fn DawState.set_synth_param(mut s: DawState, param: SynthParamId, v: f32) {
             .EqHighDb => next.eq_high_db = v * 18.0 - 9.0
             .StereoWidth => next.stereo_width = v * 1.6
             .RetroChipVib => next.retro_chip_sweep = v
+            .PluckPickPos => next.pluck_pick_pos = 0.08 + v * 0.42
         }
         s.core.project.tracks[s.selected_track].instrument = .Synth { params: move next }
+        s.project_dirty = true
+        s.autosave_dirty = true
     }
 }

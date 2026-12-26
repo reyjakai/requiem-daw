@@ -45,10 +45,14 @@ pub extern service NativeSys {
     fn midi_start() -> i32 = "req_midi_start"
     fn midi_stop() = "req_midi_stop"
     fn midi_poll() -> u32 = "req_midi_poll"
+    fn midi_out_open() -> i32 = "req_midi_out_open"
+    fn midi_out_close() = "req_midi_out_close"
+    fn midi_out_send(status: u32, d1: u32, d2: u32) = "req_midi_out_send"
     fn maximize_window() = "req_maximize_window"
     fn is_maximized() -> i32 = "req_is_maximized"
     fn poll_wheel(mut out_vals: [f32]) -> i32 = "req_poll_wheel"
     fn monotonic_ms() -> u64 = "req_monotonic_ms"
+    fn monotonic_us() -> u64 = "req_monotonic_us"
     fn get_env_path(kind: i32, mut out: [u8]) -> i32 = "req_get_env_path"
 }
 
@@ -252,6 +256,7 @@ pub layer LiveVstHost: requiem_core.VstHost needs { NativeSys } {
     fn vst_param_name(handle: i32, idx: i32) -> str { vst_param_name(handle, idx) }
     fn vst_get_param(handle: i32, idx: i32) -> f32 { vst_get_param(handle, idx) }
     fn vst_set_param(handle: i32, idx: i32, value: f32) { vst_set_param(handle, idx, value) }
+    fn midi_out_send(status: u32, data1: u32, data2: u32) { midi_out_send(status, data1, data2) }
 }
 
 pub fn nam_load(path: str) -> i32 needs { NativeSys } {
@@ -320,9 +325,13 @@ pub fn poll_middle_drag() -> Option<(f32, f32, f32, f32)> needs { NativeSys } {
 pub fn midi_start() -> bool needs { NativeSys } { NativeSys.midi_start() != 0 }
 pub fn midi_stop() needs { NativeSys } { NativeSys.midi_stop() }
 pub fn midi_poll() -> u32 needs { NativeSys } { NativeSys.midi_poll() }
+pub fn midi_out_open() -> bool needs { NativeSys } { NativeSys.midi_out_open() != 0 }
+pub fn midi_out_close() needs { NativeSys } { NativeSys.midi_out_close() }
+pub fn midi_out_send(status: u32, d1: u32, d2: u32) needs { NativeSys } { NativeSys.midi_out_send(status, d1, d2) }
 pub fn maximize_window() needs { NativeSys } { NativeSys.maximize_window() }
 pub fn is_maximized() -> bool needs { NativeSys } { NativeSys.is_maximized() != 0 }
 pub fn monotonic_ms() -> u64 needs { NativeSys } { NativeSys.monotonic_ms() }
+pub fn monotonic_us() -> u64 needs { NativeSys } { NativeSys.monotonic_us() }
 
 /// Returns (x, y, v_notches, h_notches, mods_mask, win_w, win_h) on Windows WM_MOUSEWHEEL.
 pub fn poll_wheel() -> Option<(f32, f32, f32, f32, u32, f32, f32)> needs { NativeSys } {

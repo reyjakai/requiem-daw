@@ -1,6 +1,8 @@
-# RequiemDAW `v1.0.0`
+# RequiemDAW `v2.0.0`
 
-An obsidian-and-crimson native digital audio workstation written in the **[Blood](https://github.com/anomalyco/blood)** systems programming language (`v0.0.22`) with a zero-dependency **C23** audio, GPU, and plugin bridge — engineered from the ground up for **video game music (VGM)**, **retro chiptune**, and **modern metal** production.
+An obsidian-and-crimson native digital audio workstation written in the **[Blood](https://github.com/anomalyco/blood)** systems programming language (`v0.0.22`) with a zero-dependency **C23** audio, GPU, MIDI I/O, and plugin bridge — engineered from the ground up for **video game music (VGM)**, **retro chiptune**, and **modern metal** production.
+
+> See [CHANGELOG.md](CHANGELOG.md) for the full `v2.0.0` release notes.
 
 ## Why RequiemDAW?
 
@@ -10,14 +12,22 @@ An obsidian-and-crimson native digital audio workstation written in the **[Blood
 
 ---
 
-## Core Feature Set (`v1.0.0`)
+## Core Feature Set (`v2.0.0`)
+
+### What's New in `v2.0.0`
+- **Physical Modeling Instruments (`dsp/phys_model.blood`)** — 8-voice **Extended Karplus-Strong Electric Guitar & Picked Metal Bass** (fractional delay tuning, comb pick-position filtering, Palm Mute / Dead-Ghost / Pinch Harmonic articulations) and a 12-voice **9-Drawbar Cathedral Pipe & B3 Rock Organ** with a dual-speed stereo **Leslie Rotary Speaker** (`Slow 0.8 Hz` / `Fast 6.2 Hz`).
+- **Studio FX V2 (`dsp/studio_fx_v2.blood`)** — 40-tap **Sparse Velvet-Noise Convolution Hall Reverb** (`Gothic Cathedral`, `Scoring Stage`, `80s Gated Room`, `VGM Cavern`), 2-band LR4 **Harmonic Mastering Exciter**, and an **8-Band ZDF SVF Cyber Vocoder / Formant Talk-Box**, plus **8 One-Click Studio Track FX Chains**.
+- **Hardware Tracker Importers (`core/tracker_import.blood`)** — Zero-dependency pure-Blood binary importers for **Amiga ProTracker `.mod`** (4/6/8-channel M.K./FLT4/6CHN/8CHN) and **FastTracker II `.xm`** (RLE-packed patterns, tempo/BPM commands, multi-track note extraction).
+- **Music Theory, Twin-Guitar Scale Harmonizer & Playable ASCII Guitar Tab Exporter (`core/music_theory.blood`)** — Diatonic scale harmonizer (`+3rd` / `+6th`), **6 VGM/Metal Progression Generators** (`JRPG Boss`, `Castlevania Baroque`, `Melodeath`, `Djent Poly`, `Power Metal`, `Cyber Synthwave`), and playable 6/7/8-string **ASCII Guitar Tablature (`.txt`) export** with articulation markers (`PM`, `x`, `<n>`).
+- **Hardware MIDI Output & Live DSP CPU Telemetry** — Cross-platform C23 **Hardware MIDI Output** (`winmm midiOut` / ALSA RawMIDI) with per-track MIDI channel routing (`Ch 1–16`) and a live microsecond-timed **DSP CPU % meter** in the studio header bar.
+- **3 Flagship V2 Artist Demo Songs (`core/presets_v2.blood`)** — *Castlevania Gothic V2* (148 BPM, E Harmonic Minor — Baroque Organ, SNES Dark Cavern, Dual-Cab Rhythm), *Chrono SNES Overworld V2* (116 BPM, 3/4 Waltz — Aether Harp, NES Triangle, GB DMG Wave & SNES Warm Hall), and *Cyber Industrial Boss V2* (138 BPM, E Phrygian — BFG Chainsaw Bass, Argent Djent, Polivoks Demon & 4× Ratchet Industrial Drums).
 
 ### Synthesizers & Retro Chiptune Engines
 - **`RequiemSynth` — 64-Partial Additive + 4-Op FM + Argent Metal Hyper-Engine**
   - **64-Partial Harmor-Inspired Additive Core** with timbre morph, even/odd harmonic bias, harmonic slope, prism, harmonizer, pluck, unison detune/pan spread, and **WAV spectral resynthesis**.
   - **True Stereo 4-Operator FM Core** (`DX Dual`, `YM2612 4-Op Serial`, `Genesis Dual-Pair`, `OPL3 3-Mod -> Carrier`) with operator self-feedback.
   - **Argent Metal Hyper-Engine** featuring a 150 Hz parallel sub-bass split, hard-sync, ring modulation, pitch-drop envelope, Polivoks/ZDF multi-mode filter, 3-band morphing vowel formant bank, Serge wavefolder, Bode frequency-shifter horror effects, and a dual multi-wave LFO modulation matrix.
-  - **42 Factory Presets** spanning modern metal, Argent industrial, cinematic brass/choir, and retro consoles, plus custom user preset saving.
+  - **46 Factory Presets** spanning modern metal, Argent industrial, physical modeling guitar/bass, cathedral/Leslie organs, cinematic brass/choir, and retro consoles, plus custom user preset saving.
 - **Hardware-Accurate Sega Genesis `.vgm` v1.70 & DefleMask `.dmp` v11**
   - Full **10-voice Sega Genesis export**: 6-channel **YM2612 FM** + **Channel 6 8-bit PCM DAC** (with automatic 11,025 Hz custom WAV-to-DAC drum bank resampling) + **SN76489 PSG** 3-tone melodic overflow & noise channel + **GD3 UTF-16LE** metadata tags.
   - Native **DefleMask `.dmp` v11** FM patch **importer & exporter** for sharing patches directly with hardware trackers.
@@ -93,8 +103,8 @@ blood build requiem_app.main -o requiem.exe
 
 | Directory | Description |
 | :--- | :--- |
-| `core/` | Pure-Blood project model, JSON codec, **Collect All & Save** bundler, `.vgm`/`.dmp`, `.gp5`, `.flp`/`.fst`, `.mid`, `.sfz`, `.prismkit`, and sound pack manifest |
-| `dsp/` | Real-time audio engine, `RequiemSynth`, CryptAmp/CryptBass, Dual-Cab IR convolver, WSOLA stretch, Audio→MIDI, BS.1770-4 LUFS & 4× Sinc True-Peak mastering |
+| `core/` | Pure-Blood project model, JSON codec, **Collect All & Save** bundler, `.mod`/`.xm` tracker importers, `music_theory` harmonizer/tab exporter, `presets_v2`, `.vgm`/`.dmp`, `.gp5`, `.flp`/`.fst`, `.mid`, `.sfz`, `.prismkit`, and sound pack manifest |
+| `dsp/` | Real-time audio engine, `RequiemSynth`, `phys_model` (Karplus Guitar/Bass & Pipe/Leslie Organ), `studio_fx_v2` (Velvet Hall / Exciter / Vocoder), CryptAmp/CryptBass, Dual-Cab IR convolver, WSOLA stretch, Audio→MIDI, BS.1770-4 LUFS & 4× Sinc True-Peak mastering |
 | `native/` | Zero-dependency C23 bridges for Direct3D 12 + DirectWrite UI, `waveOut`/`waveIn` & ALSA audio, MIDI I/O, VST2/VST3 host, and WaveNet/LSTM `.nam` inference |
 | `app/` | Studio UI, Piano Roll, Guitar Tab Strip, Playlist, Mixer Console, FX Rack, and Export/Bundle workflows |
 | `assets/` | Bundled demo projects and retro 16-bit/8-bit `.prismkit` suites |

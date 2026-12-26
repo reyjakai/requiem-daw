@@ -721,6 +721,11 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                         draw_pill(mut v, "pr_ps", "Paste", !s.note_clipboard.is_empty(), c_emerald(), .PasteNotes)
                         draw_pill(mut v, "pr_dup", "Dup", false, c_crimson(), .DuplicatePattern)
                         draw_pill(mut v, "pr_clr", "Clear", false, c_crimson(), .ClearPattern)
+                        draw_pill(mut v, "pr_h3", "+3rd", false, c_emerald(), .HarmonizePattern { degrees: 2 })
+                        draw_pill(mut v, "pr_h6", "+6th", false, c_amber(), .HarmonizePattern { degrees: 5 })
+                        draw_pill(mut v, "pr_pst", s.prog_style.short_label(), false, c_crimson(), .CycleProgressionStyle)
+                        draw_pill(mut v, "pr_pgn", "Gen", true, c_emerald(), .GenerateProgression)
+                        draw_pill(mut v, "pr_tab", "Tab", false, c_amber(), .ExportAsciiTab)
                     }
                     if is_drum_kit {
                         v.row("pr_tl_r", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>

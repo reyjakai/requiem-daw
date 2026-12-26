@@ -1,0 +1,1058 @@
+namespace requiem_core
+
+// ============================================================================
+// RequiemDAW v2.0.0 — 8 One-Click Studio Track FX Chain Presets
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum TrackChainKind {
+    Djent5150
+    DualCabShred
+    DarkglassBass
+    SnesChronoHall
+    SnesCastlevaniaCave
+    MetalDrumBus
+    Vgm8BitCrunch
+    MasteringClean
+}
+
+pub fn TrackChainKind.all() -> Vec<TrackChainKind> {
+    [
+        TrackChainKind.Djent5150,
+        TrackChainKind.DualCabShred,
+        TrackChainKind.DarkglassBass,
+        TrackChainKind.SnesChronoHall,
+        TrackChainKind.SnesCastlevaniaCave,
+        TrackChainKind.MetalDrumBus,
+        TrackChainKind.Vgm8BitCrunch,
+        TrackChainKind.MasteringClean,
+    ]
+}
+
+pub fn TrackChainKind.label(k: TrackChainKind) -> str {
+    match k {
+        .Djent5150 => "5150 Djent Tight"
+        .DualCabShred => "Dual-Cab Stereo Shred"
+        .DarkglassBass => "Darkglass Clank Bass"
+        .SnesChronoHall => "SNES Chrono Warm Hall"
+        .SnesCastlevaniaCave => "SNES Gothic Dark Cavern"
+        .MetalDrumBus => "Metal Drum Smash Bus"
+        .Vgm8BitCrunch => "VGM 8-Bit Arcade Crunch"
+        .MasteringClean => "Mastering Clean Polish"
+    }
+}
+
+pub fn track_chain_fx(k: TrackChainKind) -> TrackFxParams {
+    match k {
+        .Djent5150 => TrackFxParams {
+            amp_enabled: true,
+            amp_boost: true,
+            amp_gain: 0.72,
+            amp_bass: 0.12,
+            amp_mid: 0.08,
+            amp_treble: 0.36,
+            amp_gate: 0.24,
+            amp_cab: true,
+            cab_model: 0u8, // Mesa OS 4x12 V30
+            eq_hpf_hz: 90.0,
+            eq_low_db: -0.5,
+            eq_mid_freq: 1450.0,
+            eq_mid_db: 1.5,
+            eq_high_db: 1.2,
+            eq_lpf_hz: 11500.0,
+            dynamic_mud_tamer: 0.45,
+            double_track: 0.60,
+        }
+        .DualCabShred => TrackFxParams {
+            amp_enabled: true,
+            amp_boost: true,
+            amp_gain: 0.76,
+            amp_bass: 0.18,
+            amp_mid: 0.14,
+            amp_treble: 0.32,
+            amp_gate: 0.16,
+            amp_cab: true,
+            cab_model: 0u8,   // L: Mesa OS 4x12 V30
+            cab_b_model: 2u8, // R: Marshall 1960B Greenback
+            cab_blend: 0.50,
+            cab_phase_ms: 0.35,
+            cab_stereo_split: true,
+            eq_hpf_hz: 85.0,
+            eq_mid_freq: 1800.0,
+            eq_mid_db: 1.8,
+            eq_high_db: 1.4,
+            eq_lpf_hz: 12500.0,
+            delay_mix: 0.18,
+            delay_div: 1u8,
+            delay_feedback: 0.34,
+            reverb_mix: 0.14,
+            reverb_size: 0.74,
+        }
+        .DarkglassBass => TrackFxParams {
+            mono_bass: true,
+            bass_grit_enabled: true,
+            bass_grit_drive: 0.70,
+            bass_grit_blend: 0.56,
+            bass_grit_tone: 0.68,
+            eq_hpf_hz: 32.0,
+            eq_low_db: 3.0,
+            eq_mid_freq: 850.0,
+            eq_mid_db: 1.6,
+            eq_high_db: 1.8,
+            eq_lpf_hz: 11000.0,
+        }
+        .SnesChronoHall => TrackFxParams {
+            stereo_width: 1.14,
+            eq_hpf_hz: 45.0,
+            eq_high_db: -0.8,
+            eq_lpf_hz: 14000.0,
+            snes_echo_enabled: true,
+            snes_brr_amt: 0.34,
+            snes_echo_mix: 0.40,
+            snes_echo_ms: 148.0,
+            snes_echo_fb: 0.55,
+            snes_fir_preset: 0u8, // Warm Hall
+        }
+        .SnesCastlevaniaCave => TrackFxParams {
+            eq_hpf_hz: 60.0,
+            eq_low_db: 1.2,
+            eq_mid_freq: 900.0,
+            eq_mid_db: -1.0,
+            eq_lpf_hz: 12000.0,
+            reverb_mix: 0.16,
+            reverb_size: 0.84,
+            snes_echo_enabled: true,
+            snes_brr_amt: 0.42,
+            snes_echo_mix: 0.46,
+            snes_echo_ms: 184.0,
+            snes_echo_fb: 0.64,
+            snes_fir_preset: 1u8, // Dark Cavern
+        }
+        .MetalDrumBus => TrackFxParams {
+            mono_bass: true,
+            drum_fx_enabled: true,
+            drum_punch: 0.76,
+            drum_smash: 0.56,
+            drum_room: 0.24,
+            eq_hpf_hz: 28.0,
+            eq_low_db: 2.6,
+            eq_mid_freq: 420.0,
+            eq_mid_db: -1.6,
+            eq_high_db: 2.2,
+        }
+        .Vgm8BitCrunch => TrackFxParams {
+            crush_enabled: true,
+            crush_bits: 7.0,
+            crush_downsample: 3.0,
+            crush_mix: 0.62,
+            eq_hpf_hz: 110.0,
+            eq_mid_freq: 2200.0,
+            eq_mid_db: 1.5,
+            eq_lpf_hz: 13500.0,
+            delay_mix: 0.16,
+            delay_div: 0u8,
+            delay_feedback: 0.30,
+        }
+        .MasteringClean => TrackFxParams {
+            mono_bass: true,
+            stereo_width: 1.06,
+            eq_hpf_hz: 28.0,
+            eq_low_db: 0.6,
+            eq_mid_freq: 1000.0,
+            eq_mid_db: -0.3,
+            eq_high_db: 0.9,
+            eq_lpf_hz: 18800.0,
+        }
+    }
+}
+
+// ============================================================================
+// RequiemDAW v2.0.0 — 3 Iconic V2 Artist Demo Projects
+// ============================================================================
+
+/// 148 BPM, 4/4 Gothic Boss Metal showcase:
+/// - `Boss Organ` through SNES S-DSP `Dark Cavern` 8-tap FIR Echo
+/// - `CryptAmp Rhythm` with Palm Mute (`1u8`) & Pinch Harmonic (`3u8`) articulations + Dual-Cab Stereo Split
+/// - `Metal Bass` with CryptBass Darkglass split-band grit
+/// - 18-piece `Metal Drum Kit` with Cathedral Intro, Double-Kick & Blast Beat sections
+/// - Section Markers: `Cathedral Intro`, `Vampire Shred`, `Boss Climax`
+pub fn Project.castlevania_gothic_v2() -> Project {
+    let p = Project {
+        name: "Castlevania Gothic V2 (148 BPM)",
+        bpm: 148.0,
+        time_sig_num: 4u8,
+        time_sig_den: 4u8,
+        loop_enabled: true,
+        loop_start_beat: 0.0,
+        loop_end_beat: 48.0,
+        master_volume: 0.90,
+        master_fx: MasterFxParams {
+            glue_comp: 0.38,
+            low_db: 1.2,
+            high_db: 1.4,
+            stereo_width: 1.14,
+            mono_bass_hz: 120.0,
+            ceiling_db: -0.3,
+            guitar_bus_glue: 0.36,
+            guitar_bus_mud_tamer: 0.35,
+            drum_bus_glue: 0.42,
+            drum_bus_sat: 0.18,
+            synth_bus_glue: 0.24,
+        },
+    }
+
+    p.add_section_marker(0.0, "Cathedral Intro", track_palette(2u64))
+    p.add_section_marker(16.0, "Vampire Shred", track_palette(0u64))
+    p.add_section_marker(32.0, "Boss Climax", track_palette(4u64))
+
+    // Track 1: Boss Organ (E harmonic minor baroque cathedral melody + SNES Dark Cavern FIR Echo!)
+    let org_pid = p.alloc_id()
+    let org_pat = Pattern.new(org_pid, "Gothic Organ Toccata", 48.0)
+    let org_melody: [(u8, f64, f64, f32)] = [
+        // Bars 1-4: Cathedral Intro (E minor -> C -> B7b9 Gothic motif)
+        (64u8, 0.0, 1.5, 0.90), (67u8, 1.5, 0.5, 0.84), (71u8, 2.0, 1.0, 0.92), (76u8, 3.0, 1.0, 0.94),
+        (75u8, 4.0, 1.0, 0.90), (71u8, 5.0, 0.5, 0.85), (72u8, 5.5, 0.5, 0.86), (71u8, 6.0, 2.0, 0.92),
+        (67u8, 8.0, 1.0, 0.88), (72u8, 9.0, 1.0, 0.90), (76u8, 10.0, 1.0, 0.92), (79u8, 11.0, 1.0, 0.95),
+        (78u8, 12.0, 1.0, 0.92), (75u8, 13.0, 1.0, 0.90), (71u8, 14.0, 1.0, 0.88), (63u8, 15.0, 1.0, 0.86),
+        // Bars 5-8: Vampire Shred (fast harmonic minor baroque phrases)
+        (64u8, 16.0, 0.5, 0.92), (67u8, 16.5, 0.5, 0.86), (71u8, 17.0, 0.5, 0.90), (76u8, 17.5, 0.5, 0.94),
+        (79u8, 18.0, 1.0, 0.96), (78u8, 19.0, 0.5, 0.88), (76u8, 19.5, 0.5, 0.90),
+        (72u8, 20.0, 1.0, 0.92), (71u8, 21.0, 0.5, 0.86), (69u8, 21.5, 0.5, 0.86), (67u8, 22.0, 1.0, 0.90), (66u8, 23.0, 1.0, 0.88),
+        (64u8, 24.0, 0.75, 0.92), (66u8, 24.75, 0.25, 0.84), (67u8, 25.0, 0.5, 0.88), (71u8, 25.5, 0.5, 0.92),
+        (72u8, 26.0, 1.0, 0.94), (76u8, 27.0, 1.0, 0.95),
+        (75u8, 28.0, 1.5, 0.96), (71u8, 29.5, 0.5, 0.88), (75u8, 30.0, 1.0, 0.92), (78u8, 31.0, 1.0, 0.96),
+        // Bars 9-12: Boss Climax (soaring upper-octave cathedral theme)
+        (76u8, 32.0, 1.0, 0.96), (79u8, 33.0, 0.5, 0.90), (83u8, 33.5, 1.5, 0.98), (84u8, 35.0, 1.0, 0.95),
+        (83u8, 36.0, 1.0, 0.94), (79u8, 37.0, 1.0, 0.90), (76u8, 38.0, 1.0, 0.92), (75u8, 39.0, 1.0, 0.90),
+        (76u8, 40.0, 0.5, 0.94), (79u8, 40.5, 0.5, 0.90), (84u8, 41.0, 1.0, 0.96), (83u8, 42.0, 1.0, 0.94), (79u8, 43.0, 1.0, 0.92),
+        (78u8, 44.0, 1.0, 0.94), (75u8, 45.0, 1.0, 0.96), (76u8, 46.0, 2.0, 0.98),
+    ]
+    for m in org_melody {
+        org_pat.notes.push(Note {
+            id: p.alloc_id(),
+            pitch: m.0,
+            start_beat: m.1,
+            duration_beats: m.2,
+            velocity: m.3,
+        })
+    }
+    // Deep cathedral pedal bass notes during Intro (bars 1-4)
+    let org_pedals: [(u8, f64)] = [(40u8, 0.0), (47u8, 4.0), (48u8, 8.0), (47u8, 12.0)]
+    for op in org_pedals {
+        org_pat.notes.push(Note {
+            id: p.alloc_id(),
+            pitch: op.0,
+            start_beat: op.1,
+            duration_beats: 3.85,
+            velocity: 0.78,
+        })
+    }
+    p.patterns.push(move org_pat)
+    p.tracks.push(Track {
+        id: p.alloc_id(),
+        name: "Boss Organ",
+        color: track_palette(2u64),
+        instrument: .Synth { params: SynthParams.preset_boss_organ() },
+        volume: 0.74,
+        pan: 0.10,
+        bus: 3u8,
+        send_reverb: 0.24,
+        send_delay: 0.14,
+        fx: track_chain_fx(.SnesCastlevaniaCave),
+        clips: [PlaylistClip { id: p.alloc_id(), pattern_id: org_pid, start_beat: 0.0, length_beats: 48.0 }],
+    })
+
+    // Track 2: CryptAmp Rhythm (Palm Mute `1u8` chugs + Pinch Harmonic `3u8` squeals + Dual-Cab Stereo Split!)
+    let gtr_pid = p.alloc_id()
+    let gtr_pat = Pattern.new(gtr_pid, "CryptAmp Gothic Riff", 48.0)
+    let bar_roots: [u8] = [
+        40u8, 40u8, 48u8, 47u8, // Cathedral Intro (sustained ominous swells)
+        40u8, 40u8, 43u8, 47u8, // Vampire Shred (gallop PM + pinch harmonic squeals)
+        40u8, 48u8, 45u8, 47u8, // Boss Climax (relentless tremolo/gallop + harmonic accents)
+    ]
+    for bar in 0..12u64 {
+        let bb = bar.to_f64() * 4.0
+        let r = bar_roots[bar]
+        if bar < 4u64 {
+            // Cathedral Intro: heavy open power-chord swells + palm-muted pickup into beat 4
+            gtr_pat.notes.push(Note { id: p.alloc_id(), pitch: r, start_beat: bb, duration_beats: 3.0, velocity: 0.90, articulation: 0u8 })
+            gtr_pat.notes.push(Note { id: p.alloc_id(), pitch: r + 7u8, start_beat: bb, duration_beats: 3.0, velocity: 0.84, articulation: 0u8 })
+            gtr_pat.notes.push(Note { id: p.alloc_id(), pitch: r, start_beat: bb + 3.25, duration_beats: 0.22, velocity: 0.88, articulation: 1u8 })
+            gtr_pat.notes.push(Note { id: p.alloc_id(), pitch: r, start_beat: bb + 3.50, duration_beats: 0.22, velocity: 0.90, articulation: 1u8 })
+            gtr_pat.notes.push(Note { id: p.alloc_id(), pitch: r + 3u8, start_beat: bb + 3.75, duration_beats: 0.22, velocity: 0.95, articulation: 3u8 })
+        } else if bar < 8u64 {
+            // Vampire Shred: 16th-note palm-muted gallop with screaming pinch harmonics on beat 3.5!
+            let offs: [f64] = [0.0, 0.5, 0.75, 1.0, 1.5, 1.75, 2.0, 2.5, 2.75, 3.0]
+            for oi in 0..offs.len() {
+                let is_open = oi == 0u64 || oi == 6u64
+                let art: u8 = if is_open { 0u8 } else { 1u8 }
+                gtr_pat.notes.push(Note {
+                    id: p.alloc_id(),
+                    pitch: r,
+                    start_beat: bb + offs[oi],
+                    duration_beats: 0.22,
+                    velocity: if is_open { 0.96 } else { 0.88 },
+                    articulation: art,
+                })
+                if is_open {
+                    gtr_pat.notes.push(Note {
+                        id: p.alloc_id(),
+                        pitch: r + 7u8,
+                        start_beat: bb + offs[oi],
+                        duration_beats: 0.24,
+                        velocity: 0.88,
+                        articulation: 0u8,
+                    })
+                }
+            }
+            // Pinch harmonic accent squeal at end of every Vampire Shred bar!
+            let ph_pitch: u8 = if bar % 2u64 == 0u64 { r + 15u8 } else { r + 19u8 }
+            gtr_pat.notes.push(Note {
+                id: p.alloc_id(),
+                pitch: ph_pitch,
+                start_beat: bb + 3.5,
+                duration_beats: 0.45,
+                velocity: 0.98,
+                articulation: 3u8, // Pinch Harmonic!
+            })
+        } else {
+            // Boss Climax: relentless alternate-picked palm-mute chugs + power chord stabs + pinch harmonic peaks
+            let hits: [f64] = [0.0, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 2.25, 2.5, 2.75, 3.0]
+            for hi in 0..hits.len() {
+                let open_hit = hi == 0u64 || hi == 4u64 || hi == 6u64 || hi == 10u64
+                let art: u8 = if open_hit { 0u8 } else { 1u8 }
+                gtr_pat.notes.push(Note {
+                    id: p.alloc_id(),
+                    pitch: r,
+                    start_beat: bb + hits[hi],
+                    duration_beats: 0.22,
+                    velocity: if open_hit { 0.98 } else { 0.86 },
+                    articulation: art,
+                })
+                if open_hit {
+                    gtr_pat.notes.push(Note {
+                        id: p.alloc_id(),
+                        pitch: r + 7u8,
+                        start_beat: bb + hits[hi],
+                        duration_beats: 0.22,
+                        velocity: 0.90,
+                        articulation: 0u8,
+                    })
+                }
+            }
+            gtr_pat.notes.push(Note {
+                id: p.alloc_id(),
+                pitch: r + 19u8,
+                start_beat: bb + 3.5,
+                duration_beats: 0.45,
+                velocity: 1.0,
+                articulation: 3u8, // Pinch Harmonic!
+            })
+        }
+    }
+    p.patterns.push(move gtr_pat)
+    p.tracks.push(Track {
+        id: p.alloc_id(),
+        name: "CryptAmp Rhythm",
+        color: track_palette(0u64),
+        instrument: .Synth { params: SynthParams.preset_metal_chug() },
+        volume: 0.68,
+        pan: 0.0,
+        bus: 2u8,
+        keyswitch_enabled: true,
+        keyswitch_profile: 0u8,
+        alt_pick_humanize: 0.26,
+        fx: TrackFxParams {
+            amp_enabled: true,
+            amp_boost: true,
+            amp_gain: 0.74,
+            amp_bass: 0.22,
+            amp_mid: -0.14,
+            amp_treble: 0.28,
+            amp_gate: 0.18,
+            amp_cab: true,
+            cab_model: 0u8,   // L: Mesa OS 4x12 V30
+            cab_b_model: 3u8, // R: Engl/Uberkab 4x12
+            cab_blend: 0.50,
+            cab_phase_ms: 0.35,
+            cab_stereo_split: true,
+            eq_hpf_hz: 85.0,
+            eq_low_db: 1.5,
+            eq_mid_freq: 1350.0,
+            eq_mid_db: 1.0,
+            eq_high_db: 0.6,
+            eq_lpf_hz: 12000.0,
+            dynamic_mud_tamer: 0.38,
+        },
+        clips: [PlaylistClip { id: p.alloc_id(), pattern_id: gtr_pid, start_beat: 0.0, length_beats: 48.0 }],
+    })
+
+    // Track 3: Metal Bass with CryptBass Darkglass split-band grit
+    let bass_pid = p.alloc_id()
+    let bass_pat = Pattern.new(bass_pid, "CryptBass Gothic Foundation", 48.0)
+    for bar in 0..12u64 {
+        let bb = bar.to_f64() * 4.0
+        let r = bar_roots[bar] - 12u8
+        if bar < 4u64 {
+            bass_pat.notes.push(Note { id: p.alloc_id(), pitch: r, start_beat: bb, duration_beats: 3.75, velocity: 0.90 })
+        } else {
+            for s in 0..8u64 {
+                let p_note = if s == 7u64 && bar % 2u64 == 1u64 { r + 7u8 } else { r }
+                bass_pat.notes.push(Note {
+                    id: p.alloc_id(),
+                    pitch: p_note,
+                    start_beat: bb + s.to_f64() * 0.5,
+                    duration_beats: 0.42,
+                    velocity: if s % 2u64 == 0u64 { 0.94 } else { 0.84 },
+                })
+            }
+        }
+    }
+    p.patterns.push(move bass_pat)
+    p.tracks.push(Track {
+        id: p.alloc_id(),
+        name: "Metal Bass",
+        color: track_palette(1u64),
+        instrument: .Synth { params: SynthParams.preset_punch_bass() },
+        volume: 0.82,
+        fx: track_chain_fx(.DarkglassBass),
+        clips: [PlaylistClip { id: p.alloc_id(), pattern_id: bass_pid, start_beat: 0.0, length_beats: 48.0 }],
+    })
+
+    // Track 4: 18-Piece Metal Drum Kit (Cathedral Intro -> Double-Kick -> Blast Beat Climax!)
+    let drm_pid = p.alloc_id()
+    let drm_pat = Pattern.new(drm_pid, "Gothic Metal Drum Kit", 48.0)
+    for bar in 0..12u64 {
+        let bb = bar.to_f64() * 4.0
+        if bar < 4u64 {
+            // Cathedral Intro: cinematic half-time war kicks, crash, booming floor toms & fill into bar 5
+            drm_pat.notes.push(Note { id: p.alloc_id(), pitch: 36u8, start_beat: bb, duration_beats: 0.25, velocity: 0.96 })
+            drm_pat.notes.push(Note { id: p.alloc_id(), pitch: 49u8, start_beat: bb, duration_beats: 0.60, velocity: 0.86 })
+            drm_pat.notes.push(Note { id: p.alloc_id(), pitch: 38u8, start_beat: bb + 2.0, duration_beats: 0.25, velocity: 0.96 })
+            if bar == 0u64 {
+                drm_pat.notes.push(Note { id: p.alloc_id(), pitch: 53u8, start_beat: 0.0, duration_beats: 1.0, velocity: 0.92 })
+            }
+            if bar == 3u64 {
+                // Descending metal tom fill into Vampire Shred
+                let fill_toms: [u8] = [45u8, 45u8, 43u8, 43u8, 41u8, 41u8, 38u8, 38u8]
+                for fi in 0..8u64 {
+                    drm_pat.notes.push(Note { id: p.alloc_id(), pitch: fill_toms[fi], start_beat: bb + 2.0 + fi.to_f64() * 0.25, duration_beats: 0.20, velocity: 0.90 })
+                }
+            }
+        } else if bar < 8u64 {
+            // Vampire Shred: relentless 16th-note Double-Kick + backbeat Gunshot Snare + China/Ride!
+            for s in 0..16u64 {
+                drm_pat.notes.push(Note {
+                    id: p.alloc_id(),
+                    pitch: 36u8,
+                    start_beat: bb + s.to_f64() * 0.25,
+                    duration_beats: 0.18,
+                    velocity: if s % 2u64 == 0u64 { 0.96 } else { 0.85 },
+                })
+            }
+            drm_pat.notes.push(Note { id: p.alloc_id(), pitch: 38u8, start_beat: bb + 1.0, duration_beats: 0.25, velocity: 0.98 })
+            drm_pat.notes.push(Note { id: p.alloc_id(), pitch: 38u8, start_beat: bb + 3.0, duration_beats: 0.25, velocity: 1.0 })
+            drm_pat.notes.push(Note { id: p.alloc_id(), pitch: if bar % 2u64 == 0u64 { 49u8 } else { 52u8 }, start_beat: bb, duration_beats: 0.50, velocity: 0.88 })
+            for h in 0..8u64 {
+                drm_pat.notes.push(Note { id: p.alloc_id(), pitch: 51u8, start_beat: bb + h.to_f64() * 0.5, duration_beats: 0.22, velocity: if h % 2u64 == 0u64 { 0.78 } else { 0.60 } })
+            }
+        } else {
+            // Boss Climax: blistering alternating 16th-note Blast Beat + Crash/China accents!
+            for s in 0..16u64 {
+                let sb = bb + s.to_f64() * 0.25
+                drm_pat.notes.push(Note { id: p.alloc_id(), pitch: 36u8, start_beat: sb, duration_beats: 0.16, velocity: 0.94 })
+                if s % 2u64 == 1u64 {
+                    drm_pat.notes.push(Note { id: p.alloc_id(), pitch: 38u8, start_beat: sb, duration_beats: 0.16, velocity: 0.97 })
+                } else {
+                    let cym: u8 = if s == 0u64 { 49u8 } else if s == 8u64 { 52u8 } else { 51u8 }
+                    drm_pat.notes.push(Note { id: p.alloc_id(), pitch: cym, start_beat: sb, duration_beats: 0.20, velocity: if s == 0u64 { 0.90 } else { 0.76 } })
+                }
+            }
+        }
+    }
+    p.patterns.push(move drm_pat)
+    p.tracks.push(Track {
+        id: p.alloc_id(),
+        name: "Metal Drum Kit",
+        color: track_palette(3u64),
+        instrument: .Sampler { params: SamplerParams.drum_kit() },
+        volume: 0.88,
+        bus: 1u8,
+        fx: track_chain_fx(.MetalDrumBus),
+        clips: [PlaylistClip { id: p.alloc_id(), pattern_id: drm_pid, start_beat: 0.0, length_beats: 48.0 }],
+    })
+
+    p
+}
+
+/// 116 BPM, 3/4 Nostalgic 16-Bit SNES JRPG Overworld showcase:
+/// - `Aether Harp` shimmering 3/4 waltz arpeggios
+/// - `Cathedral Elysium` lush symphonic string/choir chords
+/// - `NES 4-Bit Triangle Bass` warm stepped 4-bit waltz bass foundation
+/// - `Game Boy DMG Wave Lead` nostalgic overworld melody with expressive slides
+/// - SNES S-DSP `Warm Hall` 8-tap FIR Echo (`snes_fir_preset: 0u8`) + 4-bit BRR shimmer!
+pub fn Project.chrono_snes_rpg_v2() -> Project {
+    let p = Project {
+        name: "Chrono SNES Overworld V2 (116 BPM)",
+        bpm: 116.0,
+        time_sig_num: 3u8,
+        time_sig_den: 4u8,
+        loop_enabled: true,
+        loop_start_beat: 0.0,
+        loop_end_beat: 36.0,
+        master_volume: 0.90,
+        master_fx: MasterFxParams {
+            glue_comp: 0.24,
+            low_db: 0.8,
+            high_db: 0.9,
+            stereo_width: 1.16,
+            mono_bass_hz: 110.0,
+            ceiling_db: -0.3,
+            synth_bus_glue: 0.22,
+            aux_reverb_size: 0.84,
+        },
+    }
+
+    p.add_section_marker(0.0, "Overworld Dawn", track_palette(5u64))
+    p.add_section_marker(12.0, "Windmill Theme", track_palette(2u64))
+    p.add_section_marker(24.0, "Epoch Horizon", track_palette(4u64))
+
+    // 12-bar 3/4 progression in D Dorian / D minor (Mitsuda nostalgic JRPG harmony):
+    // Dm -> C -> Bb -> A7 | F -> C -> Gm -> A7 | Bb -> C -> Dm -> A7
+    let chord_roots: [u8] = [62u8, 60u8, 58u8, 57u8, 65u8, 60u8, 55u8, 57u8, 58u8, 60u8, 62u8, 57u8]
+    let chord_thirds: [u8] = [65u8, 64u8, 62u8, 61u8, 69u8, 64u8, 58u8, 61u8, 62u8, 64u8, 65u8, 61u8]
+    let chord_fifths: [u8] = [69u8, 67u8, 65u8, 64u8, 72u8, 67u8, 62u8, 64u8, 65u8, 67u8, 69u8, 64u8]
+
+    // Track 1: Aether Harp (crystalline 8th-note 3/4 waltz arpeggios through SNES Warm Hall!)
+    let harp_pid = p.alloc_id()
+    let harp_pat = Pattern.new(harp_pid, "Aether Waltz Harp", 36.0)
+    for bar in 0..12u64 {
+        let bb = bar.to_f64() * 3.0
+        let r = chord_roots[bar]
+        let t = chord_thirds[bar]
+        let f = chord_fifths[bar]
+        let arp_p: [u8] = [r, f, t + 12u8, r + 12u8, f, t + 12u8]
+        for s in 0..6u64 {
+            harp_pat.notes.push(Note {
+                id: p.alloc_id(),
+                pitch: arp_p[s],
+                start_beat: bb + s.to_f64() * 0.5,
+                duration_beats: 0.72,
+                velocity: if s == 0u64 { 0.84 } else { 0.68 },
+            })
+        }
+    }
+    p.patterns.push(move harp_pat)
+    p.tracks.push(Track {
+        id: p.alloc_id(),
+        name: "Aether Harp",
+        color: track_palette(5u64),
+        instrument: .Synth { params: SynthParams.preset_aether_harp() },
+        volume: 0.66,
+        pan: -0.24,
+        bus: 3u8,
+        send_reverb: 0.22,
+        fx: TrackFxParams {
+            stereo_width: 1.16,
+            eq_hpf_hz: 70.0,
+            eq_lpf_hz: 14500.0,
+            snes_echo_enabled: true,
+            snes_brr_amt: 0.34,
+            snes_echo_mix: 0.44,
+            snes_echo_ms: 148.0,
+            snes_echo_fb: 0.58,
+            snes_fir_preset: 0u8, // Warm Hall
+        },
+        clips: [PlaylistClip { id: p.alloc_id(), pattern_id: harp_pid, start_beat: 0.0, length_beats: 36.0 }],
+    })
+
+    // Track 2: Cathedral Elysium (warm 16-bit JRPG symphonic string/choir bed + SNES Warm Hall!)
+    let pad_pid = p.alloc_id()
+    let pad_pat = Pattern.new(pad_pid, "Elysium Overworld Strings", 36.0)
+    for bar in 0..12u64 {
+        let bb = bar.to_f64() * 3.0
+        pad_pat.notes.push(Note { id: p.alloc_id(), pitch: chord_roots[bar], start_beat: bb, duration_beats: 2.90, velocity: 0.72 })
+        pad_pat.notes.push(Note { id: p.alloc_id(), pitch: chord_thirds[bar], start_beat: bb, duration_beats: 2.90, velocity: 0.66 })
+        pad_pat.notes.push(Note { id: p.alloc_id(), pitch: chord_fifths[bar], start_beat: bb, duration_beats: 2.90, velocity: 0.68 })
+    }
+    p.patterns.push(move pad_pat)
+    p.tracks.push(Track {
+        id: p.alloc_id(),
+        name: "Cathedral Elysium",
+        color: track_palette(2u64),
+        instrument: .Synth { params: SynthParams.preset_cathedral_elysium() },
+        volume: 0.56,
+        pan: 0.16,
+        bus: 3u8,
+        send_reverb: 0.26,
+        fx: track_chain_fx(.SnesChronoHall),
+        clips: [PlaylistClip { id: p.alloc_id(), pattern_id: pad_pid, start_beat: 0.0, length_beats: 36.0 }],
+    })
+
+    // Track 3: NES 4-Bit Triangle Bass (warm retro waltz bassline)
+    let tri_pid = p.alloc_id()
+    let tri_pat = Pattern.new(tri_pid, "Triangle Waltz Bass", 36.0)
+    for bar in 0..12u64 {
+        let bb = bar.to_f64() * 3.0
+        let root_b = chord_roots[bar] - 24u8
+        let fifth_b = chord_fifths[bar] - 24u8
+        tri_pat.notes.push(Note { id: p.alloc_id(), pitch: root_b, start_beat: bb, duration_beats: 1.85, velocity: 0.90 })
+        tri_pat.notes.push(Note { id: p.alloc_id(), pitch: fifth_b, start_beat: bb + 2.0, duration_beats: 0.90, velocity: 0.78 })
+    }
+    p.patterns.push(move tri_pat)
+    p.tracks.push(Track {
+        id: p.alloc_id(),
+        name: "NES 4-Bit Triangle Bass",
+        color: track_palette(1u64),
+        instrument: .Synth { params: SynthParams.preset_nes_triangle_bass() },
+        volume: 0.78,
+        pan: 0.0,
+        bus: 3u8,
+        fx: TrackFxParams {
+            mono_bass: true,
+            eq_hpf_hz: 30.0,
+            eq_low_db: 2.2,
+            eq_lpf_hz: 6500.0,
+        },
+        clips: [PlaylistClip { id: p.alloc_id(), pattern_id: tri_pid, start_beat: 0.0, length_beats: 36.0 }],
+    })
+
+    // Track 4: Game Boy DMG Wave Lead (soaring nostalgic JRPG melody + SNES Warm Hall BRR shimmer!)
+    let lead_pid = p.alloc_id()
+    let lead_pat = Pattern.new(lead_pid, "Overworld Wave Melody", 36.0)
+    let melody: [(u8, f64, f64, bool)] = [
+        // Bars 1-4: Overworld Dawn (gentle lyrical intro)
+        (74u8, 0.0, 1.5, false), (76u8, 1.5, 0.5, false), (77u8, 2.0, 1.0, false),
+        (76u8, 3.0, 1.5, false), (72u8, 4.5, 0.5, false), (74u8, 5.0, 1.0, false),
+        (70u8, 6.0, 2.0, false), (72u8, 8.0, 1.0, true),
+        (69u8, 9.0, 2.5, false),
+        // Bars 5-8: Windmill Theme (soaring uplifting chorus)
+        (77u8, 12.0, 1.5, false), (79u8, 13.5, 0.5, false), (81u8, 14.0, 1.0, false),
+        (79u8, 15.0, 1.5, false), (76u8, 16.5, 0.5, false), (79u8, 17.0, 1.0, false),
+        (74u8, 18.0, 1.0, false), (77u8, 19.0, 1.0, false), (79u8, 20.0, 1.0, true),
+        (81u8, 21.0, 2.5, false),
+        // Bars 9-12: Epoch Horizon (bittersweet climax & resolution)
+        (82u8, 24.0, 1.5, false), (81u8, 25.5, 0.5, false), (77u8, 26.0, 1.0, false),
+        (79u8, 27.0, 1.5, false), (76u8, 28.5, 0.5, false), (72u8, 29.0, 1.0, false),
+        (74u8, 30.0, 2.0, false), (76u8, 32.0, 1.0, true),
+        (77u8, 33.0, 1.5, false), (76u8, 34.5, 1.25, false),
+    ]
+    for m in melody {
+        lead_pat.notes.push(Note {
+            id: p.alloc_id(),
+            pitch: m.0,
+            start_beat: m.1,
+            duration_beats: m.2,
+            velocity: 0.86,
+            slide: m.3,
+        })
+    }
+    p.patterns.push(move lead_pat)
+    p.tracks.push(Track {
+        id: p.alloc_id(),
+        name: "Game Boy DMG Wave Lead",
+        color: track_palette(4u64),
+        instrument: .Synth { params: SynthParams.preset_gb_dmg_wave() },
+        volume: 0.64,
+        pan: 0.08,
+        bus: 3u8,
+        send_delay: 0.14,
+        fx: TrackFxParams {
+            eq_hpf_hz: 120.0,
+            eq_high_db: -0.6,
+            eq_lpf_hz: 13000.0,
+            snes_echo_enabled: true,
+            snes_brr_amt: 0.42,
+            snes_echo_mix: 0.42,
+            snes_echo_ms: 138.0,
+            snes_echo_fb: 0.54,
+            snes_fir_preset: 0u8, // Warm Hall
+        },
+        clips: [PlaylistClip { id: p.alloc_id(), pattern_id: lead_pid, start_beat: 0.0, length_beats: 36.0 }],
+    })
+
+    p
+}
+
+/// 138 BPM, 4/4 Mick Gordon Argent Industrial showcase:
+/// - `BFG Chainsaw Bass` with `AutomationLane` LFO filter wobble
+/// - `Argent Djent` with Palm Mute chugs + `Note.ratchet: 4u8` stutter fills
+/// - `Polivoks Demon` with `AutomationLane` LFO filter wobble + glitch ratchets
+/// - `Industrial Drum Kit` with `Note.ratchet: 4u8` stutter fills & `Note.probability: 0.75` glitch hi-hats
+pub fn Project.cyber_industrial_boss_v2() -> Project {
+    let p = Project {
+        name: "Cyber Industrial Boss V2 (138 BPM)",
+        bpm: 138.0,
+        time_sig_num: 4u8,
+        time_sig_den: 4u8,
+        loop_enabled: true,
+        loop_start_beat: 0.0,
+        loop_end_beat: 32.0,
+        master_volume: 0.90,
+        master_fx: MasterFxParams {
+            glue_comp: 0.46,
+            low_db: 1.6,
+            high_db: 1.5,
+            stereo_width: 1.18,
+            mono_bass_hz: 120.0,
+            ceiling_db: -0.3,
+            dyn_low_tame: 0.25,
+            dyn_mid_tame: 0.20,
+            drum_bus_glue: 0.46,
+            drum_bus_sat: 0.26,
+            guitar_bus_glue: 0.40,
+            guitar_bus_mud_tamer: 0.42,
+        },
+    }
+
+    p.add_section_marker(0.0, "Hellgate Boot", track_palette(0u64))
+    p.add_section_marker(16.0, "BFG Overdrive", track_palette(4u64))
+
+    // Drop-E / F Phrygian industrial bass/djent roots
+    let roots: [u8] = [28u8, 28u8, 29u8, 28u8, 28u8, 31u8, 29u8, 34u8]
+
+    // Track 1: BFG Chainsaw Bass (crushing sub-split HM-2 bass + AutomationLane LFO filter wobble!)
+    let bfg_pid = p.alloc_id()
+    let bfg_pat = Pattern.new(bfg_pid, "BFG Chainsaw Riff", 32.0)
+    let bfg_hits: [(f64, f64)] = [(0.0, 0.72), (0.75, 0.45), (1.5, 0.45), (2.0, 0.72), (3.0, 0.45), (3.5, 0.45)]
+    for bar in 0..8u64 {
+        let bb = bar.to_f64() * 4.0
+        let r = roots[bar]
+        for hi in 0..bfg_hits.len() {
+            let note_p = if hi == 5u64 && bar % 2u64 == 1u64 { r + 1u8 } else { r }
+            let rat: u8 = if hi == 5u64 && (bar == 3u64 || bar == 7u64) { 4u8 } else { 1u8 }
+            bfg_pat.notes.push(Note {
+                id: p.alloc_id(),
+                pitch: note_p,
+                start_beat: bb + bfg_hits[hi].0,
+                duration_beats: bfg_hits[hi].1,
+                velocity: if hi == 0u64 || hi == 3u64 { 0.98 } else { 0.90 },
+                ratchet: rat,
+            })
+        }
+    }
+    p.patterns.push(move bfg_pat)
+    let bfg_auto = AutomationLane {
+        enabled: true,
+        target: .FilterCutoff,
+        points: [
+            AutoPoint { beat: 0.0, value: 0.46, curve: 0.2 },
+            AutoPoint { beat: 12.0, value: 0.68, curve: 0.3 },
+            AutoPoint { beat: 16.0, value: 0.82, curve: -0.1 },
+            AutoPoint { beat: 28.0, value: 0.92, curve: 0.0 },
+            AutoPoint { beat: 32.0, value: 0.50, curve: 0.0 },
+        ],
+        lfo_rate: 2.0,  // 1/8-note Argent filter wobble!
+        lfo_depth: 0.52,
+        lfo_shape: 2u8, // Saw wobble
+    }
+    p.tracks.push(Track {
+        id: p.alloc_id(),
+        name: "BFG Chainsaw Bass",
+        color: track_palette(0u64),
+        instrument: .Synth { params: SynthParams.preset_bfg_chainsaw() },
+        volume: 0.78,
+        pan: 0.0,
+        bus: 2u8,
+        fx: track_chain_fx(.DarkglassBass),
+        auto_lane: move bfg_auto,
+        show_auto_in_playlist: true,
+        clips: [PlaylistClip { id: p.alloc_id(), pattern_id: bfg_pid, start_beat: 0.0, length_beats: 32.0 }],
+    })
+
+    // Track 2: Argent Djent (low 9-string syncopated chugs + 4x stutter ratchet fills!)
+    let dj_pid = p.alloc_id()
+    let dj_pat = Pattern.new(dj_pid, "Argent 9-String Chugs", 32.0)
+    let chug_offs: [f64] = [0.0, 0.25, 0.75, 1.5, 2.0, 2.25, 2.75, 3.0]
+    for bar in 0..8u64 {
+        let bb = bar.to_f64() * 4.0
+        let r = roots[bar] + 12u8
+        for ci in 0..chug_offs.len() {
+            let is_accent = ci == 0u64 || ci == 3u64 || ci == 4u64
+            let p_c = if ci == 3u64 { r + 1u8 } else { r }
+            dj_pat.notes.push(Note {
+                id: p.alloc_id(),
+                pitch: p_c,
+                start_beat: bb + chug_offs[ci],
+                duration_beats: 0.22,
+                velocity: if is_accent { 0.98 } else { 0.86 },
+                articulation: if is_accent { 0u8 } else { 1u8 },
+            })
+            if is_accent {
+                dj_pat.notes.push(Note {
+                    id: p.alloc_id(),
+                    pitch: p_c + 7u8,
+                    start_beat: bb + chug_offs[ci],
+                    duration_beats: 0.22,
+                    velocity: 0.88,
+                })
+            }
+        }
+        // Signature cyber-industrial 4x stutter fill on beat 3.5!
+        dj_pat.notes.push(Note {
+            id: p.alloc_id(),
+            pitch: r + 1u8,
+            start_beat: bb + 3.5,
+            duration_beats: 0.45,
+            velocity: 0.96,
+            articulation: if bar >= 4u64 { 3u8 } else { 1u8 },
+            ratchet: 4u8,
+        })
+    }
+    p.patterns.push(move dj_pat)
+    p.tracks.push(Track {
+        id: p.alloc_id(),
+        name: "Argent Djent",
+        color: track_palette(4u64),
+        instrument: .Synth { params: SynthParams.preset_argent_djent() },
+        volume: 0.68,
+        pan: 0.0,
+        bus: 2u8,
+        keyswitch_enabled: true,
+        alt_pick_humanize: 0.22,
+        fx: track_chain_fx(.Djent5150),
+        clips: [PlaylistClip { id: p.alloc_id(), pattern_id: dj_pid, start_beat: 0.0, length_beats: 32.0 }],
+    })
+
+    // Track 3: Polivoks Demon (screaming Soviet synth lead + LFO filter wobble automation!)
+    let pv_pid = p.alloc_id()
+    let pv_pat = Pattern.new(pv_pid, "Polivoks Demon Screams", 32.0)
+    let pv_notes: [(u8, f64, f64, u8)] = [
+        (52u8, 0.0, 2.0, 1u8), (53u8, 2.0, 1.5, 1u8), (58u8, 3.5, 0.5, 4u8),
+        (52u8, 8.0, 1.5, 1u8), (55u8, 9.5, 1.5, 1u8), (53u8, 11.0, 1.0, 1u8), (52u8, 12.0, 3.0, 1u8), (58u8, 15.0, 1.0, 4u8),
+        (64u8, 16.0, 1.5, 1u8), (65u8, 17.5, 1.5, 1u8), (64u8, 19.0, 1.0, 4u8),
+        (58u8, 20.0, 2.0, 1u8), (57u8, 22.0, 1.5, 1u8), (53u8, 23.5, 0.5, 4u8),
+        (64u8, 24.0, 2.0, 1u8), (67u8, 26.0, 1.5, 1u8), (65u8, 27.5, 0.5, 1u8),
+        (64u8, 28.0, 2.5, 1u8), (70u8, 30.5, 1.5, 4u8),
+    ]
+    for pn in pv_notes {
+        pv_pat.notes.push(Note {
+            id: p.alloc_id(),
+            pitch: pn.0,
+            start_beat: pn.1,
+            duration_beats: pn.2,
+            velocity: 0.90,
+            ratchet: pn.3,
+        })
+    }
+    p.patterns.push(move pv_pat)
+    let pv_auto = AutomationLane {
+        enabled: true,
+        target: .FilterCutoff,
+        points: [
+            AutoPoint { beat: 0.0, value: 0.42 },
+            AutoPoint { beat: 16.0, value: 0.78 },
+            AutoPoint { beat: 32.0, value: 0.64 },
+        ],
+        lfo_rate: 4.0,  // 1/16-note cyber filter wobble!
+        lfo_depth: 0.62,
+        lfo_shape: 0u8, // Sine
+    }
+    p.tracks.push(Track {
+        id: p.alloc_id(),
+        name: "Polivoks Demon",
+        color: track_palette(2u64),
+        instrument: .Synth { params: SynthParams.preset_polivoks_demon() },
+        volume: 0.62,
+        pan: 0.18,
+        bus: 3u8,
+        send_delay: 0.18,
+        fx: TrackFxParams {
+            crush_enabled: true,
+            crush_bits: 8.5,
+            crush_downsample: 2.0,
+            crush_mix: 0.30,
+            eq_hpf_hz: 160.0,
+            eq_mid_freq: 1600.0,
+            eq_mid_db: 2.0,
+            delay_mix: 0.16,
+            delay_div: 1u8,
+            delay_feedback: 0.36,
+        },
+        auto_lane: move pv_auto,
+        show_auto_in_playlist: true,
+        clips: [PlaylistClip { id: p.alloc_id(), pattern_id: pv_pid, start_beat: 0.0, length_beats: 32.0 }],
+    })
+
+    // Track 4: Industrial Drum Kit (stomping kicks + `ratchet: 4u8` stutter fills + `probability: 0.75` glitch hi-hats!)
+    let drm_pid = p.alloc_id()
+    let drm_pat = Pattern.new(drm_pid, "Argent Industrial Drums", 32.0)
+    for bar in 0..8u64 {
+        let bb = bar.to_f64() * 4.0
+        // Stomping industrial kick pattern
+        let kicks: [f64] = [0.0, 0.75, 1.5, 2.0, 3.0]
+        for ko in kicks {
+            drm_pat.notes.push(Note { id: p.alloc_id(), pitch: 36u8, start_beat: bb + ko, duration_beats: 0.22, velocity: 0.98 })
+        }
+        // Massive industrial snare on 1 and 3 (or half-time slam on bar 0 & 4 with Boss Boom)
+        drm_pat.notes.push(Note { id: p.alloc_id(), pitch: 38u8, start_beat: bb + 1.0, duration_beats: 0.25, velocity: 0.98 })
+        drm_pat.notes.push(Note { id: p.alloc_id(), pitch: 38u8, start_beat: bb + 3.0, duration_beats: 0.25, velocity: 1.0 })
+        if bar == 0u64 || bar == 4u64 {
+            drm_pat.notes.push(Note { id: p.alloc_id(), pitch: 53u8, start_beat: bb, duration_beats: 1.0, velocity: 0.94 })
+            drm_pat.notes.push(Note { id: p.alloc_id(), pitch: 52u8, start_beat: bb, duration_beats: 0.50, velocity: 0.88 })
+        }
+        // Stutter snare ratchet fill (`ratchet: 4u8`) at end of every 2nd bar!
+        if bar % 2u64 == 1u64 {
+            drm_pat.notes.push(Note {
+                id: p.alloc_id(),
+                pitch: 40u8, // Tight Electro Snare stutter roll
+                start_beat: bb + 3.5,
+                duration_beats: 0.48,
+                velocity: 0.92,
+                ratchet: 4u8,
+            })
+        }
+        // Industrial glitch hi-hats with `probability: 0.75`!
+        for s in 0..16u64 {
+            let hat_p: u8 = if s % 4u64 == 2u64 { 46u8 } else if s % 2u64 == 1u64 { 48u8 } else { 42u8 }
+            let prob: f32 = if s % 2u64 == 1u64 { 0.75 } else { 1.0 }
+            let rat: u8 = if s == 14u64 && bar >= 4u64 { 4u8 } else { 1u8 }
+            drm_pat.notes.push(Note {
+                id: p.alloc_id(),
+                pitch: hat_p,
+                start_beat: bb + s.to_f64() * 0.25,
+                duration_beats: 0.16,
+                velocity: if s % 4u64 == 0u64 { 0.80 } else { 0.64 },
+                probability: prob,
+                ratchet: rat,
+            })
+        }
+    }
+    p.patterns.push(move drm_pat)
+    p.tracks.push(Track {
+        id: p.alloc_id(),
+        name: "Industrial Drum Kit",
+        color: track_palette(3u64),
+        instrument: .Sampler { params: SamplerParams.drum_kit() },
+        volume: 0.88,
+        bus: 1u8,
+        fx: track_chain_fx(.MetalDrumBus),
+        clips: [PlaylistClip { id: p.alloc_id(), pattern_id: drm_pid, start_beat: 0.0, length_beats: 32.0 }],
+    })
+
+    p
+}
+
+// ============================================================================
+// Self-Contained Unit Tests
+// ============================================================================
+
+test "presets_v2 castlevania chrono cyber demo projects and json roundtrip" {
+    // 1. Castlevania Gothic V2
+    let cv = Project.castlevania_gothic_v2()
+    assert(cv.bpm == 148.0)
+    assert(cv.time_sig_num == 4u8 && cv.time_sig_den == 4u8)
+    assert(cv.tracks.len() == 4u64)
+    assert(cv.patterns.len() == 4u64)
+    assert(cv.section_markers.len() == 3u64)
+    assert(cv.section_markers[0u64].label == "Cathedral Intro")
+    assert(cv.section_markers[1u64].label == "Vampire Shred")
+    assert(cv.section_markers[2u64].label == "Boss Climax")
+    assert(cv.tracks[0u64].fx.snes_echo_enabled && cv.tracks[0u64].fx.snes_fir_preset == 1u8)
+    assert(cv.tracks[1u64].fx.amp_enabled && cv.tracks[1u64].fx.cab_stereo_split && cv.tracks[1u64].fx.cab_b_model > 0u8)
+    assert(cv.tracks[2u64].fx.bass_grit_enabled)
+    assert(cv.tracks[3u64].fx.drum_fx_enabled)
+    let has_pm = false
+    let has_ph = false
+    for n in cv.patterns[1u64].notes {
+        if n.articulation == 1u8 { has_pm = true }
+        if n.articulation == 3u8 { has_ph = true }
+    }
+    assert(has_pm && has_ph)
+
+    // 2. Chrono SNES RPG V2
+    let ch = Project.chrono_snes_rpg_v2()
+    assert(ch.bpm == 116.0)
+    assert(ch.time_sig_num == 3u8 && ch.time_sig_den == 4u8)
+    assert(ch.tracks.len() == 4u64)
+    assert(ch.patterns.len() == 4u64)
+    assert(ch.tracks[0u64].fx.snes_echo_enabled && ch.tracks[0u64].fx.snes_fir_preset == 0u8 && ch.tracks[0u64].fx.snes_brr_amt > 0.25)
+    assert(ch.tracks[1u64].fx.snes_echo_enabled && ch.tracks[1u64].fx.snes_fir_preset == 0u8)
+    assert(ch.tracks[3u64].fx.snes_echo_enabled && ch.tracks[3u64].fx.snes_brr_amt > 0.30)
+
+    // 3. Cyber Industrial Boss V2
+    let cy = Project.cyber_industrial_boss_v2()
+    assert(cy.bpm == 138.0)
+    assert(cy.time_sig_num == 4u8 && cy.time_sig_den == 4u8)
+    assert(cy.tracks.len() == 4u64)
+    assert(cy.patterns.len() == 4u64)
+    assert(cy.tracks[0u64].auto_lane.enabled && cy.tracks[0u64].auto_lane.lfo_rate > 1.0 && cy.tracks[0u64].auto_lane.lfo_depth > 0.4)
+    assert(cy.tracks[0u64].auto_lane.eval(8.25) is .Some(_))
+    assert(cy.tracks[2u64].auto_lane.enabled && cy.tracks[2u64].auto_lane.lfo_rate > 2.0)
+    let has_ratchet4 = false
+    let has_prob75 = false
+    for pat in cy.patterns {
+        for n in pat.notes {
+            if n.ratchet == 4u8 { has_ratchet4 = true }
+            if std.f32.abs(n.probability - 0.75) < 0.01 { has_prob75 = true }
+        }
+    }
+    assert(has_ratchet4 && has_prob75)
+
+    // Validate every track has clips pointing to valid non-empty patterns & clean JSON round-trip for all 3 projects!
+    let demos: Vec<Project> = [move cv, move ch, move cy]
+    for demo in demos {
+        for tr in demo.tracks {
+            assert(!tr.clips.is_empty())
+            for cl in tr.clips {
+                let pix = demo.pattern_index(cl.pattern_id)
+                assert(pix is .Some(_))
+                if pix is .Some(i) {
+                    assert(!demo.patterns[i].notes.is_empty())
+                }
+            }
+        }
+        let encoded = encode_project_json(demo)
+        let decoded = decode_project_json(encoded) catch { _ => Project.new_empty() }
+        assert(decoded.name == demo.name)
+        assert(std.f64.abs(decoded.bpm - demo.bpm) < 0.001)
+        assert(decoded.time_sig_num == demo.time_sig_num && decoded.time_sig_den == demo.time_sig_den)
+        assert(decoded.tracks.len() == demo.tracks.len())
+        assert(decoded.patterns.len() == demo.patterns.len())
+        assert(decoded.section_markers.len() == demo.section_markers.len())
+        for pi in 0..demo.patterns.len() {
+            assert(decoded.patterns[pi].notes.len() == demo.patterns[pi].notes.len())
+        }
+    }
+}
+
+test "presets_v2 all 8 track fx chain presets are valid and active" {
+    let all = TrackChainKind.all()
+    assert(all.len() == 8u64)
+
+    for k in all {
+        let lbl = k.label()
+        assert(!lbl.is_empty())
+        let fx = track_chain_fx(k)
+        assert(TrackFxParams.any_active(fx))
+        assert(fx.eq_hpf_hz >= 20.0 && fx.eq_hpf_hz <= 400.0)
+        assert(fx.eq_lpf_hz >= 2000.0 && fx.eq_lpf_hz <= 20000.0)
+        assert(fx.cab_blend >= 0.0 && fx.cab_blend <= 1.0)
+        assert(fx.snes_echo_fb >= 0.0 && fx.snes_echo_fb <= 0.88)
+        assert(fx.stereo_width >= 0.0 && fx.stereo_width <= 2.0)
+    }
+
+    let dj = track_chain_fx(.Djent5150)
+    assert(dj.amp_enabled && dj.amp_cab && dj.dynamic_mud_tamer > 0.3)
+
+    let dc = track_chain_fx(.DualCabShred)
+    assert(dc.amp_enabled && dc.cab_stereo_split && dc.cab_b_model == 2u8)
+
+    let dg = track_chain_fx(.DarkglassBass)
+    assert(dg.bass_grit_enabled && dg.mono_bass)
+
+    let sc = track_chain_fx(.SnesChronoHall)
+    assert(sc.snes_echo_enabled && sc.snes_fir_preset == 0u8)
+
+    let sv = track_chain_fx(.SnesCastlevaniaCave)
+    assert(sv.snes_echo_enabled && sv.snes_fir_preset == 1u8)
+
+    let md = track_chain_fx(.MetalDrumBus)
+    assert(md.drum_fx_enabled && md.drum_punch > 0.5)
+
+    let cr = track_chain_fx(.Vgm8BitCrunch)
+    assert(cr.crush_enabled && cr.crush_bits <= 8.0)
+
+    let mc = track_chain_fx(.MasteringClean)
+    assert(!mc.amp_enabled && !mc.crush_enabled && mc.mono_bass && mc.eq_hpf_hz > 22.0)
+}

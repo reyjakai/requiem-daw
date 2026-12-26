@@ -1,0 +1,1264 @@
+namespace requiem_core
+
+// Pure-Blood Retro Hardware Tracker Binary Importers:
+// - Amiga ProTracker `.mod` (31-sample `M.K.`, `M!K!`, `FLT4`, `6CHN`, `8CHN`, `OCTA`)
+// - FastTracker II Extended Module `.xm` (v1.04 compressed `0x80` bitmask rows, key-off `97`, volume column)
+
+// ============================================================================
+// Shared Safe Binary Helpers & Tracker Musical Utilities
+// ============================================================================
+
+priv fn trk_u16_le(data: [u8], pos: u64) -> Option<u16> {
+    if pos > data.len() || data.len() - pos < 2u64 { return .None }
+    let lo = data[pos].to_u16()
+    let hi = data[pos + 1u64].to_u16()
+    .Some(lo | (hi << 8u16))
+}
+
+priv fn trk_u32_le(data: [u8], pos: u64) -> Option<u32> {
+    if pos > data.len() || data.len() - pos < 4u64 { return .None }
+    let b0 = data[pos].to_u32()
+    let b1 = data[pos + 1u64].to_u32()
+    let b2 = data[pos + 2u64].to_u32()
+    let b3 = data[pos + 3u64].to_u32()
+    .Some(b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32))
+}
+
+priv fn trk_read_ascii(data: [u8], start: u64, len: u64) -> str {
+    if start >= data.len() { return "" }
+    let avail = std.num.min(len, data.len() - start)
+    let out: Vec<u8> = Vec.with_capacity(avail)
+    for i in 0..avail {
+        let ch = data[start + i]
+        if ch == 0u8 { break }
+        if ch >= 32u8 && ch < 127u8 { out.push(ch) }
+    }
+    let raw = std.text.from_utf8_slice(out.view_of()) catch { _ => "" }
+    raw.trim()
+}
+
+priv fn trk_match_ascii(data: [u8], start: u64, expected: str) -> bool {
+    let n = expected.len()
+    if start > data.len() || data.len() - start < n { return false }
+    for i in 0..n {
+        if data[start + i] != expected.byte(i) { return false }
+    }
+    true
+}
+
+/// Convert 12-bit Amiga ProTracker period (e.g. `113..856`, where `428` = ProTracker C-2 = MIDI C4 `60`)
+/// to exact MIDI pitch using the NTSC Paula clock (`7159090.5 Hz`), clamped to `24..108`.
+/// Formula: `round(69 + 12 * log2(7159090.5 / (2 * period * 32 * 440)))` (32-sample single-cycle reference).
+priv fn amiga_period_to_midi(period: u16) -> u8 {
+    if period == 0u16 { return 60u8 }
+    let freq_hz = 7159090.5 / (64.0 * period.to_f64())
+    let midi_f = 69.0 + 12.0 * std.f64.log2(freq_hz / 440.0)
+    let rounded = std.f64.round(midi_f).to_i32()
+    std.num.clamp(rounded, 24, 108).to_u8()
+}
+
+/// Map tracker volume (`0..64`) cleanly to RequiemDAW note velocity (`0.10..1.0`).
+priv fn tracker_vol_to_vel(vol: u8) -> f32 {
+    let clamped = std.num.min(vol, 64u8)
+    std.f32.clamp(0.10 + (clamped.to_f32() / 64.0) * 0.90, 0.10, 1.0)
+}
+
+/// Detect whether a tracker sample/instrument name describes a drum or percussion hit.
+priv fn is_drum_sample_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    let s = name.lower()
+    s.contains("kick")
+        || s.contains("bassdrum")
+        || s.contains("snare")
+        || s.contains("snr")
+        || s.contains("hat")
+        || s.contains("hihat")
+        || s.contains("clap")
+        || s.contains("tom")
+        || s.contains("cym")
+        || s.contains("crash")
+        || s.contains("ride")
+        || s.contains("perc")
+        || s.contains("drum")
+        || s.contains("rim")
+        || s == "bd"
+        || s == "sd"
+        || s == "hh"
+}
+
+/// Map a detected drum sample name to its corresponding GM Drum Kit pitch (`36..53`) for `SamplerParams.drum_kit()`.
+priv fn drum_pitch_for_sample_name(name: str) -> u8 {
+    let s = name.lower()
+    if s.contains("kick") || s.contains("bassdrum") || s == "bd" { return 36u8 }
+    if s.contains("clap") { return 39u8 }
+    if s.contains("snare") || s.contains("snr") || s == "sd" { return 38u8 }
+    if s.contains("open") && s.contains("hat") { return 46u8 }
+    if s.contains("hat") || s.contains("hihat") || s == "hh" { return 42u8 }
+    if s.contains("floor") && s.contains("tom") { return 41u8 }
+    if s.contains("tom") { return 43u8 }
+    if s.contains("ride") { return 51u8 }
+    if s.contains("cym") || s.contains("crash") { return 49u8 }
+    38u8
+}
+
+/// Decode BCD parameter for ProTracker/XM `Dxx` pattern break (`(hi * 10 + lo)`).
+priv fn decode_bcd_row(param: u8, max_rows: u64) -> u64 {
+    let hi = ((param >> 4u8) & 0x0Fu8).to_u64()
+    let lo = (param & 0x0Fu8).to_u64()
+    let row = hi * 10u64 + lo
+    if max_rows == 0u64 { 0u64 } else { std.num.min(row, max_rows - 1u64) }
+}
+
+priv struct TrackerClipDraft {
+    order_pat_idx: u64
+    start_row: u64
+    start_beat: f64
+    length_beats: f64
+    notes: Vec<Note>
+}
+
+priv struct TrackerChannelState {
+    clips: Vec<TrackerClipDraft>
+    total_notes: u64 = 0u64
+    drum_notes: u64 = 0u64
+    pitch_sum: f64 = 0.0
+    uses_arp: bool = false
+    arp_x: u8 = 3u8
+    arp_y: u8 = 7u8
+    dominant_name: str = ""
+}
+
+priv fn finalize_tracker_project(
+    move project: Project,
+    ch_states: Vec<TrackerChannelState>,
+    total_beats: f64,
+    is_xm: bool,
+) -> Option<Project> {
+    let track_idx: u64 = 0u64
+    for ch in 0..ch_states.len() {
+        let cs = ch_states[ch]
+        if cs.total_notes == 0u64 || cs.clips.is_empty() { continue }
+
+        let is_drum = cs.drum_notes * 2u64 >= cs.total_notes && cs.drum_notes > 0u64
+        let avg_pitch = cs.pitch_sum / std.f64.max(cs.total_notes.to_f64(), 1.0)
+
+        let tr_id = project.alloc_id()
+        let base_label = if !cs.dominant_name.is_empty() {
+            "Ch ${ch + 1u64} (${cs.dominant_name})"
+        } else if is_drum {
+            "Ch ${ch + 1u64} Drums"
+        } else {
+            "Ch ${ch + 1u64}"
+        }
+
+        // Reuse Pattern ID when the exact same (pat_idx, start_row, length_beats) repeats across the order table
+        let pat_keys_p: Vec<u64> = []
+        let pat_keys_r: Vec<u64> = []
+        let pat_keys_l: Vec<f64> = []
+        let pat_keys_id: Vec<u64> = []
+        let pat_keys_cnt: Vec<u64> = []
+        let clips: Vec<PlaylistClip> = Vec.with_capacity(cs.clips.len())
+
+        for cd in cs.clips {
+            if cd.notes.is_empty() { continue }
+            let found_pid: Option<u64> = .None
+            for ki in 0..pat_keys_id.len() {
+                if pat_keys_p[ki] == cd.order_pat_idx
+                    && pat_keys_r[ki] == cd.start_row
+                    && pat_keys_cnt[ki] == cd.notes.len()
+                    && std.f64.abs(pat_keys_l[ki] - cd.length_beats) < 0.001
+                {
+                    found_pid = .Some(pat_keys_id[ki])
+                    break
+                }
+            }
+            let pid = if found_pid is .Some(existing) {
+                existing
+            } else {
+                let new_pid = project.alloc_id()
+                let pat_notes: Vec<Note> = Vec.with_capacity(cd.notes.len())
+                for n in cd.notes {
+                    let nid = project.alloc_id()
+                    pat_notes.push(Note {
+                        id: nid,
+                        pitch: n.pitch,
+                        start_beat: n.start_beat,
+                        duration_beats: n.duration_beats,
+                        velocity: n.velocity,
+                        slide: n.slide,
+                        pan: n.pan,
+                        fine_pitch: n.fine_pitch,
+                        articulation: n.articulation,
+                        probability: n.probability,
+                        ratchet: n.ratchet,
+                    })
+                }
+                project.patterns.push(Pattern {
+                    id: new_pid,
+                    name: "${base_label} P${cd.order_pat_idx}",
+                    length_beats: std.f64.max(cd.length_beats, 0.25),
+                    notes: move pat_notes,
+                })
+                pat_keys_p.push(cd.order_pat_idx)
+                pat_keys_r.push(cd.start_row)
+                pat_keys_l.push(cd.length_beats)
+                pat_keys_id.push(new_pid)
+                pat_keys_cnt.push(cd.notes.len())
+                new_pid
+            }
+            let cid = project.alloc_id()
+            clips.push(PlaylistClip {
+                id: cid,
+                pattern_id: pid,
+                start_beat: cd.start_beat,
+                length_beats: std.f64.max(cd.length_beats, 0.25),
+            })
+        }
+
+        if clips.is_empty() { continue }
+
+        let inst = if is_drum {
+            Instrument.Sampler { params: SamplerParams.drum_kit() }
+        } else {
+            let sp = if avg_pitch < 50.0 {
+                if is_xm { SynthParams.preset_genesis_slap_bass() } else { SynthParams.preset_nes_triangle_bass() }
+            } else if ch % 3u64 == 0u64 {
+                if is_xm { SynthParams.preset_sovereign_16bit_lead() } else { SynthParams.preset_chiptune_square() }
+            } else if ch % 3u64 == 1u64 {
+                SynthParams.preset_8bit_pulse()
+            } else {
+                SynthParams.preset_gb_dmg_wave()
+            }
+            if cs.uses_arp {
+                sp.arp_mode = 1u8
+                sp.arp_rate_mode = if is_xm { 0u8 } else { 1u8 }
+                sp.arp_semi_x = cs.arp_x
+                sp.arp_semi_y = cs.arp_y
+            }
+            Instrument.Synth { params: move sp }
+        }
+
+        let fx = if is_drum {
+            TrackFxParams { drum_fx_enabled: true, drum_punch: 0.45, drum_smash: 0.25 }
+        } else {
+            TrackFxParams {}
+        }
+
+        let pan: f32 = if is_drum {
+            0.0
+        } else if (ch % 4u64 == 0u64) || (ch % 4u64 == 3u64) {
+            -0.30
+        } else {
+            0.30
+        }
+        let bus: u8 = if is_drum { 1u8 } else { 3u8 }
+
+        project.tracks.push(Track {
+            id: tr_id,
+            name: move base_label,
+            color: track_palette(track_idx),
+            instrument: move inst,
+            volume: 0.84,
+            pan,
+            bus,
+            fx,
+            clips: move clips,
+        })
+        track_idx += 1u64
+    }
+
+    if project.tracks.is_empty() { return .None }
+    project.loop_start_beat = 0.0
+    project.loop_end_beat = std.f64.max(total_beats, 4.0)
+    .Some(move project)
+}
+
+// ============================================================================
+// 1. Amiga ProTracker `.mod` Binary Importer (31-Sample 4/6/8-Channel)
+// ============================================================================
+
+/// Import a standard 31-sample Amiga ProTracker `.mod` module (`M.K.`, `M!K!`, `FLT4`, `6CHN`, `8CHN`, `OCTA`).
+/// Safely validates all buffer bounds and returns `.None` on truncated, unsupported, or malformed input.
+pub fn import_mod_bytes(data: [u8], title_fallback: str) -> Option<Project> {
+    if data.len() < 1084u64 { return .None }
+
+    let channels: u64 = if trk_match_ascii(data, 1080u64, "M.K.")
+        || trk_match_ascii(data, 1080u64, "M!K!")
+        || trk_match_ascii(data, 1080u64, "FLT4")
+    {
+        4u64
+    } else if trk_match_ascii(data, 1080u64, "6CHN") {
+        6u64
+    } else if trk_match_ascii(data, 1080u64, "8CHN")
+        || trk_match_ascii(data, 1080u64, "OCTA")
+    {
+        8u64
+    } else {
+        return .None
+    }
+
+    let song_len = data[950u64].to_u64()
+    if song_len == 0u64 || song_len > 128u64 { return .None }
+
+    // Parse song title (bytes 0..20)
+    let raw_title = trk_read_ascii(data, 0u64, 20u64)
+    let title = if !raw_title.is_empty() { move raw_title } else { title_fallback.clone() }
+
+    // Parse 31 sample headers (bytes 20..950, 30 bytes each; 1-based sample indices 1..=31)
+    let sample_names: Vec<str> = Vec.with_capacity(32u64)
+    let sample_vols: Vec<u8> = Vec.with_capacity(32u64)
+    let sample_is_drum: Vec<bool> = Vec.with_capacity(32u64)
+    let sample_drum_pitch: Vec<u8> = Vec.with_capacity(32u64)
+    sample_names.push("")
+    sample_vols.push(64u8)
+    sample_is_drum.push(false)
+    sample_drum_pitch.push(36u8)
+
+    for si in 0..31u64 {
+        let off = 20u64 + si * 30u64
+        let sname = trk_read_ascii(data, off, 22u64)
+        let svol = std.num.min(data[off + 25u64], 64u8)
+        let is_drm = is_drum_sample_name(sname)
+        let dp = if is_drm { drum_pitch_for_sample_name(sname) } else { 36u8 }
+        sample_names.push(move sname)
+        sample_vols.push(svol)
+        sample_is_drum.push(is_drm)
+        sample_drum_pitch.push(dp)
+    }
+
+    // Parse 128-entry pattern order table (bytes 952..1080) & validate pattern storage size
+    let order_table: Vec<u64> = Vec.with_capacity(song_len)
+    let max_pat: u64 = 0u64
+    for oi in 0..song_len {
+        let p = data[952u64 + oi].to_u64()
+        if p >= 128u64 { return .None }
+        if p > max_pat { max_pat = p }
+        order_table.push(p)
+    }
+
+    let num_patterns = max_pat + 1u64
+    let pat_stride = 64u64 * channels * 4u64
+    if data.len() - 1084u64 < num_patterns * pat_stride {
+        return .None
+    }
+
+    let project = Project {
+        name: move title,
+        bpm: 125.0,
+        time_sig_num: 4u8,
+        time_sig_den: 4u8,
+        loop_enabled: true,
+        loop_start_beat: 0.0,
+        loop_end_beat: 16.0,
+        master_volume: 0.90,
+    }
+
+    let ch_states: Vec<TrackerChannelState> = Vec.with_capacity(channels)
+    let ch_last_sample: Vec<u64> = Vec.filled(channels, 0u64)
+    for _ in 0..channels {
+        ch_states.push(TrackerChannelState { clips: [] })
+    }
+
+    let cur_speed: u64 = 6u64
+    let cur_bpm: f64 = 125.0
+    let song_beat: f64 = 0.0
+    let visited = Vec.filled(song_len, false)
+    let cur_order: u64 = 0u64
+    let next_start_row: u64 = 0u64
+    let guard_steps: u64 = 0u64
+
+    while cur_order < song_len && guard_steps < 256u64 {
+        if visited[cur_order] { break }
+        visited[cur_order] = true
+        guard_steps += 1u64
+
+        let pat_idx = order_table[cur_order]
+        let pat_base = 1084u64 + pat_idx * pat_stride
+        let start_row = std.num.min(next_start_row, 63u64)
+        next_start_row = 0u64
+
+        let order_start_beat = song_beat
+        let clip_rel_beat: f64 = 0.0
+
+        let pat_ch_notes: Vec<Vec<Note>> = Vec.with_capacity(channels)
+        let active_note_ix: Vec<i64> = Vec.filled(channels, -1i64)
+        for _ in 0..channels { pat_ch_notes.push([]) }
+
+        let jump_order: Option<u64> = .None
+        let break_row: Option<u64> = .None
+
+        let row = start_row
+        while row < 64u64 {
+            // Pass 1 on this row: handle global timing effects (`Fxx`) & flow control (`Bxx`/`Dxx`)
+            for ch in 0..channels {
+                let cell_off = pat_base + (row * channels + ch) * 4u64
+                let eff = data[cell_off + 2u64] & 0x0Fu8
+                let prm = data[cell_off + 3u64]
+                if eff == 0x0Fu8 && prm > 0u8 {
+                    if prm < 32u8 {
+                        cur_speed = prm.to_u64()
+                    } else {
+                        let new_bpm = std.f64.clamp(prm.to_f64(), 32.0, 255.0)
+                        if song_beat < 0.0001 {
+                            project.bpm = new_bpm
+                        } else if std.f64.abs(new_bpm - cur_bpm) > 0.01 {
+                            project.set_tempo_marker(song_beat, new_bpm, 4u8, 4u8)
+                        }
+                        cur_bpm = new_bpm
+                    }
+                } else if eff == 0x0Bu8 {
+                    jump_order = .Some(prm.to_u64())
+                } else if eff == 0x0Du8 {
+                    break_row = .Some(decode_bcd_row(prm, 64u64))
+                }
+            }
+
+            let row_beats = 0.25 * (cur_speed.to_f64() / 6.0)
+
+            // Pass 2 on this row: decode channel notes, volumes (`Cxx`), arpeggio (`0xy`), slides (`3xx`)
+            for ch in 0..channels {
+                let cell_off = pat_base + (row * channels + ch) * 4u64
+                let b0 = data[cell_off]
+                let b1 = data[cell_off + 1u64]
+                let b2 = data[cell_off + 2u64]
+                let b3 = data[cell_off + 3u64]
+
+                let smp = ((b0 & 0xF0u8) | ((b2 & 0xF0u8) >> 4u8)).to_u64()
+                let period = ((b0 & 0x0Fu8).to_u16() << 8u16) | b1.to_u16()
+                let eff = b2 & 0x0Fu8
+                let prm = b3
+
+                if smp >= 1u64 && smp <= 31u64 {
+                    ch_last_sample[ch] = smp
+                }
+                let eff_smp = ch_last_sample[ch]
+
+                if eff == 0x00u8 && prm != 0u8 {
+                    if !ch_states[ch].uses_arp {
+                        ch_states[ch].uses_arp = true
+                        ch_states[ch].arp_x = (prm >> 4u8) & 0x0Fu8
+                        ch_states[ch].arp_y = prm & 0x0Fu8
+                    }
+                }
+
+                // Note cut via `C00` (without new note) or `ECx`
+                let is_cut = (eff == 0x0Cu8 && prm == 0u8 && period == 0u16)
+                    || (eff == 0x0Eu8 && (prm & 0xF0u8) == 0xC0u8 && period == 0u16)
+                if is_cut {
+                    let prev = active_note_ix[ch]
+                    if prev >= 0 && prev.to_u64() < pat_ch_notes[ch].len() {
+                        let st = pat_ch_notes[ch][prev.to_u64()].start_beat
+                        pat_ch_notes[ch][prev.to_u64()].duration_beats = std.f64.max(clip_rel_beat - st, 0.0625)
+                        active_note_ix[ch] = -1i64
+                    }
+                }
+
+                if period > 0u16 {
+                    // Close previously ringing note on this channel
+                    let prev = active_note_ix[ch]
+                    if prev >= 0 && prev.to_u64() < pat_ch_notes[ch].len() {
+                        let st = pat_ch_notes[ch][prev.to_u64()].start_beat
+                        pat_ch_notes[ch][prev.to_u64()].duration_beats = std.f64.max(clip_rel_beat - st, 0.0625)
+                    }
+
+                    let is_drm = eff_smp >= 1u64 && eff_smp <= 31u64 && sample_is_drum[eff_smp]
+                    let pitch = if is_drm {
+                        sample_drum_pitch[eff_smp]
+                    } else {
+                        amiga_period_to_midi(period)
+                    }
+
+                    let vel: f32 = if eff == 0x0Cu8 {
+                        tracker_vol_to_vel(prm)
+                    } else if eff_smp >= 1u64 && eff_smp <= 31u64 && sample_vols[eff_smp] > 0u8 {
+                        tracker_vol_to_vel(sample_vols[eff_smp])
+                    } else {
+                        0.85
+                    }
+
+                    let new_ix = pat_ch_notes[ch].len().to_i64()
+                    pat_ch_notes[ch].push(Note {
+                        id: 0u64,
+                        pitch,
+                        start_beat: clip_rel_beat,
+                        duration_beats: row_beats,
+                        velocity: vel,
+                        slide: eff == 0x03u8,
+                    })
+                    active_note_ix[ch] = new_ix
+
+                    ch_states[ch].total_notes += 1u64
+                    if is_drm {
+                        ch_states[ch].drum_notes += 1u64
+                    } else {
+                        ch_states[ch].pitch_sum += pitch.to_f64()
+                    }
+                    if ch_states[ch].dominant_name.is_empty() && eff_smp >= 1u64 && eff_smp <= 31u64 {
+                        if !sample_names[eff_smp].is_empty() {
+                            ch_states[ch].dominant_name = sample_names[eff_smp].clone()
+                        }
+                    }
+                }
+            }
+
+            clip_rel_beat += row_beats
+            song_beat += row_beats
+            row += 1u64
+
+            if jump_order is .Some(_) || break_row is .Some(_) {
+                break
+            }
+        }
+
+        // Close any notes still active at the end of this pattern clip
+        for ch in 0..channels {
+            let prev = active_note_ix[ch]
+            if prev >= 0 && prev.to_u64() < pat_ch_notes[ch].len() {
+                let st = pat_ch_notes[ch][prev.to_u64()].start_beat
+                pat_ch_notes[ch][prev.to_u64()].duration_beats = std.f64.max(clip_rel_beat - st, 0.0625)
+            }
+            if !pat_ch_notes[ch].is_empty() {
+                ch_states[ch].clips.push(TrackerClipDraft {
+                    order_pat_idx: pat_idx,
+                    start_row,
+                    start_beat: order_start_beat,
+                    length_beats: clip_rel_beat,
+                    notes: pat_ch_notes[ch].clone(),
+                })
+            }
+        }
+
+        // Advance order pointer according to `Bxx` / `Dxx` safely
+        if jump_order is .Some(target_ord) {
+            if break_row is .Some(br) { next_start_row = br }
+            if target_ord >= song_len || visited[target_ord] { break }
+            cur_order = target_ord
+        } else if break_row is .Some(br) {
+            next_start_row = br
+            cur_order += 1u64
+        } else {
+            cur_order += 1u64
+        }
+    }
+
+    finalize_tracker_project(move project, ch_states, song_beat, false)
+}
+
+// ============================================================================
+// 2. FastTracker II Extended Module `.xm` Binary Importer
+// ============================================================================
+
+@derive(Copy)
+priv struct XmCell {
+    note: u8 = 0u8
+    inst: u8 = 0u8
+    vol: u8 = 0u8
+    eff: u8 = 0u8
+    prm: u8 = 0u8
+}
+
+priv struct XmPatternData {
+    rows: u64
+    cells: Vec<XmCell> // rows * active_channels
+}
+
+/// Import a FastTracker II Extended Module (`.xm`, magic `"Extended Module: "`).
+/// Unpacks `0x80` compressed pattern rows, honors Key-Off (`97`), per-pattern row counts (`1..256`),
+/// volume column (`0x10..0x50`), and `Fxx` tempo/speed changes, validating bounds on every read.
+pub fn import_xm_bytes(data: [u8], title_fallback: str) -> Option<Project> {
+    if data.len() < 80u64 { return .None }
+    if !trk_match_ascii(data, 0u64, "Extended Module: ") { return .None }
+
+    let raw_title = trk_read_ascii(data, 17u64, 20u64)
+    let title = if !raw_title.is_empty() { move raw_title } else { title_fallback.clone() }
+
+    let .Some(hdr_size_u32) = trk_u32_le(data, 60u64) else { return .None }
+    let hdr_size = hdr_size_u32.to_u64()
+    if hdr_size < 20u64 || hdr_size > 65536u64 { return .None }
+    if hdr_size > data.len() - 60u64 { return .None }
+    let pat_section_start = 60u64 + hdr_size
+
+    let .Some(song_len_u16) = trk_u16_le(data, 64u64) else { return .None }
+    let .Some(raw_ch_u16) = trk_u16_le(data, 68u64) else { return .None }
+    let .Some(num_pats_u16) = trk_u16_le(data, 70u64) else { return .None }
+    let .Some(num_insts_u16) = trk_u16_le(data, 72u64) else { return .None }
+    let .Some(def_speed_u16) = trk_u16_le(data, 76u64) else { return .None }
+    let .Some(def_bpm_u16) = trk_u16_le(data, 78u64) else { return .None }
+
+    let song_len = song_len_u16.to_u64()
+    let raw_ch = raw_ch_u16.to_u64()
+    let num_pats = num_pats_u16.to_u64()
+    let num_insts = num_insts_u16.to_u64()
+
+    if song_len == 0u64 || song_len > 256u64 { return .None }
+    if raw_ch == 0u64 || raw_ch > 64u64 { return .None }
+    if num_pats == 0u64 || num_pats > 256u64 { return .None }
+    if num_insts > 256u64 { return .None }
+    if 80u64 + song_len > pat_section_start { return .None }
+
+    let channels = std.num.clamp(raw_ch, 1u64, 32u64)
+
+    let order_table: Vec<u64> = Vec.with_capacity(song_len)
+    for oi in 0..song_len {
+        order_table.push(data[80u64 + oi].to_u64())
+    }
+
+    // Unpack all XM patterns strictly checking bounds on every header and packed payload
+    let pos = pat_section_start
+    let patterns: Vec<XmPatternData> = Vec.with_capacity(num_pats)
+
+    for _ in 0..num_pats {
+        if pos > data.len() || data.len() - pos < 9u64 { return .None }
+        let .Some(ph_len_u32) = trk_u32_le(data, pos) else { return .None }
+        let ph_len = ph_len_u32.to_u64()
+        if ph_len < 9u64 || ph_len > 4096u64 { return .None }
+        if ph_len > data.len() - pos { return .None }
+
+        let .Some(rows_u16) = trk_u16_le(data, pos + 5u64) else { return .None }
+        let .Some(packed_u16) = trk_u16_le(data, pos + 7u64) else { return .None }
+        let rows = rows_u16.to_u64()
+        let packed_size = packed_u16.to_u64()
+
+        if rows == 0u64 || rows > 256u64 { return .None }
+        let data_pos = pos + ph_len
+        if packed_size > data.len() - data_pos { return .None }
+        let data_end = data_pos + packed_size
+
+        let cells = Vec.filled(rows * channels, XmCell {})
+        if packed_size > 0u64 {
+            let cur = data_pos
+            for r in 0..rows {
+                for ch in 0..raw_ch {
+                    if cur >= data_end { break }
+                    let first = data[cur]
+                    cur += 1u64
+                    let c = XmCell {}
+                    if (first & 0x80u8) != 0u8 {
+                        if (first & 0x01u8) != 0u8 && cur < data_end { c.note = data[cur]; cur += 1u64 }
+                        if (first & 0x02u8) != 0u8 && cur < data_end { c.inst = data[cur]; cur += 1u64 }
+                        if (first & 0x04u8) != 0u8 && cur < data_end { c.vol  = data[cur]; cur += 1u64 }
+                        if (first & 0x08u8) != 0u8 && cur < data_end { c.eff  = data[cur]; cur += 1u64 }
+                        if (first & 0x10u8) != 0u8 && cur < data_end { c.prm  = data[cur]; cur += 1u64 }
+                    } else {
+                        c.note = first
+                        if cur < data_end { c.inst = data[cur]; cur += 1u64 }
+                        if cur < data_end { c.vol  = data[cur]; cur += 1u64 }
+                        if cur < data_end { c.eff  = data[cur]; cur += 1u64 }
+                        if cur < data_end { c.prm  = data[cur]; cur += 1u64 }
+                    }
+                    if ch < channels {
+                        cells[r * channels + ch] = c
+                    }
+                }
+            }
+        }
+        patterns.push(XmPatternData { rows, cells: move cells })
+        pos = data_end
+    }
+
+    // Best-effort instrument name extraction for drum detection & track naming
+    let inst_names: Vec<str> = Vec.with_capacity(num_insts + 1u64)
+    let inst_is_drum: Vec<bool> = Vec.with_capacity(num_insts + 1u64)
+    let inst_drum_pitch: Vec<u8> = Vec.with_capacity(num_insts + 1u64)
+    inst_names.push("")
+    inst_is_drum.push(false)
+    inst_drum_pitch.push(36u8)
+
+    for _ in 0..num_insts {
+        if pos > data.len() || data.len() - pos < 29u64 { break }
+        let .Some(ih_len_u32) = trk_u32_le(data, pos) else { break }
+        let ih_len = ih_len_u32.to_u64()
+        if ih_len < 29u64 || ih_len > data.len() - pos { break }
+        let iname = trk_read_ascii(data, pos + 4u64, 22u64)
+        let is_drm = is_drum_sample_name(iname)
+        let dp = if is_drm { drum_pitch_for_sample_name(iname) } else { 36u8 }
+        inst_names.push(move iname)
+        inst_is_drum.push(is_drm)
+        inst_drum_pitch.push(dp)
+
+        let .Some(nsmp_u16) = trk_u16_le(data, pos + 27u64) else { break }
+        let nsmp = nsmp_u16.to_u64()
+        let sh_size: u64 = if ih_len >= 33u64 {
+            match trk_u32_le(data, pos + 29u64) {
+                .Some(v) => v.to_u64()
+                .None => 40u64
+            }
+        } else {
+            40u64
+        }
+        pos += ih_len
+        if nsmp > 0u64 && nsmp <= 128u64 && sh_size >= 40u64 && sh_size <= 4096u64 {
+            let total_sh = nsmp * sh_size
+            if total_sh > data.len() - pos { break }
+            let pcm_total: u64 = 0u64
+            let bad_smp = false
+            for si in 0..nsmp {
+                let s_off = pos + si * sh_size
+                let .Some(slen_u32) = trk_u32_le(data, s_off) else { bad_smp = true; break }
+                pcm_total += slen_u32.to_u64()
+            }
+            pos += total_sh
+            if bad_smp || pcm_total > data.len() - pos { break }
+            pos += pcm_total
+        } else if nsmp > 0u64 {
+            break
+        }
+    }
+
+    let cur_speed: u64 = if def_speed_u16 >= 1u16 && def_speed_u16 < 32u16 { def_speed_u16.to_u64() } else { 6u64 }
+    let init_bpm: f64 = if def_bpm_u16 >= 32u16 && def_bpm_u16 <= 255u16 { def_bpm_u16.to_f64() } else { 125.0 }
+    let cur_bpm = init_bpm
+
+    let project = Project {
+        name: move title,
+        bpm: init_bpm,
+        time_sig_num: 4u8,
+        time_sig_den: 4u8,
+        loop_enabled: true,
+        loop_start_beat: 0.0,
+        loop_end_beat: 16.0,
+        master_volume: 0.90,
+    }
+
+    let ch_states: Vec<TrackerChannelState> = Vec.with_capacity(channels)
+    let ch_last_inst: Vec<u64> = Vec.filled(channels, 0u64)
+    for _ in 0..channels {
+        ch_states.push(TrackerChannelState { clips: [] })
+    }
+
+    let song_beat: f64 = 0.0
+    let visited = Vec.filled(song_len, false)
+    let cur_order: u64 = 0u64
+    let next_start_row: u64 = 0u64
+    let guard_steps: u64 = 0u64
+
+    while cur_order < song_len && guard_steps < 256u64 {
+        if visited[cur_order] { break }
+        visited[cur_order] = true
+        guard_steps += 1u64
+
+        let pat_idx = order_table[cur_order]
+        if pat_idx >= patterns.len() {
+            cur_order += 1u64
+            next_start_row = 0u64
+            continue
+        }
+
+        let p_rows = patterns[pat_idx].rows
+        let start_row = std.num.min(next_start_row, p_rows - 1u64)
+        next_start_row = 0u64
+
+        let order_start_beat = song_beat
+        let clip_rel_beat: f64 = 0.0
+
+        let pat_ch_notes: Vec<Vec<Note>> = Vec.with_capacity(channels)
+        let active_note_ix: Vec<i64> = Vec.filled(channels, -1i64)
+        for _ in 0..channels { pat_ch_notes.push([]) }
+
+        let jump_order: Option<u64> = .None
+        let break_row: Option<u64> = .None
+
+        let row = start_row
+        while row < p_rows {
+            // Pass 1: global tempo/speed (`Fxx`) & flow control (`Bxx`/`Dxx`)
+            for ch in 0..channels {
+                let c = patterns[pat_idx].cells[row * channels + ch]
+                if c.eff == 0x0Fu8 && c.prm > 0u8 {
+                    if c.prm < 32u8 {
+                        cur_speed = c.prm.to_u64()
+                    } else {
+                        let new_bpm = std.f64.clamp(c.prm.to_f64(), 32.0, 255.0)
+                        if song_beat < 0.0001 {
+                            project.bpm = new_bpm
+                        } else if std.f64.abs(new_bpm - cur_bpm) > 0.01 {
+                            project.set_tempo_marker(song_beat, new_bpm, 4u8, 4u8)
+                        }
+                        cur_bpm = new_bpm
+                    }
+                } else if c.eff == 0x0Bu8 {
+                    jump_order = .Some(c.prm.to_u64())
+                } else if c.eff == 0x0Du8 {
+                    break_row = .Some(decode_bcd_row(c.prm, 256u64))
+                }
+            }
+
+            let row_beats = 0.25 * (cur_speed.to_f64() / 6.0)
+
+            // Pass 2: notes (`1..96`), Key-Off (`97`), volume column (`0x10..0x50`), `Cxx`, `0xy`
+            for ch in 0..channels {
+                let c = patterns[pat_idx].cells[row * channels + ch]
+                if c.inst > 0u8 {
+                    ch_last_inst[ch] = c.inst.to_u64()
+                }
+                let eff_inst = ch_last_inst[ch]
+
+                if c.eff == 0x00u8 && c.prm != 0u8 {
+                    if !ch_states[ch].uses_arp {
+                        ch_states[ch].uses_arp = true
+                        ch_states[ch].arp_x = (c.prm >> 4u8) & 0x0Fu8
+                        ch_states[ch].arp_y = c.prm & 0x0Fu8
+                    }
+                }
+
+                // Key-Off (`97`) or explicit zero-volume mute on a non-note row ends the active note cleanly!
+                let is_key_off = c.note == 97u8
+                    || (c.note == 0u8 && c.vol == 0x10u8)
+                    || (c.note == 0u8 && c.eff == 0x0Cu8 && c.prm == 0u8)
+                if is_key_off {
+                    let prev = active_note_ix[ch]
+                    if prev >= 0 && prev.to_u64() < pat_ch_notes[ch].len() {
+                        let st = pat_ch_notes[ch][prev.to_u64()].start_beat
+                        pat_ch_notes[ch][prev.to_u64()].duration_beats = std.f64.max(clip_rel_beat - st, 0.0625)
+                        active_note_ix[ch] = -1i64
+                    }
+                } else if c.note >= 1u8 && c.note <= 96u8 {
+                    // Close previously active note on this channel
+                    let prev = active_note_ix[ch]
+                    if prev >= 0 && prev.to_u64() < pat_ch_notes[ch].len() {
+                        let st = pat_ch_notes[ch][prev.to_u64()].start_beat
+                        pat_ch_notes[ch][prev.to_u64()].duration_beats = std.f64.max(clip_rel_beat - st, 0.0625)
+                    }
+
+                    let is_drm = eff_inst >= 1u64 && eff_inst < inst_is_drum.len() && inst_is_drum[eff_inst]
+                    let pitch = if is_drm {
+                        inst_drum_pitch[eff_inst]
+                    } else {
+                        (c.note.to_u64() + 11u64).to_u8()
+                    }
+
+                    let vel: f32 = if c.eff == 0x0Cu8 {
+                        tracker_vol_to_vel(c.prm)
+                    } else if c.vol >= 0x10u8 && c.vol <= 0x50u8 {
+                        tracker_vol_to_vel(c.vol - 0x10u8)
+                    } else {
+                        0.85
+                    }
+
+                    let new_ix = pat_ch_notes[ch].len().to_i64()
+                    pat_ch_notes[ch].push(Note {
+                        id: 0u64,
+                        pitch,
+                        start_beat: clip_rel_beat,
+                        duration_beats: row_beats,
+                        velocity: vel,
+                        slide: c.eff == 0x03u8,
+                    })
+                    active_note_ix[ch] = new_ix
+
+                    ch_states[ch].total_notes += 1u64
+                    if is_drm {
+                        ch_states[ch].drum_notes += 1u64
+                    } else {
+                        ch_states[ch].pitch_sum += pitch.to_f64()
+                    }
+                    if ch_states[ch].dominant_name.is_empty() && eff_inst >= 1u64 && eff_inst < inst_names.len() {
+                        if !inst_names[eff_inst].is_empty() {
+                            ch_states[ch].dominant_name = inst_names[eff_inst].clone()
+                        }
+                    }
+                }
+            }
+
+            clip_rel_beat += row_beats
+            song_beat += row_beats
+            row += 1u64
+
+            if jump_order is .Some(_) || break_row is .Some(_) {
+                break
+            }
+        }
+
+        // Close any notes still ringing at pattern end
+        for ch in 0..channels {
+            let prev = active_note_ix[ch]
+            if prev >= 0 && prev.to_u64() < pat_ch_notes[ch].len() {
+                let st = pat_ch_notes[ch][prev.to_u64()].start_beat
+                pat_ch_notes[ch][prev.to_u64()].duration_beats = std.f64.max(clip_rel_beat - st, 0.0625)
+            }
+            if !pat_ch_notes[ch].is_empty() {
+                ch_states[ch].clips.push(TrackerClipDraft {
+                    order_pat_idx: pat_idx,
+                    start_row,
+                    start_beat: order_start_beat,
+                    length_beats: clip_rel_beat,
+                    notes: pat_ch_notes[ch].clone(),
+                })
+            }
+        }
+
+        if jump_order is .Some(target_ord) {
+            if break_row is .Some(br) { next_start_row = br }
+            if target_ord >= song_len || visited[target_ord] { break }
+            cur_order = target_ord
+        } else if break_row is .Some(br) {
+            next_start_row = br
+            cur_order += 1u64
+        } else {
+            cur_order += 1u64
+        }
+    }
+
+    finalize_tracker_project(move project, ch_states, song_beat, true)
+}
+
+// ============================================================================
+// 3. Filesystem Tracker Importer Dispatcher (`.xm` / `.mod`)
+// ============================================================================
+
+/// Read a `.mod` or `.xm` tracker module from disk via `std.sys.Fs.read` and dispatch to the binary importer.
+pub fn import_tracker_file(path: str) -> Option<Project> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { _ => return .None }
+    let low = path.lower()
+    let title = file_basename(path)
+    if low.ends_with(".xm") {
+        return import_xm_bytes(bytes.view_of(), title)
+    }
+    if low.ends_with(".mod") {
+        return import_mod_bytes(bytes.view_of(), title)
+    }
+    if bytes.len() >= 17u64 && trk_match_ascii(bytes.view_of(), 0u64, "Extended Module: ") {
+        return import_xm_bytes(bytes.view_of(), title)
+    }
+    import_mod_bytes(bytes.view_of(), title)
+}
+
+// ============================================================================
+// 4. Comprehensive Self-Contained Unit Tests
+// ============================================================================
+
+priv fn test_write_ascii(mut buf: Vec<u8>, off: u64, s: str, max_len: u64) {
+    let n = std.num.min(s.len(), max_len)
+    for i in 0..n {
+        buf[off + i] = s.byte(i)
+    }
+}
+
+priv fn test_write_u16_le(mut buf: Vec<u8>, off: u64, v: u16) {
+    buf[off] = (v & 0xFFu16).to_u8()
+    buf[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+priv fn test_write_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn test_mod_set_cell(mut buf: Vec<u8>, pat_idx: u64, row: u64, ch: u64, smp: u8, period: u16, eff: u8, prm: u8) {
+    let off = 1084u64 + pat_idx * 1024u64 + (row * 4u64 + ch) * 4u64
+    buf[off]        = (smp & 0xF0u8) | ((period >> 8u16) & 0x0Fu16).to_u8()
+    buf[off + 1u64] = (period & 0xFFu16).to_u8()
+    buf[off + 2u64] = ((smp & 0x0Fu8) << 4u8) | (eff & 0x0Fu8)
+    buf[off + 3u64] = prm
+}
+
+test "tracker mod importer parses pitches, bpm/volume/arp effects, drum routing, and playlist clips" {
+    // Build a synthetic 4-channel M.K. .mod with 2 patterns and 3-entry order table [0, 1, 0]
+    let buf = Vec.filled(1084u64 + 2u64 * 1024u64, 0u8)
+    test_write_ascii(mut buf, 0u64, "Amiga Chip Boss", 20u64)
+
+    // Sample 1: Square Lead (vol 64)
+    test_write_ascii(mut buf, 20u64 + 0u64 * 30u64, "Square Lead", 22u64)
+    buf[20u64 + 0u64 * 30u64 + 25u64] = 64u8
+    // Sample 2: Analog Bass (vol 64)
+    test_write_ascii(mut buf, 20u64 + 1u64 * 30u64, "Analog Bass", 22u64)
+    buf[20u64 + 1u64 * 30u64 + 25u64] = 64u8
+    // Sample 3: 909 Kick Drum (vol 64)
+    test_write_ascii(mut buf, 20u64 + 2u64 * 30u64, "909 Kick Drum", 22u64)
+    buf[20u64 + 2u64 * 30u64 + 25u64] = 64u8
+    // Sample 4: Crisp Snare (vol 64)
+    test_write_ascii(mut buf, 20u64 + 3u64 * 30u64, "Crisp Snare", 22u64)
+    buf[20u64 + 3u64 * 30u64 + 25u64] = 64u8
+
+    // Song length = 3, order table = [0, 1, 0], magic = "M.K."
+    buf[950u64] = 3u8
+    buf[951u64] = 127u8
+    buf[952u64] = 0u8
+    buf[953u64] = 1u8
+    buf[954u64] = 0u8
+    test_write_ascii(mut buf, 1080u64, "M.K.", 4u64)
+
+    // Pattern 0:
+    // Ch 0 (melodic): C-2 (428 -> 60) + F8C (140 BPM), F-2 (320 -> 65) + C20 (vol 32),
+    //                 A-2 (254 -> 69) + 037 (arp +3/+7), C-3 (214 -> 72) + C40 (vol 64)
+    test_mod_set_cell(mut buf, 0u64, 0u64,  0u64, 1u8, 428u16, 0x0Fu8, 140u8)
+    test_mod_set_cell(mut buf, 0u64, 4u64,  0u64, 1u8, 320u16, 0x0Cu8, 32u8)
+    test_mod_set_cell(mut buf, 0u64, 8u64,  0u64, 1u8, 254u16, 0x00u8, 0x37u8)
+    test_mod_set_cell(mut buf, 0u64, 12u64, 0u64, 1u8, 214u16, 0x0Cu8, 64u8)
+    // Ch 1 (bass): C-1 (856 -> 48) + mid-song BPM change at row 16 (beat 4.0) to 160 BPM
+    test_mod_set_cell(mut buf, 0u64, 0u64,  1u64, 2u8, 856u16, 0u8, 0u8)
+    test_mod_set_cell(mut buf, 0u64, 16u64, 1u64, 0u8, 0u16,   0x0Fu8, 160u8)
+    // Ch 2 (drums): Kick (smp 3 -> GM 36) at row 0, Snare (smp 4 -> GM 38) at row 4
+    test_mod_set_cell(mut buf, 0u64, 0u64,  2u64, 3u8, 428u16, 0u8, 0u8)
+    test_mod_set_cell(mut buf, 0u64, 4u64,  2u64, 4u8, 428u16, 0u8, 0u8)
+    // Ch 3 left silent (inactive)
+
+    // Pattern 1: G-2 (285 -> 67) on Ch 0 + D00 Pattern Break on row 31 (exactly 32 rows = 8.0 beats)
+    test_mod_set_cell(mut buf, 1u64, 0u64,  0u64, 1u8, 285u16, 0u8, 0u8)
+    test_mod_set_cell(mut buf, 1u64, 0u64,  2u64, 3u8, 428u16, 0u8, 0u8)
+    test_mod_set_cell(mut buf, 1u64, 31u64, 0u64, 0u8, 0u16,   0x0Du8, 0x00u8)
+
+    let .Some(proj) = import_mod_bytes(buf.view_of(), "Fallback") else {
+        assert(false)
+        return
+    }
+
+    assert(proj.name == "Amiga Chip Boss")
+    assert(std.f64.abs(proj.bpm - 140.0) < 0.01)
+    assert(proj.tempo_markers.len() >= 1u64)
+    assert(std.f64.abs(proj.bpm_at(4.0) - 160.0) < 0.01)
+    assert(proj.tracks.len() == 3u64)
+
+    // Verify Track 0 (Lead Synth with 0xy Arp)
+    assert(proj.tracks[0u64].instrument is .Synth { params } && params.arp_mode == 1u8 && params.arp_semi_x == 3u8 && params.arp_semi_y == 7u8)
+    assert(proj.tracks[0u64].clips.len() == 3u64)
+    assert(std.f64.abs(proj.tracks[0u64].clips[0u64].start_beat - 0.0) < 0.001)
+    assert(std.f64.abs(proj.tracks[0u64].clips[0u64].length_beats - 16.0) < 0.001)
+    assert(std.f64.abs(proj.tracks[0u64].clips[1u64].start_beat - 16.0) < 0.001)
+    assert(std.f64.abs(proj.tracks[0u64].clips[1u64].length_beats - 8.0) < 0.001)
+    assert(std.f64.abs(proj.tracks[0u64].clips[2u64].start_beat - 24.0) < 0.001)
+    assert(std.f64.abs(proj.tracks[0u64].clips[2u64].length_beats - 16.0) < 0.001)
+    // Repeated order entry [0, 1, 0] shares Pattern ID cleanly
+    assert(proj.tracks[0u64].clips[0u64].pattern_id == proj.tracks[0u64].clips[2u64].pattern_id)
+
+    let .Some(p0_ix) = proj.pattern_index(proj.tracks[0u64].clips[0u64].pattern_id) else { assert(false); return }
+    assert(proj.patterns[p0_ix].notes.len() == 4u64)
+    assert(proj.patterns[p0_ix].notes[0u64].pitch == 60u8) // Period 428 = C-2 = MIDI C4 (60)
+    assert(proj.patterns[p0_ix].notes[1u64].pitch == 65u8) // Period 320 = F-2 = MIDI F4 (65)
+    assert(proj.patterns[p0_ix].notes[2u64].pitch == 69u8) // Period 254 = A-2 = MIDI A4 (69)
+    assert(proj.patterns[p0_ix].notes[3u64].pitch == 72u8) // Period 214 = C-3 = MIDI C5 (72)
+    assert(std.f32.abs(proj.patterns[p0_ix].notes[1u64].velocity - 0.55) < 0.02)
+    assert(std.f32.abs(proj.patterns[p0_ix].notes[3u64].velocity - 1.0) < 0.02)
+
+    let .Some(p1_ix) = proj.pattern_index(proj.tracks[0u64].clips[1u64].pattern_id) else { assert(false); return }
+    assert(proj.patterns[p1_ix].notes.len() == 1u64)
+    assert(proj.patterns[p1_ix].notes[0u64].pitch == 67u8) // Period 285 = G-2 = MIDI G4 (67)
+
+    // Verify Track 1 (Bass)
+    let .Some(b0_ix) = proj.pattern_index(proj.tracks[1u64].clips[0u64].pattern_id) else { assert(false); return }
+    assert(proj.patterns[b0_ix].notes[0u64].pitch == 48u8) // Period 856 = C-1 = MIDI C3 (48)
+
+    // Verify Track 2 (Drum Sampler Kit routing)
+    assert(proj.tracks[2u64].bus == 1u8)
+    assert(proj.tracks[2u64].instrument is .Sampler { params } && params.drum_map_mode)
+    let .Some(d0_ix) = proj.pattern_index(proj.tracks[2u64].clips[0u64].pattern_id) else { assert(false); return }
+    assert(proj.patterns[d0_ix].notes.len() == 2u64)
+    assert(proj.patterns[d0_ix].notes[0u64].pitch == 36u8) // Kick
+    assert(proj.patterns[d0_ix].notes[1u64].pitch == 38u8) // Snare
+}
+
+test "tracker xm importer unpacks 0x80 rows, key-off durations, volume column, and multi-pattern arrangement" {
+    // Build a synthetic 2-channel .xm with 2 patterns (16 rows + 32 rows), order [0, 1]
+    // Pattern 0 packed payload (16 rows * 2 ch):
+    let p0: Vec<u8> = []
+    for r in 0..16u64 {
+        if r == 0u64 {
+            // Ch 0: packed note=49 (MIDI 60) + inst=1 + vol=0x50 (vel 1.0)
+            p0.push(0x80u8 | 0x01u8 | 0x02u8 | 0x04u8)
+            p0.push(49u8)
+            p0.push(1u8)
+            p0.push(0x50u8)
+            // Ch 1: packed note=37 (MIDI 48) + vol=0x30 (vol 32 -> vel 0.55)
+            p0.push(0x80u8 | 0x01u8 | 0x04u8)
+            p0.push(37u8)
+            p0.push(0x30u8)
+        } else if r == 4u64 {
+            // Ch 0: Key-Off 97 at beat 1.0 -> ends note 60 with duration 1.0!
+            p0.push(0x80u8 | 0x01u8)
+            p0.push(97u8)
+            // Ch 1: empty
+            p0.push(0x80u8)
+        } else if r == 8u64 {
+            // Ch 0: packed note=56 (MIDI 67) + F90 (144 BPM mid-song at beat 2.0)
+            p0.push(0x80u8 | 0x01u8 | 0x08u8 | 0x10u8)
+            p0.push(56u8)
+            p0.push(0x0Fu8)
+            p0.push(144u8)
+            // Ch 1: empty
+            p0.push(0x80u8)
+        } else if r == 12u64 {
+            // Ch 0: Key-Off 97 at beat 3.0 -> ends note 67 with duration 1.0!
+            p0.push(0x80u8 | 0x01u8)
+            p0.push(97u8)
+            // Ch 1: empty
+            p0.push(0x80u8)
+        } else {
+            p0.push(0x80u8)
+            p0.push(0x80u8)
+        }
+    }
+
+    // Pattern 1 packed payload (32 rows * 2 ch):
+    let p1: Vec<u8> = []
+    for r in 0..32u64 {
+        if r == 0u64 {
+            // Ch 0: uncompressed 5-byte cell -> note=61 (MIDI 72), inst=1, vol=0x40, eff=0, prm=0
+            p1.push(61u8)
+            p1.push(1u8)
+            p1.push(0x40u8)
+            p1.push(0u8)
+            p1.push(0u8)
+            // Ch 1: packed note=44 (MIDI 55)
+            p1.push(0x80u8 | 0x01u8)
+            p1.push(44u8)
+        } else if r == 16u64 {
+            // Ch 0: Key-Off 97 at beat 4.0 -> ends note 72 with duration 4.0!
+            p1.push(0x80u8 | 0x01u8)
+            p1.push(97u8)
+            p1.push(0x80u8)
+        } else {
+            p1.push(0x80u8)
+            p1.push(0x80u8)
+        }
+    }
+
+    let hdr_total = 60u64 + 276u64
+    let total_size = hdr_total + 9u64 + p0.len() + 9u64 + p1.len()
+    let buf = Vec.filled(total_size, 0u8)
+
+    test_write_ascii(mut buf, 0u64, "Extended Module: ", 17u64)
+    test_write_ascii(mut buf, 17u64, "FastTracker Synth", 20u64)
+    buf[37u64] = 0x1Au8
+    test_write_u16_le(mut buf, 58u64, 0x0104u16)  // v1.04
+    test_write_u32_le(mut buf, 60u64, 276u32)     // header size from byte 60
+    test_write_u16_le(mut buf, 64u64, 2u16)       // song length = 2
+    test_write_u16_le(mut buf, 66u64, 0u16)       // restart pos
+    test_write_u16_le(mut buf, 68u64, 2u16)       // 2 channels
+    test_write_u16_le(mut buf, 70u64, 2u16)       // 2 patterns
+    test_write_u16_le(mut buf, 72u64, 0u16)       // 0 embedded instruments
+    test_write_u16_le(mut buf, 74u64, 1u16)       // linear freq table
+    test_write_u16_le(mut buf, 76u64, 6u16)       // default speed = 6
+    test_write_u16_le(mut buf, 78u64, 132u16)     // default BPM = 132
+    buf[80u64] = 0u8
+    buf[81u64] = 1u8
+
+    // Pattern 0 header + data
+    let off0 = hdr_total
+    test_write_u32_le(mut buf, off0, 9u32)
+    buf[off0 + 4u64] = 0u8
+    test_write_u16_le(mut buf, off0 + 5u64, 16u16)
+    test_write_u16_le(mut buf, off0 + 7u64, p0.len().to_u16())
+    for i in 0..p0.len() { buf[off0 + 9u64 + i] = p0[i] }
+
+    // Pattern 1 header + data
+    let off1 = off0 + 9u64 + p0.len()
+    test_write_u32_le(mut buf, off1, 9u32)
+    buf[off1 + 4u64] = 0u8
+    test_write_u16_le(mut buf, off1 + 5u64, 32u16)
+    test_write_u16_le(mut buf, off1 + 7u64, p1.len().to_u16())
+    for i in 0..p1.len() { buf[off1 + 9u64 + i] = p1[i] }
+
+    let .Some(proj) = import_xm_bytes(buf.view_of(), "FallbackXM") else {
+        assert(false)
+        return
+    }
+
+    assert(proj.name == "FastTracker Synth")
+    assert(std.f64.abs(proj.bpm - 132.0) < 0.01)
+    assert(std.f64.abs(proj.bpm_at(2.0) - 144.0) < 0.01)
+    assert(std.f64.abs(proj.loop_end_beat - 12.0) < 0.01)
+    assert(proj.tracks.len() == 2u64)
+
+    // Ch 0 arrangement: Clip 0 [0..4], Clip 1 [4..12]
+    assert(proj.tracks[0u64].clips.len() == 2u64)
+    assert(std.f64.abs(proj.tracks[0u64].clips[0u64].start_beat - 0.0) < 0.001)
+    assert(std.f64.abs(proj.tracks[0u64].clips[0u64].length_beats - 4.0) < 0.001)
+    assert(std.f64.abs(proj.tracks[0u64].clips[1u64].start_beat - 4.0) < 0.001)
+    assert(std.f64.abs(proj.tracks[0u64].clips[1u64].length_beats - 8.0) < 0.001)
+
+    let .Some(c0p0) = proj.pattern_index(proj.tracks[0u64].clips[0u64].pattern_id) else { assert(false); return }
+    assert(proj.patterns[c0p0].notes.len() == 2u64)
+    assert(proj.patterns[c0p0].notes[0u64].pitch == 60u8)
+    assert(std.f64.abs(proj.patterns[c0p0].notes[0u64].start_beat - 0.0) < 0.001)
+    assert(std.f64.abs(proj.patterns[c0p0].notes[0u64].duration_beats - 1.0) < 0.001)
+    assert(std.f32.abs(proj.patterns[c0p0].notes[0u64].velocity - 1.0) < 0.02)
+    assert(proj.patterns[c0p0].notes[1u64].pitch == 67u8)
+    assert(std.f64.abs(proj.patterns[c0p0].notes[1u64].start_beat - 2.0) < 0.001)
+    assert(std.f64.abs(proj.patterns[c0p0].notes[1u64].duration_beats - 1.0) < 0.001)
+
+    let .Some(c0p1) = proj.pattern_index(proj.tracks[0u64].clips[1u64].pattern_id) else { assert(false); return }
+    assert(proj.patterns[c0p1].notes.len() == 1u64)
+    assert(proj.patterns[c0p1].notes[0u64].pitch == 72u8)
+    assert(std.f64.abs(proj.patterns[c0p1].notes[0u64].duration_beats - 4.0) < 0.001)
+
+    // Ch 1: note 48 (vel 0.55, dur 4.0) in Pat 0 + note 55 (dur 8.0) in Pat 1
+    let .Some(c1p0) = proj.pattern_index(proj.tracks[1u64].clips[0u64].pattern_id) else { assert(false); return }
+    assert(proj.patterns[c1p0].notes[0u64].pitch == 48u8)
+    assert(std.f32.abs(proj.patterns[c1p0].notes[0u64].velocity - 0.55) < 0.02)
+    assert(std.f64.abs(proj.patterns[c1p0].notes[0u64].duration_beats - 4.0) < 0.001)
+
+    let .Some(c1p1) = proj.pattern_index(proj.tracks[1u64].clips[1u64].pattern_id) else { assert(false); return }
+    assert(proj.patterns[c1p1].notes[0u64].pitch == 55u8)
+    assert(std.f64.abs(proj.patterns[c1p1].notes[0u64].duration_beats - 8.0) < 0.001)
+}
+
+test "tracker importers reject malformed, truncated, and fuzz inputs cleanly" {
+    // 1. Empty input
+    let empty: Vec<u8> = []
+    assert(import_mod_bytes(empty.view_of(), "Empty") is .None)
+    assert(import_xm_bytes(empty.view_of(), "Empty") is .None)
+
+    // 2. Short garbage & full-0xFF garbage
+    let tiny: Vec<u8> = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x00u8]
+    assert(import_mod_bytes(tiny.view_of(), "Tiny") is .None)
+    assert(import_xm_bytes(tiny.view_of(), "Tiny") is .None)
+
+    let ff_blob = Vec.filled(2048u64, 0xFFu8)
+    assert(import_mod_bytes(ff_blob.view_of(), "FF") is .None)
+    assert(import_xm_bytes(ff_blob.view_of(), "FF") is .None)
+
+    // 3. Truncated MOD header (valid M.K. magic, song_len=1, but 0 pattern bytes)
+    let trunc_mod = Vec.filled(1084u64, 0u8)
+    trunc_mod[950u64] = 1u8
+    test_write_ascii(mut trunc_mod, 1080u64, "M.K.", 4u64)
+    assert(import_mod_bytes(trunc_mod.view_of(), "TruncMod") is .None)
+
+    // 4. MOD with invalid song_len = 0 and song_len = 200
+    let bad_len_mod = Vec.filled(1084u64 + 1024u64, 0u8)
+    test_write_ascii(mut bad_len_mod, 1080u64, "M.K.", 4u64)
+    bad_len_mod[950u64] = 0u8
+    assert(import_mod_bytes(bad_len_mod.view_of(), "ZeroLen") is .None)
+    bad_len_mod[950u64] = 200u8
+    assert(import_mod_bytes(bad_len_mod.view_of(), "HugeLen") is .None)
+
+    // 5. MOD with B00 self-jump on row 0 (must NOT infinite loop!)
+    let loop_mod = Vec.filled(1084u64 + 1024u64, 0u8)
+    loop_mod[950u64] = 1u8
+    test_write_ascii(mut loop_mod, 1080u64, "M.K.", 4u64)
+    test_mod_set_cell(mut loop_mod, 0u64, 0u64, 0u64, 1u8, 428u16, 0x0Bu8, 0x00u8)
+    assert(import_mod_bytes(loop_mod.view_of(), "SelfLoop") is .Some(lp) && lp.tracks.len() == 1u64)
+
+    // 6. XM with huge header_size (0xFFFFFFFF overflow attempt)
+    let huge_hdr_xm = Vec.filled(128u64, 0u8)
+    test_write_ascii(mut huge_hdr_xm, 0u64, "Extended Module: ", 17u64)
+    test_write_u32_le(mut huge_hdr_xm, 60u64, 0xFFFFFFFFu32)
+    test_write_u16_le(mut huge_hdr_xm, 64u64, 1u16)
+    test_write_u16_le(mut huge_hdr_xm, 68u64, 4u16)
+    test_write_u16_le(mut huge_hdr_xm, 70u64, 1u16)
+    assert(import_xm_bytes(huge_hdr_xm.view_of(), "HugeHdr") is .None)
+
+    // 7. XM with invalid channel count (0 and 9999) and truncated pattern payload
+    let bad_xm = Vec.filled(60u64 + 276u64 + 16u64, 0u8)
+    test_write_ascii(mut bad_xm, 0u64, "Extended Module: ", 17u64)
+    test_write_u32_le(mut bad_xm, 60u64, 276u32)
+    test_write_u16_le(mut bad_xm, 64u64, 1u16)
+    test_write_u16_le(mut bad_xm, 68u64, 0u16)
+    test_write_u16_le(mut bad_xm, 70u64, 1u16)
+    assert(import_xm_bytes(bad_xm.view_of(), "ZeroCh") is .None)
+
+    test_write_u16_le(mut bad_xm, 68u64, 9999u16)
+    assert(import_xm_bytes(bad_xm.view_of(), "HugeCh") is .None)
+
+    // Valid header, but pattern packed_size = 60000 > remaining bytes
+    test_write_u16_le(mut bad_xm, 68u64, 4u16)
+    test_write_u32_le(mut bad_xm, 336u64, 9u32)
+    test_write_u16_le(mut bad_xm, 341u64, 64u16)
+    test_write_u16_le(mut bad_xm, 343u64, 60000u16)
+    assert(import_xm_bytes(bad_xm.view_of(), "TruncPat") is .None)
+
+    // Valid header, but pattern rows = 0
+    test_write_u16_le(mut bad_xm, 341u64, 0u16)
+    test_write_u16_le(mut bad_xm, 343u64, 0u16)
+    assert(import_xm_bytes(bad_xm.view_of(), "ZeroRows") is .None)
+}

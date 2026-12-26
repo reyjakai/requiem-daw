@@ -1537,6 +1537,7 @@ pub fn main() -> u8 {
             save_window_config(requiem_native.is_maximized())
             requiem_native.vst_destroy_all()
             requiem_native.nam_unload_all()
+            requiem_native.midi_out_close()
             requiem_native.midi_stop()
             requiem_native.audio_in_stop()
             requiem_native.audio_stop()

@@ -19,6 +19,7 @@ pub service VstHost default VstHost.Null {
     fn vst_param_name(handle: i32, idx: i32) -> str
     fn vst_get_param(handle: i32, idx: i32) -> f32
     fn vst_set_param(handle: i32, idx: i32, value: f32)
+    fn midi_out_send(status: u32, data1: u32, data2: u32)
 }
 
 pub layer VstHost.Null: VstHost {
@@ -36,6 +37,7 @@ pub layer VstHost.Null: VstHost {
     fn vst_param_name(handle: i32, idx: i32) -> str { "" }
     fn vst_get_param(handle: i32, idx: i32) -> f32 { 0.0 }
     fn vst_set_param(handle: i32, idx: i32, value: f32) {}
+    fn midi_out_send(status: u32, data1: u32, data2: u32) {}
 }
 
 /// Pure-Blood Neural Amp Modeler (`.nam`) inference service — answered by `NamHost.Null` in headless
@@ -1055,6 +1057,20 @@ pub struct SynthParams {
     pub retro_chip_mode: u8 = 0u8
     pub retro_chip_duty: u8 = 2u8   // Mode-specific Duty/Wave/Noise/DPCM selector (0..3)
     pub retro_chip_sweep: f32 = 0.0 // 0..1 chiptune pitch vibrato depth
+    // Physical Modeling Guitar/Bass & 9-Drawbar Cathedral/Leslie Organ Engine (0=Off, 1=Karplus Guitar, 2=Karplus Bass, 3=Pipe Organ, 4=B3 Rock Organ)
+    pub phys_mode: u8 = 0u8
+    pub pluck_pick_pos: f32 = 0.22  // 0.08..0.50 pick position along string (bridge..neck)
+    pub organ_rotary_fast: bool = false
+}
+
+pub fn synth_phys_mode_label(m: u8) -> str {
+    match m % 5u8 {
+        1u8 => "Karplus Guitar"
+        2u8 => "Karplus Bass"
+        3u8 => "Pipe Organ"
+        4u8 => "B3 Leslie Organ"
+        _ => "OFF (Synth)"
+    }
 }
 
 pub fn synth_retro_chip_label(m: u8) -> str {
@@ -2626,7 +2642,56 @@ pub fn SynthParams.presets() -> Vec<SynthParams> {
         SynthParams.preset_nes_2a03_pulse(),
         SynthParams.preset_nes_triangle_bass(),
         SynthParams.preset_gb_dmg_wave(),
+        // Physical Modeling Guitar/Bass & 9-Drawbar Cathedral/Leslie Organ Suite (indices 42..45)
+        SynthParams.preset_karplus_metal_guitar(),
+        SynthParams.preset_karplus_picked_bass(),
+        SynthParams.preset_cathedral_pipe_organ(),
+        SynthParams.preset_leslie_rock_organ(),
     ]
+}
+
+pub fn SynthParams.preset_karplus_metal_guitar() -> SynthParams {
+    SynthParams {
+        preset_name: "Karplus Metal Guitar",
+        filter_cutoff: 6800.0,
+        drive: 0.15,
+        reverb_mix: 0.08,
+        phys_mode: 1u8,
+        pluck_pick_pos: 0.16,
+    }
+}
+
+pub fn SynthParams.preset_karplus_picked_bass() -> SynthParams {
+    SynthParams {
+        preset_name: "Karplus Picked Bass",
+        filter_cutoff: 4200.0,
+        drive: 0.12,
+        reverb_mix: 0.0,
+        phys_mode: 2u8,
+        pluck_pick_pos: 0.28,
+    }
+}
+
+pub fn SynthParams.preset_cathedral_pipe_organ() -> SynthParams {
+    SynthParams {
+        preset_name: "Cathedral Pipe Organ",
+        filter_cutoff: 9000.0,
+        drive: 0.10,
+        reverb_mix: 0.25,
+        phys_mode: 3u8,
+        organ_rotary_fast: false,
+    }
+}
+
+pub fn SynthParams.preset_leslie_rock_organ() -> SynthParams {
+    SynthParams {
+        preset_name: "B3 Leslie Rock Organ",
+        filter_cutoff: 8500.0,
+        drive: 0.45,
+        reverb_mix: 0.14,
+        phys_mode: 4u8,
+        organ_rotary_fast: true,
+    }
 }
 
 pub fn SynthParams.preset_nes_2a03_pulse() -> SynthParams {
@@ -2797,6 +2862,23 @@ pub struct TrackFxParams {
     pub snes_echo_ms: f32 = 128.0
     pub snes_echo_fb: f32 = 0.52
     pub snes_fir_preset: u8 = 0u8 // 0=Warm Hall, 1=Dark Cavern, 2=Bright Arcade, 3=Dreamy Comb
+    // 11. Studio FX V2: Velvet-Noise Convolution Hall + 2-Band Spectral Exciter + 8-Band Cyber Vocoder
+    pub velvet_mix: f32 = 0.0
+    pub velvet_preset: u8 = 0u8   // 0=Gothic Cathedral, 1=Scoring Stage, 2=80s Gated Metal, 3=VGM Cavern
+    pub velvet_predelay_ms: f32 = 18.0
+    pub exciter_amt: f32 = 0.0    // 0..1 2-Band Spectral Harmonic Exciter & Analog Warmth
+    pub vocoder_mix: f32 = 0.0    // 0..1 8-Band Resonant Cyber Vocoder / Talkbox
+    pub vocoder_vowel: f32 = 0.0  // 0..4 (A / E / I / O / U)
+    pub vocoder_shift: f32 = 0.0  // -1..+1 formant frequency scaling
+}
+
+pub fn velvet_preset_label(p: u8) -> str {
+    match p % 4u8 {
+        1u8 => "Scoring Stage"
+        2u8 => "80s Gated Room"
+        3u8 => "VGM Cavern"
+        _ => "Gothic Cathedral"
+    }
 }
 
 pub fn snes_fir_preset_label(p: u8) -> str {
@@ -2814,7 +2896,8 @@ pub fn TrackFxParams.any_active(fx: TrackFxParams) -> bool {
     fx.eq_hpf_hz > 22.0 || fx.eq_lpf_hz < 19500.0 ||
     std.f32.abs(fx.eq_low_db) > 0.1 || std.f32.abs(fx.eq_mid_db) > 0.1 || std.f32.abs(fx.eq_high_db) > 0.1 ||
     fx.dynamic_mud_tamer > 0.01 ||
-    fx.delay_mix > 0.005 || fx.reverb_mix > 0.005 || fx.double_track > 0.005 || fx.vst_fx_enabled || fx.snes_echo_enabled
+    fx.delay_mix > 0.005 || fx.reverb_mix > 0.005 || fx.double_track > 0.005 || fx.vst_fx_enabled || fx.snes_echo_enabled ||
+    fx.velvet_mix > 0.005 || fx.exciter_amt > 0.005 || fx.vocoder_mix > 0.005
 }
 
 /// Master Bus Mastering Chain + Mix Sub-Buses (Drums/Guitars/VGM) + Shared Aux Returns + Reference A/B.
@@ -3171,6 +3254,7 @@ pub struct Track {
     pub macro_param_3: i32 = 2
     pub macro_param_4: i32 = 3
     pub vst_auto_param: i32 = 0
+    pub midi_out_ch: u8 = 0u8        // Hardware MIDI Out forwarding (0=OFF, 1..16=MIDI Ch 1..16)
     pub clips: Vec<PlaylistClip> = []
     pub audio_clips: Vec<AudioClip> = []
     pub audio_clip_paths: Vec<str> = []
@@ -5200,6 +5284,11 @@ pub fn write_synth_json(mut w: std.json.Writer, s: SynthParams) {
         w.field_u64("retro_chip_duty", s.retro_chip_duty.to_u64())
         if std.f32.abs(s.retro_chip_sweep) > 0.005 { w.field_f32("retro_chip_sweep", s.retro_chip_sweep) }
     }
+    if s.phys_mode > 0u8 {
+        w.field_u64("phys_mode", s.phys_mode.to_u64())
+        w.field_f32("pluck_pick_pos", s.pluck_pick_pos)
+        if s.organ_rotary_fast { w.field_bool("organ_rotary_fast", true) }
+    }
     w.end_object()
 }
 
@@ -5388,6 +5477,7 @@ pub fn encode_project_json(p: Project) -> str {
         if tr.keyswitch_enabled { w.field_bool("keyswitch_enabled", true) }
         if tr.keyswitch_profile > 0u8 { w.field_u64("keyswitch_profile", tr.keyswitch_profile.to_u64()) }
         if tr.alt_pick_humanize > 0.005 { w.field_f32("alt_pick_humanize", tr.alt_pick_humanize) }
+        if tr.midi_out_ch > 0u8 { w.field_u64("midi_out_ch", tr.midi_out_ch.to_u64()) }
 
         w.key("fx")
         w.begin_object()
@@ -5450,6 +5540,17 @@ pub fn encode_project_json(p: Project) -> str {
             w.field_f32("snes_echo_ms", tr.fx.snes_echo_ms)
             w.field_f32("snes_echo_fb", tr.fx.snes_echo_fb)
             w.field_u64("snes_fir_preset", tr.fx.snes_fir_preset.to_u64())
+        }
+        if tr.fx.velvet_mix > 0.005 {
+            w.field_f32("velvet_mix", tr.fx.velvet_mix)
+            w.field_u64("velvet_preset", tr.fx.velvet_preset.to_u64())
+            w.field_f32("velvet_predelay_ms", tr.fx.velvet_predelay_ms)
+        }
+        if tr.fx.exciter_amt > 0.005 { w.field_f32("exciter_amt", tr.fx.exciter_amt) }
+        if tr.fx.vocoder_mix > 0.005 {
+            w.field_f32("vocoder_mix", tr.fx.vocoder_mix)
+            w.field_f32("vocoder_vowel", tr.fx.vocoder_vowel)
+            if std.f32.abs(tr.fx.vocoder_shift) > 0.005 { w.field_f32("vocoder_shift", tr.fx.vocoder_shift) }
         }
         w.end_object()
 
@@ -5767,6 +5868,9 @@ pub fn decode_synth_value(v: std.json.Value) -> SynthParams {
         retro_chip_mode: (j_u64(v, "retro_chip_mode", 0u64) % 6u64).to_u8(),
         retro_chip_duty: (j_u64(v, "retro_chip_duty", 2u64) % 4u64).to_u8(),
         retro_chip_sweep: std.f32.clamp(j_f32(v, "retro_chip_sweep", 0.0), -1.0, 1.0),
+        phys_mode: (j_u64(v, "phys_mode", 0u64) % 5u64).to_u8(),
+        pluck_pick_pos: std.f32.clamp(j_f32(v, "pluck_pick_pos", 0.22), 0.08, 0.50),
+        organ_rotary_fast: j_bool(v, "organ_rotary_fast", false),
     }
 }
 
@@ -5975,6 +6079,13 @@ pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
                         snes_echo_ms: std.f32.clamp(j_f32(fv, "snes_echo_ms", 128.0), 16.0, 240.0),
                         snes_echo_fb: std.f32.clamp(j_f32(fv, "snes_echo_fb", 0.52), 0.0, 0.88),
                         snes_fir_preset: (j_u64(fv, "snes_fir_preset", 0u64) % 4u64).to_u8(),
+                        velvet_mix: std.f32.clamp(j_f32(fv, "velvet_mix", 0.0), 0.0, 1.0),
+                        velvet_preset: (j_u64(fv, "velvet_preset", 0u64) % 4u64).to_u8(),
+                        velvet_predelay_ms: std.f32.clamp(j_f32(fv, "velvet_predelay_ms", 18.0), 0.0, 80.0),
+                        exciter_amt: std.f32.clamp(j_f32(fv, "exciter_amt", 0.0), 0.0, 1.0),
+                        vocoder_mix: std.f32.clamp(j_f32(fv, "vocoder_mix", 0.0), 0.0, 1.0),
+                        vocoder_vowel: std.f32.clamp(j_f32(fv, "vocoder_vowel", 0.0), 0.0, 4.0),
+                        vocoder_shift: std.f32.clamp(j_f32(fv, "vocoder_shift", 0.0), -1.0, 1.0),
                     }
                 }
 
@@ -6152,6 +6263,7 @@ pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
                     macro_param_3: std.num.min(j_u64(tv, "macro_param_3", 2u64), 4096u64).to_i32(),
                     macro_param_4: std.num.min(j_u64(tv, "macro_param_4", 3u64), 4096u64).to_i32(),
                     vst_auto_param: std.num.min(j_u64(tv, "vst_auto_param", 0u64), 4096u64).to_i32(),
+                    midi_out_ch: std.num.clamp(j_u64(tv, "midi_out_ch", 0u64), 0u64, 16u64).to_u8(),
                     clips: move clips,
                     audio_clips: move aclips,
                     audio_clip_paths: move apaths,

@@ -1,0 +1,1567 @@
+namespace requiem_dsp
+
+// ============================================================================
+// PHYSICAL MODELING DSP MODULE:
+//   1. KarplusPluckSynth   — 8-Voice Polyphonic Extended Karplus-Strong
+//                            Electric Guitar & Picked Metal Bass
+//                            (Pick-Position Comb Filter, Linear + Fractional
+//                            Thiran Allpass Sub-Sample Tuning, Exact Loop-LP
+//                            Phase Compensation, Normal / Palm-Mute / Dead-Ghost
+//                            / Pinch-Harmonic Articulations, Stereo Pickup Spread)
+//   2. CathedralOrganSynth — 12-Voice Polyphonic 9-Drawbar Gothic Pipe Organ
+//                            & Rock B3 Tonewheel Organ + Built-In Stereo Leslie
+//                            Rotary Speaker (Slow Chorale 0.8 Hz <-> Fast
+//                            Tremolo 6.2 Hz with Quadrature Stereo AM & Doppler)
+//
+// 100% Zero-Allocation Real-Time Audio Path, Denormal-Flushed, NaN-Safe.
+// ============================================================================
+
+pub const PHYS_MAX_VOICES: u64 = 8u64
+pub const PHYS_DELAY_LEN: u64 = 4096u64
+pub const PHYS_DELAY_MASK: u64 = 4095u64
+
+pub const ORGAN_MAX_VOICES: u64 = 12u64
+pub const ORGAN_LUT_SIZE: u64 = 4096u64
+pub const ORGAN_LESLIE_DELAY_LEN: u64 = 256u64
+pub const ORGAN_LESLIE_DELAY_MASK: u64 = 255u64
+
+priv fn pm_flush_denorm(x: f32) -> f32 {
+    if std.f32.abs(x) < 0.00000000000000000001 { 0.0 } else { x }
+}
+
+priv fn pm_sanitize(x: f32) -> f32 {
+    if x != x || std.f32.abs(x) > 1000000.0 { 0.0 } else { pm_flush_denorm(x) }
+}
+
+/// High-accuracy minimax atan(u) for u in [0, 1] (max error < 5e-5 rad).
+priv fn pm_atan_unit(u: f32) -> f32 {
+    let u2 = u * u
+    u * (0.9998660 + u2 * (-0.3302995 + u2 * (0.1801410 + u2 * (-0.0851330 + u2 * 0.0208351))))
+}
+
+/// Accurate first-quadrant atan2(y, x) for y >= 0, x >= 0.
+priv fn pm_atan2_pos(y: f32, x: f32) -> f32 {
+    if y <= 0.0 {
+        return 0.0
+    }
+    if x <= 0.0 {
+        return std.f32.PI * 0.5
+    }
+    if y <= x {
+        pm_atan_unit(y / x)
+    } else {
+        std.f32.PI * 0.5 - pm_atan_unit(x / y)
+    }
+}
+
+/// Exact phase delay (in samples) of the 1-pole loop lowpass H(z) = (1 - a) / (1 - a*z^-1)
+/// at normalized angular frequency w = TAU * f0 / sr.
+priv fn pm_onepole_phase_delay(a: f32, w: f32) -> f32 {
+    if a <= 0.00001 || w <= 0.00001 {
+        return 0.0
+    }
+    let y = a * std.f32.sin(w)
+    let x = 1.0 - a * std.f32.cos(w)
+    let phi = pm_atan2_pos(y, x)
+    phi / w
+}
+
+/// Read linearly interpolated tap from a power-of-two ring buffer (`len` must be a power of 2).
+priv fn pm_read_delay_pow2(buf: [f32], mask: u64, write_idx: u64, delay_samps: f32) -> f32 {
+    let max_d = (mask - 2u64).to_f32()
+    let d = std.f32.clamp(delay_samps, 1.0, max_d)
+    let d_int = std.f32.floor(d).to_u64()
+    let frac = d - d_int.to_f32()
+    let i0 = (write_idx + mask + 1u64 - d_int) & mask
+    let i1 = (i0 + mask) & mask
+    buf[i0] + (buf[i1] - buf[i0]) * frac
+}
+
+/// Deterministic PRNG noise in [-1.0, 1.0].
+priv fn pm_rand_bipolar(seed: u32) -> (f32, u32) {
+    let next = lcg_next(seed)
+    let u = ((next >> 8u32) & 0x00FFFFFFu32).to_f32() * (1.0 / 8388608.0) - 1.0
+    (u, next)
+}
+
+// ============================================================================
+// 1. KARPLUS-STRONG ELECTRIC GUITAR & PICKED METAL BASS (8 VOICES)
+// ============================================================================
+
+priv struct KarplusVoice {
+    active: bool = false
+    releasing: bool = false
+    fast_release: bool = false
+    pitch: u8 = 60u8
+    fine_pitch: f32 = 0.0
+    velocity: f32 = 0.8
+    articulation: u8 = 0u8
+    bass_mode: bool = false
+    f0: f32 = 220.0
+    base_delay_m: f32 = 200.0
+    pick_pos: f32 = 0.18
+    pan_l: f32 = 0.7071
+    pan_r: f32 = 0.7071
+    age: f32 = 0.0
+    // Smooth attack de-click & finger-lift release damping ramp
+    attack_env: f32 = 0.0
+    release_damp: f32 = 0.0
+    fade_env: f32 = 1.0
+    energy_env: f32 = 0.0
+    // Pre-allocated 2048-sample waveguide delay line (zero RT allocation!)
+    delay_buf: Vec<f32>
+    write_idx: u64 = 0u64
+    // 1st-order Thiran fractional allpass state
+    ap_x1: f32 = 0.0
+    ap_y1: f32 = 0.0
+    // Loop damping 1-pole lowpass state
+    lp_y1: f32 = 0.0
+    // Magnetic pickup warmth / body tone state
+    body_lp: f32 = 0.0
+    // Subtle vibrato phase (driven by mod wheel)
+    vib_phase: f32 = 0.0
+}
+
+priv fn KarplusVoice.new(slot_idx: u64) -> KarplusVoice {
+    // Gentle stereo spread across the 8 string voices (centered, natural double-tracked feel)
+    let pan_table: f32 = match slot_idx % 8u64 {
+        0u64 => -0.14,
+        1u64 => 0.14,
+        2u64 => -0.22,
+        3u64 => 0.22,
+        4u64 => -0.08,
+        5u64 => 0.08,
+        6u64 => -0.18,
+        _ => 0.18,
+    }
+    let ang = (pan_table + 1.0) * 0.25 * std.f32.PI
+    KarplusVoice {
+        delay_buf: Vec.filled(PHYS_DELAY_LEN, 0.0f32),
+        pan_l: std.f32.cos(ang),
+        pan_r: std.f32.sin(ang),
+    }
+}
+
+priv fn KarplusVoice.kill(mut v: KarplusVoice) {
+    v.active = false
+    v.releasing = false
+    v.fast_release = false
+    v.attack_env = 0.0
+    v.release_damp = 0.0
+    v.fade_env = 0.0
+    v.energy_env = 0.0
+    v.ap_x1 = 0.0
+    v.ap_y1 = 0.0
+    v.lp_y1 = 0.0
+    v.body_lp = 0.0
+}
+
+pub struct KarplusPluckSynth {
+    sample_rate: f32
+    voices: Vec<KarplusVoice>
+    prng_state: u32 = 0x51A7B3D9u32
+    // Output 20 Hz DC blockers (outside waveguide loop -> zero pitch shift!)
+    dc_x_l: f32 = 0.0
+    dc_y_l: f32 = 0.0
+    dc_x_r: f32 = 0.0
+    dc_y_r: f32 = 0.0
+    // Live expression: pitch bend, mod wheel vibrato, sustain pedal, FL slide
+    live_pb_st: f32 = 0.0
+    live_mw: f32 = 0.0
+    sustain_held: bool = false
+    auto_pb_st: f32 = 0.0
+    auto_mw: f32 = 0.0
+    slide_offset_st: f32 = 0.0
+    slide_target_st: f32 = 0.0
+    slide_rate_st: f32 = 0.0
+    slide_rem_sec: f32 = 0.0
+}
+
+pub fn KarplusPluckSynth.new(sample_rate: f32) -> KarplusPluckSynth {
+    let sr = std.f32.max(sample_rate, 8000.0)
+    let voices: Vec<KarplusVoice> = Vec.with_capacity(PHYS_MAX_VOICES)
+    for i in 0u64..PHYS_MAX_VOICES {
+        voices.push(KarplusVoice.new(i))
+    }
+    KarplusPluckSynth {
+        sample_rate: sr,
+        voices,
+    }
+}
+
+/// Trigger a plucked guitar/bass string with full articulation control (zero allocation).
+/// - `articulation`: 0 = Normal, 1 = Palm Mute, 2 = Dead / Ghost, 3 = Pinch Harmonic
+/// - `pick_pos`: 0.08..0.50 (near bridge = bright metal twang, near neck = warm round bass)
+/// - `bass_mode`: true = heavier gauge picked metal bass + deeper fundamental + magnetic warmth
+pub fn KarplusPluckSynth.note_on_art(
+    mut s: KarplusPluckSynth,
+    pitch: u8,
+    velocity: f32,
+    fine_pitch: f32,
+    articulation: u8,
+    pick_pos: f32,
+    bass_mode: bool,
+) {
+    let slot: u64 = 0u64
+    let found = false
+    for i in 0..s.voices.len() {
+        if !s.voices[i].active {
+            slot = i
+            found = true
+            break
+        }
+    }
+    if !found {
+        // Steal quietest releasing voice first, otherwise oldest held voice
+        let best_e: f32 = 999.0
+        let found_rel = false
+        for i in 0..s.voices.len() {
+            if s.voices[i].releasing && s.voices[i].energy_env < best_e {
+                best_e = s.voices[i].energy_env
+                slot = i
+                found_rel = true
+            }
+        }
+        if !found_rel {
+            let best_age: f32 = -1.0
+            for i in 0..s.voices.len() {
+                if s.voices[i].age > best_age {
+                    best_age = s.voices[i].age
+                    slot = i
+                }
+            }
+        }
+    }
+
+    let sr = s.sample_rate
+    let vel = std.f32.clamp(pm_sanitize(velocity), 0.05, 1.0)
+    let fp = std.f32.clamp(pm_sanitize(fine_pitch), -24.0, 24.0)
+    let art = articulation % 4u8
+    let ppos = std.f32.clamp(pm_sanitize(pick_pos), 0.08, 0.50)
+
+    // Base frequency from MIDI + fine_pitch
+    let base_hz = midi_f_to_hz(pitch.to_f32() + fp)
+    // Pinch Harmonic (art == 3): excite harmonic node at 3x (+19 st) or 2x (+12 st) for high frets
+    let eff_hz = if art == 3u8 {
+        let mult: f32 = if pitch >= 72u8 { 2.0 } else { 3.0 }
+        std.f32.clamp(base_hz * mult, 60.0, sr * 0.28)
+    } else {
+        std.f32.clamp(base_hz, 26.0, sr * 0.28)
+    }
+
+    // Period length in samples
+    let period = std.f32.clamp(sr / eff_hz, 6.0, (PHYS_DELAY_LEN - 6u64).to_f32())
+    let fill_len = std.num.min(std.num.max(std.f32.floor(period + 2.0).to_u64(), 8u64), PHYS_DELAY_LEN - 2u64)
+
+    // Pick-position comb delay in samples (beta * period)
+    let comb_d = std.num.max(std.f32.floor(ppos * period + 0.5).to_u64(), 1u64)
+    let comb_d_clamped = std.num.min(comb_d, fill_len - 1u64)
+
+    // Pick stiffness / hardness 1-pole LP cutoff (higher velocity = brighter pick snap)
+    let stiff_fc: f32 = if art == 2u8 {
+        950.0 + vel * 650.0
+    } else if art == 1u8 {
+        1400.0 + vel * 1400.0
+    } else if art == 3u8 {
+        5200.0 + vel * 6500.0
+    } else if bass_mode {
+        1150.0 + vel * 2400.0
+    } else {
+        2400.0 + vel * 5800.0
+    }
+    let stiff_a = std.f32.clamp(std.f32.exp(-std.f32.TAU * stiff_fc / sr), 0.05, 0.96)
+    let stiff_b = 1.0 - stiff_a
+
+    // Clear entire delay line (zero stale state, zero allocation)
+    for i in 0u64..PHYS_DELAY_LEN {
+        s.voices[slot].delay_buf[i] = 0.0
+    }
+
+    // Step 1: Fill excitation window with filtered deterministic pick noise + gauge fundamental
+    let lp_exc: f32 = 0.0
+    let seed = lcg_next(s.prng_state ^ (pitch.to_u32() * 40503u32 + 17u32))
+    let inv_p = 1.0 / period
+    let fund_amt: f32 = if bass_mode {
+        if art == 2u8 { 0.14 } else { 0.36 }
+    } else if art == 3u8 {
+        0.48
+    } else if art == 1u8 {
+        0.18
+    } else if art == 2u8 {
+        0.08
+    } else {
+        0.14
+    }
+
+    // Write raw stiffness-filtered noise into delay_buf[0..fill_len]
+    for i in 0u64..fill_len {
+        let r = pm_rand_bipolar(seed)
+        seed = r.1
+        lp_exc = stiff_b * r.0 + stiff_a * lp_exc
+        // Subtle window envelope on dead/ghost notes for percussive fret thud
+        let env_w: f32 = if art == 2u8 {
+            std.f32.exp(-3.2 * (i.to_f32() / fill_len.to_f32()))
+        } else {
+            1.0
+        }
+        s.voices[slot].delay_buf[i] = lp_exc * env_w
+    }
+    s.prng_state = seed
+
+    // Step 2: Apply pick-position comb filter IN-PLACE (backward pass so zero scratch allocation!)
+    // y[i] = x[i] - comb_mix * x[i - comb_d]
+    let comb_mix: f32 = if art == 3u8 { 0.55 } else { 0.88 }
+    let idx = fill_len
+    while idx > comb_d_clamped {
+        idx -= 1u64
+        let raw_cur = s.voices[slot].delay_buf[idx]
+        let raw_del = s.voices[slot].delay_buf[idx - comb_d_clamped]
+        s.voices[slot].delay_buf[idx] = raw_cur - comb_mix * raw_del
+    }
+
+    // Step 3: Blend in strong gauge fundamental (and 2nd harmonic shimmer for pinch harmonics)
+    // and compute mean + RMS for consistent loudness & zero-DC initialization
+    let sum: f32 = 0.0
+    for i in 0u64..fill_len {
+        let ph = (i.to_f32() * inv_p) * std.f32.TAU
+        let extra: f32 = std.f32.sin(ph) * fund_amt
+        if art == 3u8 {
+            extra += std.f32.sin(ph * 2.0) * 0.22
+        } else if bass_mode && art != 2u8 {
+            extra += std.f32.sin(ph * 2.0) * 0.12
+        }
+        let v_s = s.voices[slot].delay_buf[i] + extra
+        s.voices[slot].delay_buf[i] = v_s
+        sum += v_s
+    }
+    let mean = sum / fill_len.to_f32()
+    let sum_sq: f32 = 0.0
+    for i in 0u64..fill_len {
+        let c = s.voices[slot].delay_buf[i] - mean
+        s.voices[slot].delay_buf[i] = c
+        sum_sq += c * c
+    }
+    let rms = std.f32.sqrt(sum_sq / fill_len.to_f32()) + 0.0001
+    // Normalize initial string amplitude cleanly scaled by velocity (and extra punch for bass)
+    let target_rms: f32 = if art == 2u8 {
+        0.34 * vel
+    } else if art == 3u8 {
+        0.46 * vel
+    } else if bass_mode {
+        0.54 * vel
+    } else {
+        0.48 * vel
+    }
+    let norm = std.f32.min(target_rms / rms, 4.5)
+    for i in 0u64..fill_len {
+        s.voices[slot].delay_buf[i] = std.f32.clamp(s.voices[slot].delay_buf[i] * norm, -1.35, 1.35)
+    }
+
+    // Place write_idx right after the filled period so delay read M fetches sample 0 first!
+    s.voices[slot].write_idx = fill_len & PHYS_DELAY_MASK
+    s.voices[slot].active = true
+    s.voices[slot].releasing = false
+    s.voices[slot].fast_release = false
+    s.voices[slot].pitch = pitch
+    s.voices[slot].fine_pitch = fine_pitch
+    s.voices[slot].velocity = vel
+    s.voices[slot].articulation = art
+    s.voices[slot].bass_mode = bass_mode
+    s.voices[slot].f0 = eff_hz
+    s.voices[slot].pick_pos = ppos
+    s.voices[slot].base_delay_m = std.f32.max(std.f32.floor(period - 1.2), 3.0)
+    s.voices[slot].age = 0.0
+    s.voices[slot].attack_env = 0.0
+    s.voices[slot].release_damp = 0.0
+    s.voices[slot].fade_env = 1.0
+    s.voices[slot].energy_env = target_rms
+    s.voices[slot].ap_x1 = 0.0
+    s.voices[slot].ap_y1 = 0.0
+    s.voices[slot].lp_y1 = 0.0
+    s.voices[slot].body_lp = 0.0
+    s.voices[slot].vib_phase = 0.0
+
+    // Reset any pending FL slide on fresh note attack
+    s.slide_offset_st = 0.0
+    s.slide_target_st = 0.0
+    s.slide_rate_st = 0.0
+    s.slide_rem_sec = 0.0
+}
+
+pub fn KarplusPluckSynth.note_on(mut s: KarplusPluckSynth, pitch: u8, velocity: f32) {
+    s.note_on_art(pitch, velocity, 0.0, 0u8, 0.18, false)
+}
+
+/// Smooth finger-lift fretboard damping (zero clicks).
+pub fn KarplusPluckSynth.note_off(mut s: KarplusPluckSynth, pitch: u8) {
+    for v in mut s.voices {
+        if v.active && v.pitch == pitch && !v.releasing {
+            v.releasing = true
+            v.fast_release = false
+        }
+    }
+}
+
+/// Fast mute damping for staccato / immediate stop (zero clicks).
+pub fn KarplusPluckSynth.note_off_immediate(mut s: KarplusPluckSynth, pitch: u8) {
+    for v in mut s.voices {
+        if v.active && v.pitch == pitch {
+            v.releasing = true
+            v.fast_release = true
+        }
+    }
+}
+
+pub fn KarplusPluckSynth.slide_to(
+    mut s: KarplusPluckSynth,
+    target_pitch: u8,
+    fine_pitch: f32,
+    _velocity: f32,
+    dur_sec: f32,
+) {
+    let base_p: f32 = -1.0
+    for v in s.voices {
+        if v.active && !v.releasing {
+            base_p = v.pitch.to_f32() + v.fine_pitch
+        }
+    }
+    if base_p < 0.0 {
+        return
+    }
+    let tgt_st = (target_pitch.to_f32() + fine_pitch) - base_p
+    let d = std.f32.max(pm_sanitize(dur_sec), 0.015)
+    s.slide_target_st = tgt_st
+    s.slide_rate_st = (tgt_st - s.slide_offset_st) / d
+    s.slide_rem_sec = d
+}
+
+pub fn KarplusPluckSynth.set_pitch_bend(mut s: KarplusPluckSynth, norm: f32) {
+    s.live_pb_st = std.f32.clamp(pm_sanitize(norm), -1.0, 1.0) * 2.0
+}
+
+pub fn KarplusPluckSynth.set_mod_wheel(mut s: KarplusPluckSynth, norm: f32) {
+    s.live_mw = std.f32.clamp(pm_sanitize(norm), 0.0, 1.0)
+}
+
+pub fn KarplusPluckSynth.set_sustain(mut s: KarplusPluckSynth, held: bool) {
+    s.sustain_held = held
+    if !held {
+        for v in mut s.voices {
+            if v.active && v.releasing { v.fast_release = false }
+        }
+    }
+}
+
+pub fn KarplusPluckSynth.set_auto_expression(mut s: KarplusPluckSynth, pb_st: f32, mw: f32) {
+    s.auto_pb_st = std.f32.clamp(pm_sanitize(pb_st), -12.0, 12.0)
+    s.auto_mw = std.f32.clamp(pm_sanitize(mw), 0.0, 1.0)
+}
+
+pub fn KarplusPluckSynth.panic(mut s: KarplusPluckSynth) {
+    for v in mut s.voices {
+        v.kill()
+    }
+    s.dc_x_l = 0.0
+    s.dc_y_l = 0.0
+    s.dc_x_r = 0.0
+    s.dc_y_r = 0.0
+    s.slide_offset_st = 0.0
+    s.slide_target_st = 0.0
+    s.slide_rate_st = 0.0
+    s.slide_rem_sec = 0.0
+}
+
+pub fn KarplusPluckSynth.reset(mut s: KarplusPluckSynth) {
+    s.panic()
+}
+
+pub fn KarplusPluckSynth.active_voices(s: KarplusPluckSynth) -> u64 {
+    let count: u64 = 0u64
+    for v in s.voices {
+        if v.active {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Render 8-voice polyphonic extended Karplus-Strong guitar/bass audio,
+/// accumulating (`+=`) into `out_l` and `out_r`.
+pub fn KarplusPluckSynth.render_block(
+    mut s: KarplusPluckSynth,
+    brightness: f32,
+    pick_pos: f32,
+    bass_mode: bool,
+    mut out_l: [f32],
+    mut out_r: [f32],
+    gain_l: f32,
+    gain_r: f32,
+) {
+    let n = std.num.min(out_l.len(), out_r.len())
+    if n == 0u64 {
+        return
+    }
+    let sr = s.sample_rate
+    let inv_sr = 1.0 / sr
+    let br = std.f32.clamp(pm_sanitize(brightness), 0.0, 1.0)
+    let ppos_rt = std.f32.clamp(pm_sanitize(pick_pos), 0.08, 0.50)
+
+    let atk_step = inv_sr / 0.0018
+    let rel_ramp_norm = inv_sr / 0.028
+    let rel_ramp_fast = inv_sr / 0.008
+    let env_track = std.f32.exp(-inv_sr / 0.018)
+    let dc_r = std.f32.clamp(1.0 - (std.f32.TAU * 20.0 * inv_sr), 0.90, 0.9996)
+    let vib_inc = 5.4 * inv_sr
+    let tot_mw = std.f32.clamp(s.auto_mw + s.live_mw, 0.0, 1.0)
+    let vib_depth_st = tot_mw * 0.32
+    let body_a = std.f32.exp(-std.f32.TAU * 320.0 * inv_sr)
+    let body_b = 1.0 - body_a
+    let sr_ref_ratio = 44100.0 / sr
+
+    for fi in 0..n {
+        if s.slide_rem_sec > 0.0 {
+            s.slide_offset_st += s.slide_rate_st * inv_sr
+            s.slide_rem_sec -= inv_sr
+            if s.slide_rem_sec <= 0.0 {
+                s.slide_offset_st = s.slide_target_st
+                s.slide_rem_sec = 0.0
+            }
+        }
+        let expr_mult = std.f32.exp2((s.auto_pb_st + s.live_pb_st + s.slide_offset_st) / 12.0)
+
+        let sum_l: f32 = 0.0
+        let sum_r: f32 = 0.0
+
+        for vi in 0..s.voices.len() {
+            if !s.voices[vi].active {
+                continue
+            }
+
+            let is_bass = bass_mode || s.voices[vi].bass_mode
+            let art = s.voices[vi].articulation
+            s.voices[vi].age += inv_sr
+
+            // Smooth anti-click attack ramp (~1.8 ms)
+            if s.voices[vi].attack_env < 1.0 {
+                s.voices[vi].attack_env = std.f32.min(s.voices[vi].attack_env + atk_step, 1.0)
+            }
+
+            // Finger-lift release damping ramp
+            if s.voices[vi].releasing {
+                let r_step = if s.voices[vi].fast_release { rel_ramp_fast } else { rel_ramp_norm }
+                s.voices[vi].release_damp = std.f32.min(s.voices[vi].release_damp + r_step, 1.0)
+                if s.voices[vi].energy_env < 0.0025 {
+                    let fade_step = if s.voices[vi].fast_release { inv_sr / 0.010 } else { inv_sr / 0.025 }
+                    s.voices[vi].fade_env = std.f32.max(s.voices[vi].fade_env - fade_step, 0.0)
+                    if s.voices[vi].fade_env <= 0.0001 {
+                        s.voices[vi].kill()
+                        continue
+                    }
+                }
+            }
+
+            // Mod-wheel expressive vibrato (delayed onset so attacks are dead-on in tune)
+            let eff_freq = s.voices[vi].f0 * expr_mult
+            if vib_depth_st > 0.001 {
+                s.voices[vi].vib_phase += vib_inc
+                if s.voices[vi].vib_phase >= 1.0 {
+                    s.voices[vi].vib_phase -= 1.0
+                }
+                let vib_ramp = std.f32.clamp((s.voices[vi].age - 0.05) * 4.5, 0.0, 1.0)
+                let vib_st = std.f32.sin(s.voices[vi].vib_phase * std.f32.TAU) * vib_depth_st * vib_ramp
+                eff_freq *= std.f32.exp2(vib_st / 12.0)
+            }
+            eff_freq = std.f32.clamp(eff_freq, 26.0, sr * 0.28)
+
+            // Loop lowpass cutoff per articulation + brightness + release finger damping
+            let lp_fc: f32 = match art {
+                1u8 => 580.0 + br * 340.0,                           // Palm Mute: tight ~750 Hz dark chug!
+                2u8 => 850.0 + br * 450.0,                           // Dead / Ghost: muted fret thud
+                3u8 => 5500.0 + br * 9500.0,                         // Pinch Harmonic: screaming upper sustain
+                _ => if is_bass {
+                    1300.0 + br * 6200.0
+                } else {
+                    2200.0 + br * 11800.0
+                },
+            }
+            // Finger-lift release gently darkens the string as the finger leaves the fret
+            let rd = s.voices[vi].release_damp
+            let eff_lp_fc = std.f32.clamp(lp_fc * (1.0 - rd * 0.68), 320.0, sr * 0.42)
+            let lp_a = std.f32.clamp(std.f32.exp(-std.f32.TAU * eff_lp_fc * inv_sr), 0.02, 0.94)
+
+            // Exact total period & exact 1-pole loop-LP phase delay compensation!
+            let total_delay = std.f32.clamp(sr / eff_freq, 6.0, (PHYS_DELAY_LEN - 5u64).to_f32())
+            let w_rad = std.f32.TAU * eff_freq * inv_sr
+            let mut_lp_a = lp_a
+            let tau_lp = pm_onepole_phase_delay(mut_lp_a, w_rad)
+            // Keep safe delay headroom on very high notes + dark palm mutes
+            if tau_lp > total_delay - 3.6 {
+                mut_lp_a = std.f32.min(mut_lp_a, 0.55)
+                tau_lp = pm_onepole_phase_delay(mut_lp_a, w_rad)
+            }
+            let lp_b = 1.0 - mut_lp_a
+
+            // Split remaining delay into Linear Delay + 1st-Order Thiran Allpass!
+            // On static notes, base_delay_m is exact integer (zero linear HF damping) while Thiran handles
+            // the full fractional delay with unity allpass magnitude. During bends/slides, d_ap clamps
+            // smoothly in [0.55, 1.65] and d_lin glides continuously with zero integer-jump clicks!
+            let d_rem = std.f32.clamp(total_delay - tau_lp, 3.0, (PHYS_DELAY_LEN - 4u64).to_f32())
+            let raw_ap = d_rem - s.voices[vi].base_delay_m
+            let d_ap = std.f32.clamp(raw_ap, 0.55, 1.65)
+            let d_lin = std.f32.clamp(d_rem - d_ap, 2.0, (PHYS_DELAY_LEN - 4u64).to_f32())
+            let eta = (1.0 - d_ap) / (1.0 + d_ap)
+
+            // Read string delay line at d_lin
+            let w_idx = s.voices[vi].write_idx
+            let x_del = pm_read_delay_pow2(s.voices[vi].delay_buf.view_of(), PHYS_DELAY_MASK, w_idx, d_lin)
+
+            // 1st-order Thiran fractional allpass filter: y[n] = eta*x[n] + x[n-1] - eta*y[n-1]
+            let x_ap = pm_sanitize(eta * x_del + s.voices[vi].ap_x1 - eta * s.voices[vi].ap_y1)
+            s.voices[vi].ap_x1 = pm_flush_denorm(x_del)
+            s.voices[vi].ap_y1 = x_ap
+
+            // Loop damping 1-pole lowpass
+            let lp_y = pm_sanitize(lp_b * x_ap + mut_lp_a * s.voices[vi].lp_y1)
+            s.voices[vi].lp_y1 = lp_y
+
+            // Per-period feedback gain scaled by pitch, articulation, sample rate & finger-lift release
+            let f_clamp = std.f32.clamp(eff_freq, 35.0, 1400.0)
+            let pitch_exp = std.f32.pow(220.0 / f_clamp, 0.34)
+            let base_fb: f32 = match art {
+                1u8 => std.f32.pow(0.962, std.f32.pow(220.0 / f_clamp, 0.28)),  // Palm Mute: tight chug
+                2u8 => std.f32.pow(0.890, std.f32.pow(220.0 / f_clamp, 0.20)),  // Dead / Ghost: fast thud
+                3u8 => std.f32.pow(0.9974, pitch_exp),                          // Pinch Harmonic: singing sustain
+                _ => {
+                    let norm_base: f32 = if is_bass { 0.9970 } else { 0.9965 }
+                    std.f32.pow(norm_base, pitch_exp)
+                }
+            }
+            // Subtle SR compensation so decay time stays consistent across 44.1 / 48 / 96 kHz
+            let sr_comp = std.f32.clamp(1.0 + (1.0 - sr_ref_ratio) * 0.0004, 0.9990, 1.0008)
+            let target_rel_fb: f32 = if s.voices[vi].fast_release { 0.80 } else { 0.885 }
+            let fb = std.f32.clamp(base_fb * sr_comp * (1.0 - rd) + target_rel_fb * rd, 0.72, 0.9988)
+
+            // Write damped sample back into waveguide loop
+            let y_loop = pm_sanitize(lp_y * fb)
+            s.voices[vi].delay_buf[w_idx] = y_loop
+            s.voices[vi].write_idx = (w_idx + 1u64) & PHYS_DELAY_MASK
+
+            // Track RMS energy for clean voice retirement
+            let abs_y = std.f32.abs(y_loop)
+            s.voices[vi].energy_env = pm_flush_denorm(s.voices[vi].energy_env * env_track + abs_y * (1.0 - env_track))
+            if !s.voices[vi].releasing && s.voices[vi].age > 0.18 && s.voices[vi].energy_env < 0.00018 {
+                s.voices[vi].kill()
+                continue
+            }
+
+            // Secondary magnetic pickup tap along the string for stereo width & rich pickup tone
+            let pickup_d = std.f32.clamp(total_delay * (0.14 + ppos_rt * 0.28), 2.0, (PHYS_DELAY_LEN - 4u64).to_f32())
+            let pickup_tap = pm_read_delay_pow2(s.voices[vi].delay_buf.view_of(), PHYS_DELAY_MASK, w_idx, pickup_d)
+
+            let sig = y_loop
+            if is_bass {
+                // Magnetic bass pickup warmth + reinforced low-end body
+                s.voices[vi].body_lp = pm_flush_denorm(body_b * sig + body_a * s.voices[vi].body_lp)
+                sig = std.f32.tanh((sig + s.voices[vi].body_lp * 0.42) * 1.18) * 0.96
+            } else {
+                // Electric humbucker crisp output with gentle transient taming
+                sig = std.f32.tanh(sig * 1.08) * 0.96
+            }
+
+            let out_env = s.voices[vi].attack_env * s.voices[vi].fade_env * 0.62
+            let mono_v = sig * out_env
+            let side_v = (sig - pickup_tap * 0.35) * out_env * 0.14
+            sum_l += mono_v * s.voices[vi].pan_l + side_v
+            sum_r += mono_v * s.voices[vi].pan_r - side_v
+        }
+
+        // Output 20 Hz DC blockers
+        let dl = pm_sanitize(sum_l - s.dc_x_l + dc_r * s.dc_y_l)
+        s.dc_x_l = pm_flush_denorm(sum_l)
+        s.dc_y_l = dl
+
+        let dr = pm_sanitize(sum_r - s.dc_x_r + dc_r * s.dc_y_r)
+        s.dc_x_r = pm_flush_denorm(sum_r)
+        s.dc_y_r = dr
+
+        out_l[fi] += dl * gain_l
+        out_r[fi] += dr * gain_r
+    }
+}
+
+// ============================================================================
+// 2. CATHEDRAL PIPE ORGAN & ROCK B3 TONEWHEEL + STEREO LESLIE ROTARY (12 VOICES)
+// ============================================================================
+
+priv fn pm_build_sine_lut() -> Vec<f32> {
+    let lut: Vec<f32> = Vec.with_capacity(ORGAN_LUT_SIZE + 1u64)
+    for i in 0u64..=ORGAN_LUT_SIZE {
+        let ph = (i.to_f32() / ORGAN_LUT_SIZE.to_f32()) * std.f32.TAU
+        lut.push(std.f32.sin(ph))
+    }
+    lut
+}
+
+/// Fast interpolated lookup from [0.0, 1.0) phase into 4096-entry sine LUT.
+priv fn pm_lut_sin(phase: f32, lut: [f32]) -> f32 {
+    let p = phase - std.f32.floor(phase)
+    let pos = p * ORGAN_LUT_SIZE.to_f32()
+    let i0 = std.f32.floor(pos).to_u64() & (ORGAN_LUT_SIZE - 1u64)
+    let frac = pos - std.f32.floor(pos)
+    lut[i0] + (lut[i0 + 1u64] - lut[i0]) * frac
+}
+
+/// Smooth Nyquist fade below 0.45 * sample_rate so drawbars are strictly bandlimited.
+priv fn pm_bandlimit_gain(freq_hz: f32, sr: f32) -> f32 {
+    let hi = sr * 0.45
+    let lo = sr * 0.40
+    if freq_hz >= hi {
+        0.0
+    } else if freq_hz <= lo {
+        1.0
+    } else {
+        (hi - freq_hz) / (hi - lo)
+    }
+}
+
+priv struct OrganVoice {
+    active: bool = false
+    pitch: u8 = 60u8
+    velocity: f32 = 0.85
+    f0: f32 = 261.63
+    age: f32 = 0.0
+    // Envelope stage: 0=Idle, 1=Attack, 2=Sustain, 3=Release
+    env_stage: u8 = 0u8
+    env_val: f32 = 0.0
+    fast_release: bool = false
+    // 9 classic drawbar phase accumulators [0, 1):
+    // 16' (0.5x), 5 1/3' (1.498x), 8' (1x), 4' (2x), 2 2/3' (2.996x),
+    // 2' (4x), 1 3/5' (5.039x), 1 1/3' (5.993x), 1' (8x)
+    ph0: f32 = 0.0
+    ph1: f32 = 0.0
+    ph2: f32 = 0.0
+    ph3: f32 = 0.0
+    ph4: f32 = 0.0
+    ph5: f32 = 0.0
+    ph6: f32 = 0.0
+    ph7: f32 = 0.0
+    ph8: f32 = 0.0
+    // Pipe chiff (cathedral) / key-click & B3 3rd-harmonic percussion (rock)
+    click_env: f32 = 0.0
+    perc_env: f32 = 0.0
+    chiff_lp: f32 = 0.0
+    chiff_hp: f32 = 0.0
+    prng: u32 = 0x13579BDFu32
+    // Subtle stereo pipe chest position
+    pan_l: f32 = 0.7071
+    pan_r: f32 = 0.7071
+}
+
+priv fn OrganVoice.new(slot_idx: u64) -> OrganVoice {
+    let pan: f32 = match slot_idx % 6u64 {
+        0u64 => -0.34,
+        1u64 => 0.34,
+        2u64 => -0.20,
+        3u64 => 0.20,
+        4u64 => -0.08,
+        _ => 0.08,
+    }
+    let ang = (pan + 1.0) * 0.25 * std.f32.PI
+    OrganVoice {
+        pan_l: std.f32.cos(ang),
+        pan_r: std.f32.sin(ang),
+        prng: 0x2468ACE1u32 + (slot_idx.to_u32() * 9781u32),
+    }
+}
+
+priv fn OrganVoice.trigger(mut v: OrganVoice, pitch: u8, velocity: f32, fine_pitch: f32, same_pitch: bool, seed: u32) {
+    v.active = true
+    v.pitch = pitch
+    v.velocity = std.f32.clamp(pm_sanitize(velocity), 0.05, 1.0)
+    let fp = std.f32.clamp(pm_sanitize(fine_pitch), -24.0, 24.0)
+    v.f0 = midi_f_to_hz(pitch.to_f32() + fp)
+    v.age = 0.0
+    v.env_stage = 1u8
+    v.fast_release = false
+    if !same_pitch {
+        // Fresh or stolen slot: start smoothly from 0 to eliminate click/step discontinuities!
+        v.env_val = 0.0
+        // Free-running organ pipe / tonewheel phase dispersion
+        let s0 = lcg_next(seed ^ (pitch.to_u32() * 40503u32))
+        let s1 = lcg_next(s0)
+        let s2 = lcg_next(s1)
+        v.ph0 = ((s0 >> 16u32) & 0xFFFFu32).to_f32() * (1.0 / 65536.0)
+        v.ph1 = ((s0) & 0xFFFFu32).to_f32() * (1.0 / 65536.0)
+        v.ph2 = ((s1 >> 16u32) & 0xFFFFu32).to_f32() * (1.0 / 65536.0)
+        v.ph3 = ((s1) & 0xFFFFu32).to_f32() * (1.0 / 65536.0)
+        v.ph4 = ((s2 >> 16u32) & 0xFFFFu32).to_f32() * (1.0 / 65536.0)
+        v.ph5 = ((s2) & 0xFFFFu32).to_f32() * (1.0 / 65536.0)
+        v.ph6 = ((lcg_next(s2) >> 16u32) & 0xFFFFu32).to_f32() * (1.0 / 65536.0)
+        v.ph7 = ((lcg_next(s1) >> 8u32) & 0xFFFFu32).to_f32() * (1.0 / 65536.0)
+        v.ph8 = ((lcg_next(s0) >> 8u32) & 0xFFFFu32).to_f32() * (1.0 / 65536.0)
+        v.prng = lcg_next(s2 ^ 0xA5A55A5Au32)
+    } else if v.env_val < 0.0001 {
+        v.env_val = 0.0
+    }
+
+    v.click_env = 1.0
+    v.perc_env = 1.0
+    v.chiff_lp = 0.0
+    v.chiff_hp = 0.0
+}
+
+priv fn OrganVoice.kill(mut v: OrganVoice) {
+    v.active = false
+    v.env_stage = 0u8
+    v.env_val = 0.0
+    v.click_env = 0.0
+    v.perc_env = 0.0
+    v.chiff_lp = 0.0
+    v.chiff_hp = 0.0
+}
+
+pub struct CathedralOrganSynth {
+    sample_rate: f32
+    voices: Vec<OrganVoice>
+    sine_lut: Vec<f32>
+    seed_counter: u32 = 0x7E31C9A5u32
+    // Built-in Stereo Leslie Rotary Speaker state (pre-allocated, zero RT allocation!)
+    horn_delay_buf: Vec<f32>
+    drum_delay_buf: Vec<f32>
+    leslie_write_idx: u64 = 0u64
+    horn_phase: f32 = 0.0
+    drum_phase: f32 = 0.45
+    horn_rate_hz: f32 = 0.8
+    drum_rate_hz: f32 = 0.68
+    // 800 Hz Leslie crossover & tube cab tone filters
+    xover_lp: f32 = 0.0
+    cab_lp_l: f32 = 0.0
+    cab_lp_r: f32 = 0.0
+    // Output 24 Hz DC blockers
+    dc_x_l: f32 = 0.0
+    dc_y_l: f32 = 0.0
+    dc_x_r: f32 = 0.0
+    dc_y_r: f32 = 0.0
+    // Expression: pitch bend, mod wheel, sustain pedal, FL slide
+    live_pb_st: f32 = 0.0
+    live_mw: f32 = 0.0
+    sustain_held: bool = false
+    auto_pb_st: f32 = 0.0
+    auto_mw: f32 = 0.0
+    slide_offset_st: f32 = 0.0
+    slide_target_st: f32 = 0.0
+    slide_rate_st: f32 = 0.0
+    slide_rem_sec: f32 = 0.0
+}
+
+pub fn CathedralOrganSynth.new(sample_rate: f32) -> CathedralOrganSynth {
+    let sr = std.f32.max(sample_rate, 8000.0)
+    let voices: Vec<OrganVoice> = Vec.with_capacity(ORGAN_MAX_VOICES)
+    for i in 0u64..ORGAN_MAX_VOICES {
+        voices.push(OrganVoice.new(i))
+    }
+    CathedralOrganSynth {
+        sample_rate: sr,
+        voices,
+        sine_lut: pm_build_sine_lut(),
+        horn_delay_buf: Vec.filled(ORGAN_LESLIE_DELAY_LEN, 0.0f32),
+        drum_delay_buf: Vec.filled(ORGAN_LESLIE_DELAY_LEN, 0.0f32),
+    }
+}
+
+pub fn CathedralOrganSynth.note_on(mut s: CathedralOrganSynth, pitch: u8, velocity: f32) {
+    s.note_on_ex(pitch, velocity, 0.0)
+}
+
+pub fn CathedralOrganSynth.note_on_ex(mut s: CathedralOrganSynth, pitch: u8, velocity: f32, fine_pitch: f32) {
+    // Reuse same pitch if currently active (smooth organ key re-strike, preserving phase continuity!)
+    let slot: u64 = 0u64
+    let found = false
+    let same_pitch = false
+    for i in 0..s.voices.len() {
+        if s.voices[i].active && s.voices[i].pitch == pitch {
+            slot = i
+            found = true
+            same_pitch = true
+            break
+        }
+    }
+    if !found {
+        for i in 0..s.voices.len() {
+            if !s.voices[i].active {
+                slot = i
+                found = true
+                break
+            }
+        }
+    }
+    if !found {
+        // Steal quietest releasing voice, else oldest held voice
+        let best_env: f32 = 99.0
+        let found_rel = false
+        for i in 0..s.voices.len() {
+            if s.voices[i].env_stage == 3u8 && s.voices[i].env_val < best_env {
+                best_env = s.voices[i].env_val
+                slot = i
+                found_rel = true
+            }
+        }
+        if !found_rel {
+            let best_age: f32 = -1.0
+            for i in 0..s.voices.len() {
+                if s.voices[i].age > best_age {
+                    best_age = s.voices[i].age
+                    slot = i
+                }
+            }
+        }
+    }
+    s.seed_counter = lcg_next(s.seed_counter)
+    s.voices[slot].trigger(pitch, velocity, fine_pitch, same_pitch, s.seed_counter)
+    s.slide_offset_st = 0.0
+    s.slide_target_st = 0.0
+    s.slide_rate_st = 0.0
+    s.slide_rem_sec = 0.0
+}
+
+pub fn CathedralOrganSynth.set_pitch_bend(mut s: CathedralOrganSynth, norm: f32) {
+    s.live_pb_st = std.f32.clamp(pm_sanitize(norm), -1.0, 1.0) * 2.0
+}
+
+pub fn CathedralOrganSynth.set_mod_wheel(mut s: CathedralOrganSynth, norm: f32) {
+    s.live_mw = std.f32.clamp(pm_sanitize(norm), 0.0, 1.0)
+}
+
+pub fn CathedralOrganSynth.set_sustain(mut s: CathedralOrganSynth, held: bool) {
+    s.sustain_held = held
+}
+
+pub fn CathedralOrganSynth.note_off(mut s: CathedralOrganSynth, pitch: u8) {
+    for v in mut s.voices {
+        if v.active && v.pitch == pitch && v.env_stage != 3u8 {
+            v.env_stage = 3u8
+            v.fast_release = false
+        }
+    }
+}
+
+pub fn CathedralOrganSynth.note_off_immediate(mut s: CathedralOrganSynth, pitch: u8) {
+    for v in mut s.voices {
+        if v.active && v.pitch == pitch {
+            v.env_stage = 3u8
+            v.fast_release = true
+        }
+    }
+}
+
+pub fn CathedralOrganSynth.slide_to(
+    mut s: CathedralOrganSynth,
+    target_pitch: u8,
+    fine_pitch: f32,
+    _velocity: f32,
+    dur_sec: f32,
+) {
+    let base_p: f32 = -1.0
+    for v in s.voices {
+        if v.active && v.env_stage != 3u8 {
+            base_p = v.pitch.to_f32()
+        }
+    }
+    if base_p < 0.0 {
+        return
+    }
+    let tgt_st = (target_pitch.to_f32() + fine_pitch) - base_p
+    let d = std.f32.max(dur_sec, 0.015)
+    s.slide_target_st = tgt_st
+    s.slide_rate_st = (tgt_st - s.slide_offset_st) / d
+    s.slide_rem_sec = d
+}
+
+pub fn CathedralOrganSynth.set_auto_expression(mut s: CathedralOrganSynth, pb_st: f32, mw: f32) {
+    s.auto_pb_st = std.f32.clamp(pb_st, -12.0, 12.0)
+    s.auto_mw = std.f32.clamp(mw, 0.0, 1.0)
+}
+
+pub fn CathedralOrganSynth.panic(mut s: CathedralOrganSynth) {
+    for v in mut s.voices {
+        v.kill()
+    }
+    for i in 0u64..ORGAN_LESLIE_DELAY_LEN {
+        s.horn_delay_buf[i] = 0.0
+        s.drum_delay_buf[i] = 0.0
+    }
+    s.xover_lp = 0.0
+    s.cab_lp_l = 0.0
+    s.cab_lp_r = 0.0
+    s.dc_x_l = 0.0
+    s.dc_y_l = 0.0
+    s.dc_x_r = 0.0
+    s.dc_y_r = 0.0
+    s.slide_offset_st = 0.0
+    s.slide_target_st = 0.0
+    s.slide_rate_st = 0.0
+    s.slide_rem_sec = 0.0
+}
+
+pub fn CathedralOrganSynth.reset(mut s: CathedralOrganSynth) {
+    s.panic()
+}
+
+pub fn CathedralOrganSynth.active_voices(s: CathedralOrganSynth) -> u64 {
+    let count: u64 = 0u64
+    for v in s.voices {
+        if v.active {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Render 12-voice polyphonic 9-drawbar Gothic Cathedral Pipe Organ or Deep Purple B3 Rock Organ
+/// through the built-in Stereo Leslie Rotary Speaker, accumulating (`+=`) into `out_l` and `out_r`.
+pub fn CathedralOrganSynth.render_block(
+    mut s: CathedralOrganSynth,
+    rock_mode: bool,
+    rotary_fast: bool,
+    drive: f32,
+    mut out_l: [f32],
+    mut out_r: [f32],
+    gain_l: f32,
+    gain_r: f32,
+) {
+    let n = std.num.min(out_l.len(), out_r.len())
+    if n == 0u64 {
+        return
+    }
+    let sr = s.sample_rate
+    let inv_sr = 1.0 / sr
+    let drv = std.f32.clamp(drive, 0.0, 1.0)
+
+    // 9 Classic Organ Drawbar Levels (normalized so chords stay lush without clipping):
+    // 0: 16' (0.5x), 1: 5 1/3' (1.498x), 2: 8' (1x), 3: 4' (2x), 4: 2 2/3' (2.996x),
+    // 5: 2' (4x), 6: 1 3/5' (5.039x), 7: 1 1/3' (5.993x), 8: 1' (8x)
+    let w0: f32 = if rock_mode { 0.92 } else { 0.88 }
+    let w1: f32 = if rock_mode { 0.70 } else { 0.30 }
+    let w2: f32 = 1.00
+    let w3: f32 = if rock_mode { 0.88 } else { 0.80 }
+    let w4: f32 = if rock_mode { 0.62 } else { 0.42 }
+    let w5: f32 = if rock_mode { 0.74 } else { 0.64 }
+    let w6: f32 = if rock_mode { 0.44 } else { 0.28 }
+    let w7: f32 = if rock_mode { 0.56 } else { 0.36 }
+    let w8: f32 = if rock_mode { 0.68 } else { 0.50 }
+    let draw_norm: f32 = 1.0 / (w0 + w1 + w2 + w3 + w4 + w5 + w6 + w7 + w8)
+
+    // Pipe speech vs B3 key contact envelopes
+    let atk_step = if rock_mode { inv_sr / 0.0025 } else { inv_sr / 0.016 }
+    let rel_step_norm = if rock_mode { inv_sr / 0.022 } else { inv_sr / 0.085 }
+    let rel_step_fast = inv_sr / 0.008
+    let click_decay = if rock_mode {
+        std.f32.exp(-inv_sr / 0.0045)
+    } else {
+        std.f32.exp(-inv_sr / 0.026)
+    }
+    let perc_decay = std.f32.exp(-inv_sr / 0.145)
+    let chiff_lp_a = std.f32.exp(-std.f32.TAU * 3200.0 * inv_sr)
+    let chiff_hp_a = std.f32.exp(-std.f32.TAU * 700.0 * inv_sr)
+
+    // Subtle Gothic pipe mixture detune vs exact locked B3 tonewheels
+    let mix_det_a: f32 = if rock_mode { 1.0 } else { 1.0014 }
+    let mix_det_b: f32 = if rock_mode { 1.0 } else { 0.9987 }
+
+    // Leslie Rotary target speeds (Slow Chorale 0.8 Hz <-> Fast Tremolo 6.2 Hz)
+    // Mod wheel also smoothly nudges speed toward Fast Tremolo!
+    let tot_mw = std.f32.clamp(s.auto_mw + s.live_mw, 0.0, 1.0)
+    let fast_blend = if rotary_fast { 1.0 } else { tot_mw }
+    let horn_tgt = 0.8 + (6.2 - 0.8) * fast_blend
+    let drum_tgt = 0.68 + (5.3 - 0.68) * fast_blend
+    let horn_ramp_a = if horn_tgt > s.horn_rate_hz {
+        1.0 - std.f32.exp(-inv_sr / 0.55)
+    } else {
+        1.0 - std.f32.exp(-inv_sr / 1.05)
+    }
+    let drum_ramp_a = if drum_tgt > s.drum_rate_hz {
+        1.0 - std.f32.exp(-inv_sr / 1.15)
+    } else {
+        1.0 - std.f32.exp(-inv_sr / 1.75)
+    }
+
+    // 800 Hz Leslie crossover & warm tube speaker cabinet lowpass
+    let xover_a = std.f32.exp(-std.f32.TAU * 800.0 * inv_sr)
+    let xover_b = 1.0 - xover_a
+    let cab_fc: f32 = if rock_mode { 5200.0 + (1.0 - drv) * 1600.0 } else { 9800.0 }
+    let cab_a = std.f32.exp(-std.f32.TAU * cab_fc * inv_sr)
+    let cab_b = 1.0 - cab_a
+    let dc_r = std.f32.clamp(1.0 - (std.f32.TAU * 24.0 * inv_sr), 0.90, 0.9996)
+
+    // Tube overdrive parameters (warm Leslie 122 growl in Rock B3 mode, clean/subtle warmth in Pipe mode)
+    let pre_drive: f32 = if rock_mode {
+        1.45 + drv * 3.8
+    } else {
+        1.0 + drv * 0.85
+    }
+    let drive_norm = 1.0 / std.f32.tanh(pre_drive)
+    let asym_bias: f32 = if rock_mode { 0.08 + drv * 0.14 } else { 0.0 }
+    let asym_dc = std.f32.tanh(asym_bias)
+
+    // Base Doppler delay center (~1.1 ms) & excursion scaled by sample rate
+    let horn_center_d = std.f32.clamp(0.0011 * sr, 18.0, 120.0)
+    let drum_center_d = std.f32.clamp(0.00055 * sr, 10.0, 64.0)
+
+    for fi in 0..n {
+        if s.slide_rem_sec > 0.0 {
+            s.slide_offset_st += s.slide_rate_st * inv_sr
+            s.slide_rem_sec -= inv_sr
+            if s.slide_rem_sec <= 0.0 {
+                s.slide_offset_st = s.slide_target_st
+                s.slide_rem_sec = 0.0
+            }
+        }
+        let expr_mult = std.f32.exp2((s.auto_pb_st + s.live_pb_st + s.slide_offset_st) / 12.0)
+
+        let mono_bus: f32 = 0.0
+        let pipe_l: f32 = 0.0
+        let pipe_r: f32 = 0.0
+
+        for vi in 0..s.voices.len() {
+            if !s.voices[vi].active {
+                continue
+            }
+
+            let stg = s.voices[vi].env_stage
+            let env = s.voices[vi].env_val
+            if stg == 1u8 {
+                env += atk_step
+                if env >= 1.0 {
+                    env = 1.0
+                    s.voices[vi].env_stage = 2u8
+                }
+            } else if stg == 3u8 {
+                let rs = if s.voices[vi].fast_release { rel_step_fast } else { rel_step_norm }
+                env -= rs
+                if env <= 0.0001 {
+                    s.voices[vi].kill()
+                    continue
+                }
+            }
+            s.voices[vi].env_val = pm_flush_denorm(std.f32.clamp(env, 0.0, 1.0))
+            s.voices[vi].age += inv_sr
+
+            let f0 = s.voices[vi].f0 * expr_mult
+            let dt = f0 * inv_sr
+
+            // Advance all 9 drawbar phases & sum bandlimited harmonics (< 0.45 * sample_rate)
+            let p0 = s.voices[vi].ph0
+            let p1 = s.voices[vi].ph1
+            let p2 = s.voices[vi].ph2
+            let p3 = s.voices[vi].ph3
+            let p4 = s.voices[vi].ph4
+            let p5 = s.voices[vi].ph5
+            let p6 = s.voices[vi].ph6
+            let p7 = s.voices[vi].ph7
+            let p8 = s.voices[vi].ph8
+
+            let tone: f32 = 0.0
+            let g0 = pm_bandlimit_gain(f0 * 0.5, sr)
+            if g0 > 0.0 { tone += pm_lut_sin(p0, s.sine_lut.view_of()) * w0 * g0 }
+            let g1 = pm_bandlimit_gain(f0 * 1.498307, sr)
+            if g1 > 0.0 { tone += pm_lut_sin(p1, s.sine_lut.view_of()) * w1 * g1 }
+            let g2 = pm_bandlimit_gain(f0, sr)
+            if g2 > 0.0 { tone += pm_lut_sin(p2, s.sine_lut.view_of()) * w2 * g2 }
+            let g3 = pm_bandlimit_gain(f0 * 2.0, sr)
+            if g3 > 0.0 { tone += pm_lut_sin(p3, s.sine_lut.view_of()) * w3 * g3 }
+            let g4 = pm_bandlimit_gain(f0 * 2.996614, sr)
+            if g4 > 0.0 {
+                let s4 = pm_lut_sin(p4, s.sine_lut.view_of())
+                // In B3 rock mode, add crisp decaying 3rd-harmonic Hammond percussion ping!
+                let p_boost: f32 = if rock_mode { s.voices[vi].perc_env * 0.52 } else { 0.0 }
+                tone += s4 * (w4 + p_boost) * g4
+            }
+            let g5 = pm_bandlimit_gain(f0 * 4.0, sr)
+            if g5 > 0.0 { tone += pm_lut_sin(p5, s.sine_lut.view_of()) * w5 * g5 }
+            let g6 = pm_bandlimit_gain(f0 * 5.039684, sr)
+            if g6 > 0.0 { tone += pm_lut_sin(p6, s.sine_lut.view_of()) * w6 * g6 }
+            let g7 = pm_bandlimit_gain(f0 * 5.993228, sr)
+            if g7 > 0.0 { tone += pm_lut_sin(p7, s.sine_lut.view_of()) * w7 * g7 }
+            let g8 = pm_bandlimit_gain(f0 * 8.0, sr)
+            if g8 > 0.0 { tone += pm_lut_sin(p8, s.sine_lut.view_of()) * w8 * g8 }
+
+            // Wrap phase accumulators cleanly in [0, 1)
+            let np0 = p0 + dt * 0.5
+            let np1 = p1 + dt * 1.498307
+            let np2 = p2 + dt
+            let np3 = p3 + dt * 2.0 * mix_det_a
+            let np4 = p4 + dt * 2.996614
+            let np5 = p5 + dt * 4.0 * mix_det_b
+            let np6 = p6 + dt * 5.039684
+            let np7 = p7 + dt * 5.993228 * mix_det_a
+            let np8 = p8 + dt * 8.0 * mix_det_b
+            s.voices[vi].ph0 = np0 - std.f32.floor(np0)
+            s.voices[vi].ph1 = np1 - std.f32.floor(np1)
+            s.voices[vi].ph2 = np2 - std.f32.floor(np2)
+            s.voices[vi].ph3 = np3 - std.f32.floor(np3)
+            s.voices[vi].ph4 = np4 - std.f32.floor(np4)
+            s.voices[vi].ph5 = np5 - std.f32.floor(np5)
+            s.voices[vi].ph6 = np6 - std.f32.floor(np6)
+            s.voices[vi].ph7 = np7 - std.f32.floor(np7)
+            s.voices[vi].ph8 = np8 - std.f32.floor(np8)
+
+            let sig = tone * draw_norm
+
+            // Pipe chiff attack (Gothic Pipe) or B3 busbar key-click (Rock Organ)
+            if s.voices[vi].click_env > 0.0005 {
+                let rn = pm_rand_bipolar(s.voices[vi].prng)
+                s.voices[vi].prng = rn.1
+                let c_lp = (1.0 - chiff_lp_a) * rn.0 + chiff_lp_a * s.voices[vi].chiff_lp
+                s.voices[vi].chiff_lp = pm_flush_denorm(c_lp)
+                let c_hp = (1.0 - chiff_hp_a) * c_lp + chiff_hp_a * s.voices[vi].chiff_hp
+                s.voices[vi].chiff_hp = pm_flush_denorm(c_hp)
+                let bp = c_lp - c_hp
+                let click_gain: f32 = if rock_mode { 0.24 } else { 0.13 }
+                sig += bp * s.voices[vi].click_env * click_gain
+                s.voices[vi].click_env = pm_flush_denorm(s.voices[vi].click_env * click_decay)
+            }
+            if s.voices[vi].perc_env > 0.0005 {
+                s.voices[vi].perc_env = pm_flush_denorm(s.voices[vi].perc_env * perc_decay)
+            }
+
+            let v_out = sig * s.voices[vi].env_val * s.voices[vi].velocity * 0.44
+            mono_bus += v_out
+            pipe_l += v_out * s.voices[vi].pan_l
+            pipe_r += v_out * s.voices[vi].pan_r
+        }
+
+        // Pre-Leslie warm Leslie 122 tube overdrive
+        let driven = if pre_drive > 1.01 {
+            pm_sanitize((std.f32.tanh(mono_bus * pre_drive + asym_bias) - asym_dc) * drive_norm)
+        } else {
+            mono_bus
+        }
+
+        // Smooth Leslie horn & drum speed inertia ramping
+        s.horn_rate_hz += (horn_tgt - s.horn_rate_hz) * horn_ramp_a
+        s.drum_rate_hz += (drum_tgt - s.drum_rate_hz) * drum_ramp_a
+
+        s.horn_phase += s.horn_rate_hz * inv_sr
+        if s.horn_phase >= 1.0 { s.horn_phase -= 1.0 }
+        s.drum_phase += s.drum_rate_hz * inv_sr
+        if s.drum_phase >= 1.0 { s.drum_phase -= 1.0 }
+
+        // 800 Hz crossover split: drum rotor (lows) + spinning horn (highs)
+        let low_band = pm_flush_denorm(xover_b * driven + xover_a * s.xover_lp)
+        s.xover_lp = low_band
+        let high_band = driven - low_band
+
+        // Write into pre-allocated Doppler delay rings
+        let lw = s.leslie_write_idx
+        s.horn_delay_buf[lw] = pm_sanitize(high_band)
+        s.drum_delay_buf[lw] = pm_sanitize(low_band)
+        s.leslie_write_idx = (lw + 1u64) & ORGAN_LESLIE_DELAY_MASK
+
+        // Quadrature stereo Doppler micro-delay + directional AM!
+        let h_rad = s.horn_phase * std.f32.TAU
+        let d_rad = s.drum_phase * std.f32.TAU
+        let h_sin = std.f32.sin(h_rad)
+        let h_cos = std.f32.cos(h_rad)
+        let d_sin = std.f32.sin(d_rad)
+        let d_cos = std.f32.cos(d_rad)
+
+        // Horn Doppler scales organically with rotor speed & never underflows delay center at 192 kHz!
+        let speed_norm = std.f32.clamp((s.horn_rate_hz - 0.8) / 5.4, 0.0, 1.0)
+        let horn_d_depth = std.f32.min((0.00028 + speed_norm * 0.00038) * sr, horn_center_d - 2.0)
+        let drum_d_depth = std.f32.min((0.00010 + speed_norm * 0.00014) * sr, drum_center_d - 2.0)
+        // Smooth Leslie wet blend tied to rotor inertia (zero step click when toggling Slow/Fast!)
+        let leslie_wet: f32 = if rock_mode { 0.92 } else { 0.58 + speed_norm * 0.24 }
+        let dry_pipe_mix = 1.0 - leslie_wet
+
+        let horn_l_raw = pm_read_delay_pow2(
+            s.horn_delay_buf.view_of(),
+            ORGAN_LESLIE_DELAY_MASK,
+            s.leslie_write_idx,
+            horn_center_d + h_sin * horn_d_depth,
+        )
+        let horn_r_raw = pm_read_delay_pow2(
+            s.horn_delay_buf.view_of(),
+            ORGAN_LESLIE_DELAY_MASK,
+            s.leslie_write_idx,
+            horn_center_d + h_cos * horn_d_depth,
+        )
+        let drum_l_raw = pm_read_delay_pow2(
+            s.drum_delay_buf.view_of(),
+            ORGAN_LESLIE_DELAY_MASK,
+            s.leslie_write_idx,
+            drum_center_d + d_sin * drum_d_depth,
+        )
+        let drum_r_raw = pm_read_delay_pow2(
+            s.drum_delay_buf.view_of(),
+            ORGAN_LESLIE_DELAY_MASK,
+            s.leslie_write_idx,
+            drum_center_d + d_cos * drum_d_depth,
+        )
+
+        // Quadrature horn & drum AM (90-degree stereo mic pickup around the spinning baffles)
+        let horn_am_l = 0.72 + 0.28 * h_cos
+        let horn_am_r = 0.72 + 0.28 * h_sin
+        let drum_am_l = 0.84 + 0.16 * d_cos
+        let drum_am_r = 0.84 + 0.16 * d_sin
+
+        let rot_l = horn_l_raw * horn_am_l + drum_l_raw * drum_am_l
+        let rot_r = horn_r_raw * horn_am_r + drum_r_raw * drum_am_r
+
+        // Blend Leslie cabinet with wide stereo cathedral pipe chest
+        let mix_l = rot_l * leslie_wet + pipe_l * dry_pipe_mix
+        let mix_r = rot_r * leslie_wet + pipe_r * dry_pipe_mix
+
+        // Warm speaker cabinet smoothing
+        s.cab_lp_l = pm_flush_denorm(cab_b * mix_l + cab_a * s.cab_lp_l)
+        s.cab_lp_r = pm_flush_denorm(cab_b * mix_r + cab_a * s.cab_lp_r)
+
+        // Output 24 Hz DC blockers
+        let dl = pm_sanitize(s.cab_lp_l - s.dc_x_l + dc_r * s.dc_y_l)
+        s.dc_x_l = pm_flush_denorm(s.cab_lp_l)
+        s.dc_y_l = dl
+
+        let dr = pm_sanitize(s.cab_lp_r - s.dc_x_r + dc_r * s.dc_y_r)
+        s.dc_x_r = pm_flush_denorm(s.cab_lp_r)
+        s.dc_y_r = dr
+
+        out_l[fi] += dl * gain_l
+        out_r[fi] += dr * gain_r
+    }
+}
+
+// ============================================================================
+// SELF-CONTAINED UNIT TESTS (KARPLUS GUITAR/BASS & CATHEDRAL/B3 ORGAN)
+// ============================================================================
+
+test "karplus pluck synth pitch accuracy on a3 e2 e5 and palm mute vs normal decay" {
+    let sr: f32 = 44100.0
+
+    // 1. Pitch accuracy on A3 (MIDI 57 = 220.0 Hz)
+    let g_a3 = KarplusPluckSynth.new(sr)
+    g_a3.note_on_art(57u8, 0.92, 0.0, 0u8, 0.18, false)
+    let al = Vec.filled(8192u64, 0.0f32)
+    let ar = Vec.filled(8192u64, 0.0f32)
+    g_a3.render_block(0.65, 0.18, false, mut al.items.slice_mut(0u64, 8192u64), mut ar.items.slice_mut(0u64, 8192u64), 1.0, 1.0)
+    let hz_a3 = detect_pitch_hz(al.view_of()[2048..6144], sr)
+    assert(hz_a3 >= 210.0)
+    assert(hz_a3 <= 230.0)
+
+    // 2. Pitch accuracy across wide guitar range: E2 (MIDI 40 = 82.41 Hz) and E5 (MIDI 76 = 659.25 Hz)
+    let g_e2 = KarplusPluckSynth.new(sr)
+    g_e2.note_on_art(40u8, 0.95, 0.0, 0u8, 0.16, false)
+    let e2_l = Vec.filled(8192u64, 0.0f32)
+    let e2_r = Vec.filled(8192u64, 0.0f32)
+    g_e2.render_block(0.60, 0.16, false, mut e2_l.items.slice_mut(0u64, 8192u64), mut e2_r.items.slice_mut(0u64, 8192u64), 1.0, 1.0)
+    let hz_e2 = detect_pitch_hz(e2_l.view_of()[2048..6144], sr)
+    assert(hz_e2 >= 79.0)
+    assert(hz_e2 <= 86.0)
+
+    let g_e5 = KarplusPluckSynth.new(sr)
+    g_e5.note_on_art(76u8, 0.90, 0.0, 0u8, 0.22, false)
+    let e5_l = Vec.filled(8192u64, 0.0f32)
+    let e5_r = Vec.filled(8192u64, 0.0f32)
+    g_e5.render_block(0.75, 0.22, false, mut e5_l.items.slice_mut(0u64, 8192u64), mut e5_r.items.slice_mut(0u64, 8192u64), 1.0, 1.0)
+    let hz_e5 = detect_pitch_hz(e5_l.view_of()[1500..4096], sr)
+    assert(hz_e5 >= 640.0)
+    assert(hz_e5 <= 678.0)
+
+    // 3. Palm Mute (articulation = 1) must decay significantly faster than Normal (articulation = 0)
+    let g_norm = KarplusPluckSynth.new(sr)
+    let g_pm = KarplusPluckSynth.new(sr)
+    g_norm.note_on_art(45u8, 0.95, 0.0, 0u8, 0.14, false)
+    g_pm.note_on_art(45u8, 0.95, 0.0, 1u8, 0.14, false)
+    let n_len: u64 = 16384u64
+    let nl = Vec.filled(n_len, 0.0f32)
+    let nr = Vec.filled(n_len, 0.0f32)
+    let pl = Vec.filled(n_len, 0.0f32)
+    let pr = Vec.filled(n_len, 0.0f32)
+    g_norm.render_block(0.65, 0.14, false, mut nl.items.slice_mut(0u64, n_len), mut nr.items.slice_mut(0u64, n_len), 1.0, 1.0)
+    g_pm.render_block(0.65, 0.14, false, mut pl.items.slice_mut(0u64, n_len), mut pr.items.slice_mut(0u64, n_len), 1.0, 1.0)
+
+    let norm_tail: f64 = 0.0
+    let pm_tail: f64 = 0.0
+    let pm_head: f64 = 0.0
+    for i in 0u64..2048u64 {
+        pm_head += (pl[i] * pl[i]).to_f64()
+    }
+    for i in 8192u64..n_len {
+        norm_tail += (nl[i] * nl[i]).to_f64()
+        pm_tail += (pl[i] * pl[i]).to_f64()
+    }
+    let norm_tail_rms = std.f64.sqrt(norm_tail / 8192.0).to_f32()
+    let pm_tail_rms = std.f64.sqrt(pm_tail / 8192.0).to_f32()
+    let pm_head_rms = std.f64.sqrt(pm_head / 2048.0).to_f32()
+    assert(pm_head_rms > 0.04)
+    assert(norm_tail_rms > 0.05)
+    assert(pm_tail_rms < norm_tail_rms * 0.45)
+
+    // 4. Smooth finger-lift note_off damps voice cleanly
+    g_norm.note_off(45u8)
+    let rl = Vec.filled(16384u64, 0.0f32)
+    let rr = Vec.filled(16384u64, 0.0f32)
+    g_norm.render_block(0.65, 0.14, false, mut rl.items.slice_mut(0u64, 16384u64), mut rr.items.slice_mut(0u64, 16384u64), 1.0, 1.0)
+    assert(g_norm.active_voices() == 0u64)
+}
+
+test "karplus pluck synth pinch harmonic dead ghost bass mode slide and polyphony" {
+    let sr: f32 = 48000.0
+
+    // 1. Pinch Harmonic (articulation = 3) on A2 (MIDI 45 = 110 Hz -> 3x = 330 Hz)
+    let g_pinch = KarplusPluckSynth.new(sr)
+    g_pinch.note_on_art(45u8, 0.95, 0.0, 3u8, 0.12, false)
+    let ph_l = Vec.filled(8192u64, 0.0f32)
+    let ph_r = Vec.filled(8192u64, 0.0f32)
+    g_pinch.render_block(0.85, 0.12, false, mut ph_l.items.slice_mut(0u64, 8192u64), mut ph_r.items.slice_mut(0u64, 8192u64), 1.0, 1.0)
+    let ph_sq: f64 = 0.0
+    for i in 0u64..8192u64 {
+        let vl = ph_l[i]
+        let vr = ph_r[i]
+        assert(vl == vl)
+        assert(vr == vr)
+        assert(std.f32.abs(vl) < 2.0)
+        assert(std.f32.abs(vr) < 2.0)
+        ph_sq += (vl * vl + vr * vr).to_f64()
+    }
+    let ph_rms = std.f64.sqrt(ph_sq / 16384.0).to_f32()
+    assert(ph_rms > 0.03)
+    let hz_pinch = detect_pitch_hz(ph_l.view_of()[2048..6144], sr)
+    assert(hz_pinch >= 315.0)
+    assert(hz_pinch <= 345.0)
+
+    // 2. Dead / Ghost note (articulation = 2) renders cleanly with zero NaN
+    let g_dead = KarplusPluckSynth.new(sr)
+    g_dead.note_on_art(40u8, 0.90, 0.0, 2u8, 0.16, false)
+    let dl = Vec.filled(4096u64, 0.0f32)
+    let dr = Vec.filled(4096u64, 0.0f32)
+    g_dead.render_block(0.50, 0.16, false, mut dl.items.slice_mut(0u64, 4096u64), mut dr.items.slice_mut(0u64, 4096u64), 1.0, 1.0)
+    let dead_sq: f64 = 0.0
+    for i in 0u64..4096u64 {
+        assert(dl[i] == dl[i])
+        assert(dr[i] == dr[i])
+        dead_sq += (dl[i] * dl[i]).to_f64()
+    }
+    assert(std.f64.sqrt(dead_sq / 4096.0).to_f32() > 0.01)
+
+    // 3. Picked Metal Bass Mode down to Drop-E / 8-string 36.7 Hz (MIDI 26) at 48 kHz!
+    let bass = KarplusPluckSynth.new(sr)
+    bass.note_on_art(26u8, 0.95, 0.0, 0u8, 0.38, true)
+    bass.set_auto_expression(0.0, 0.25)
+    let bl = Vec.filled(8192u64, 0.0f32)
+    let br = Vec.filled(8192u64, 0.0f32)
+    bass.render_block(0.55, 0.38, true, mut bl.items.slice_mut(0u64, 8192u64), mut br.items.slice_mut(0u64, 8192u64), 0.95, 0.95)
+    let bass_sq: f64 = 0.0
+    for i in 0u64..8192u64 {
+        assert(bl[i] == bl[i])
+        assert(br[i] == br[i])
+        assert(std.f32.abs(bl[i]) < 2.0)
+        bass_sq += (bl[i] * bl[i] + br[i] * br[i]).to_f64()
+    }
+    assert(std.f64.sqrt(bass_sq / 16384.0).to_f32() > 0.04)
+
+    // 4. Slide, 8-voice polyphony cap & panic
+    bass.slide_to(33u8, 0.0, 0.9, 0.08)
+    let sl = Vec.filled(4096u64, 0.0f32)
+    let sr_b = Vec.filled(4096u64, 0.0f32)
+    bass.render_block(0.55, 0.38, true, mut sl.items.slice_mut(0u64, 4096u64), mut sr_b.items.slice_mut(0u64, 4096u64), 1.0, 1.0)
+    for i in 0u64..4096u64 {
+        assert(sl[i] == sl[i])
+    }
+    for k in 0u8..10u8 {
+        bass.note_on_art(40u8 + k * 2u8, 0.8, 0.0, 0u8, 0.20, false)
+    }
+    assert(bass.active_voices() == PHYS_MAX_VOICES)
+    bass.panic()
+    assert(bass.active_voices() == 0u64)
+}
+
+test "cathedral organ synth gothic pipe and rock b3 tonewheel with slow and fast leslie rotary" {
+    let sr: f32 = 44100.0
+    let n: u64 = 16384u64
+
+    // 1. Gothic Cathedral Pipe Organ (rock_mode = false, Slow Chorale -> Fast Tremolo)
+    let pipe = CathedralOrganSynth.new(sr)
+    pipe.note_on(48u8, 0.92)
+    pipe.note_on(55u8, 0.85)
+    pipe.note_on(60u8, 0.90)
+    pipe.note_on(63u8, 0.86)
+    assert(pipe.active_voices() == 4u64)
+
+    let pl = Vec.filled(n, 0.0f32)
+    let pr = Vec.filled(n, 0.0f32)
+    pipe.render_block(false, false, 0.15, mut pl.items.slice_mut(0u64, n), mut pr.items.slice_mut(0u64, n), 0.95, 0.95)
+
+    let p_sum_sq: f64 = 0.0
+    let p_diff_sq: f64 = 0.0
+    for i in 0u64..n {
+        let vl = pl[i]
+        let vr = pr[i]
+        assert(vl == vl)
+        assert(vr == vr)
+        assert(std.f32.abs(vl) < 2.2)
+        assert(std.f32.abs(vr) < 2.2)
+        p_sum_sq += (vl * vl + vr * vr).to_f64()
+        let d = vl - vr
+        p_diff_sq += (d * d).to_f64()
+    }
+    let pipe_rms = std.f64.sqrt(p_sum_sq / (n * 2u64).to_f64()).to_f32()
+    let pipe_width = std.f64.sqrt(p_diff_sq / n.to_f64()).to_f32()
+    assert(pipe_rms > 0.05)
+    assert(pipe_width > 0.015)
+
+    // Release all Gothic Pipe notes and verify clean release to silence
+    pipe.note_off(48u8)
+    pipe.note_off(55u8)
+    pipe.note_off(60u8)
+    pipe.note_off(63u8)
+    let prl = Vec.filled(8192u64, 0.0f32)
+    let prr = Vec.filled(8192u64, 0.0f32)
+    pipe.render_block(false, true, 0.15, mut prl.items.slice_mut(0u64, 8192u64), mut prr.items.slice_mut(0u64, 8192u64), 0.95, 0.95)
+    assert(pipe.active_voices() == 0u64)
+
+    // 2. Deep Purple / Prog Metal B3 Rock Tonewheel Organ + Fast Leslie Rotary + Tube Drive
+    let b3 = CathedralOrganSynth.new(sr)
+    b3.note_on(50u8, 0.95)
+    b3.note_on(57u8, 0.90)
+    b3.note_on(62u8, 0.92)
+    b3.set_auto_expression(0.0, 0.4)
+
+    let rl = Vec.filled(n, 0.0f32)
+    let rr = Vec.filled(n, 0.0f32)
+    b3.render_block(true, true, 0.78, mut rl.items.slice_mut(0u64, n), mut rr.items.slice_mut(0u64, n), 0.95, 0.95)
+
+    let r_sum_sq: f64 = 0.0
+    let r_diff_sq: f64 = 0.0
+    for i in 0u64..n {
+        let vl = rl[i]
+        let vr = rr[i]
+        assert(vl == vl)
+        assert(vr == vr)
+        assert(std.f32.abs(vl) < 2.2)
+        assert(std.f32.abs(vr) < 2.2)
+        r_sum_sq += (vl * vl + vr * vr).to_f64()
+        let d = vl - vr
+        r_diff_sq += (d * d).to_f64()
+    }
+    let rock_rms = std.f64.sqrt(r_sum_sq / (n * 2u64).to_f64()).to_f32()
+    let rock_width = std.f64.sqrt(r_diff_sq / n.to_f64()).to_f32()
+    assert(rock_rms > 0.08)
+    assert(rock_width > 0.03)
+
+    // Verify clean B3 release to silence
+    b3.note_off(50u8)
+    b3.note_off(57u8)
+    b3.note_off(62u8)
+    let brl = Vec.filled(4096u64, 0.0f32)
+    let brr = Vec.filled(4096u64, 0.0f32)
+    b3.render_block(true, true, 0.78, mut brl.items.slice_mut(0u64, 4096u64), mut brr.items.slice_mut(0u64, 4096u64), 0.95, 0.95)
+    assert(b3.active_voices() == 0u64)
+
+    // Verify 12-voice polyphony cap, slide & panic
+    for k in 0u8..15u8 {
+        b3.note_on(36u8 + k * 2u8, 0.82)
+    }
+    assert(b3.active_voices() == ORGAN_MAX_VOICES)
+    b3.slide_to(64u8, 0.0, 0.85, 0.05)
+    b3.panic()
+    assert(b3.active_voices() == 0u64)
+}

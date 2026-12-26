@@ -17,7 +17,7 @@ pub fn draw_header(s: DawState, mut v: ui.View<Msg>) {
         bg: .Some(c_base()),
         border: .Some(c_border()),
         border_w: 1.0,
-        pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 },
+        pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 },
     })
     let menu_st = v.style(ui.Style {
         bg: .Some(c_base()),
@@ -42,7 +42,7 @@ pub fn draw_header(s: DawState, mut v: ui.View<Msg>) {
         border: .Some(c_border()),
         border_w: 1.0,
         radius: 5.0,
-        pad: ui.Insets { left: 10.0, top: 3.0, right: 10.0, bottom: 3.0 },
+        pad: ui.Insets { left: 7.0, top: 3.0, right: 7.0, bottom: 3.0 },
     })
     let step_st = v.style(ui.Style {
         bg: .Some(c_raised()),
@@ -58,7 +58,7 @@ pub fn draw_header(s: DawState, mut v: ui.View<Msg>) {
 
     v.row("header", ui.Box { w: .Fill, h: .Fixed { pt: 42.0 }, align: .Center, justify: .SpaceBetween, style: bar_st }) { mut v =>
         // Left: Brand Emblem + Menus + Transport + Tempo + LCD
-        v.row("hdr_left", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+        v.row("hdr_left", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
             // Requiem Crimson Brand Mark
             v.row("brand", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
                 v.canvas_static("logo_mark", ui.Size { w: 16.0, h: 16.0 }) { mut c =>
@@ -118,8 +118,15 @@ pub fn draw_header(s: DawState, mut v: ui.View<Msg>) {
                     let lcd_p = s.core.project.beat_to_bar_beat_sub(s.core.playhead_beat)
                     v.text("lcd_time", fmt_lcd_pos(lcd_p.0, lcd_p.1, lcd_p.2), lcd_txt_st)
                 }
-                draw_mini_vu_h(mut v, "hdr_vu", 42.0, 12.0, s.core.master_peak_l, s.core.master_peak_r)
-                draw_mini_scope(mut v, "hdr_scope", 44.0, 16.0, s.core.scope_samples.view_of())
+                draw_mini_vu_h(mut v, "hdr_vu", 34.0, 12.0, s.core.master_peak_l, s.core.master_peak_r)
+                draw_mini_scope(mut v, "hdr_scope", 36.0, 16.0, s.core.scope_samples.view_of())
+                let cpu_u = std.num.clamp(std.f32.round(s.dsp_cpu_pct).to_u64(), 0u64, 199u64)
+                let cpu_col = if cpu_u >= 75u64 { c_crimson_hi() } else if cpu_u >= 40u64 { c_amber() } else { c_emerald() }
+                let cpu_st = v.style(ui.Style { color: .Some(cpu_col), font: f_micro_mono() })
+                let cpu_lbl = if cpu_u >= 100u64 { "CPU ${cpu_u}%" } else { "CPU ${cpu_u}%" }
+                v.row("hdr_cpu_b", ui.Box { w: .Fixed { pt: 46.0 }, justify: .End }) { mut v =>
+                    v.text("hdr_cpu", cpu_lbl, cpu_st)
+                }
             }
 
             // Song / Pattern Mode
@@ -157,7 +164,7 @@ pub fn draw_open_menu(s: DawState, mut v: ui.View<Msg>) {
         v.col("menu_strip", ui.Box { w: .Fill, h: .Fixed { pt: strip_h }, gap: 4.0, style: strip_st }) { mut v =>
             v.row("file_r1", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
                 draw_pill(mut v, "f_new", "New", false, c_crimson(), .NewProject)
-                draw_pill(mut v, "f_open", "Open / FLP / MIDI...", false, c_crimson(), .OpenFile)
+                draw_pill(mut v, "f_open", "Open / FLP / MOD / MIDI...", false, c_crimson(), .OpenFile)
                 draw_pill(mut v, "f_save", "Save Project...", false, c_crimson(), .SaveProject)
                 draw_pill(mut v, "f_bndl", "Collect All & Save...", false, c_emerald(), .CollectAndSaveBundle)
                 if s.has_autosave {
@@ -165,20 +172,23 @@ pub fn draw_open_menu(s: DawState, mut v: ui.View<Msg>) {
                 }
                 draw_pill(mut v, "f_mid", "Export MIDI...", false, c_crimson(), .ExportMidi)
                 draw_pill(mut v, "f_vgm", "Export VGM...", false, c_amber(), .ExportVgm)
+                draw_pill(mut v, "f_tab", "Export Tab...", false, c_emerald(), .ExportAsciiTab)
                 draw_pill(mut v, "f_wav", "Export Audio...", true, c_crimson(), .OpenExportModal)
                 draw_pill(mut v, "f_stems", "Export Stems...", false, c_amber(), .ExportStems)
                 draw_pill(mut v, "f_packs", "Verified Free Packs...", false, c_emerald(), .OpenPacksModal)
                 draw_pill(mut v, "f_close", "x", false, c_crimson(), .SetMenu { menu: .None })
             }
-            v.row("file_r2", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            v.row("file_r2", ui.Box { align: .Center, gap: 5.0 }) { mut v =>
                 v.text("f_d_lbl", "DEMOS:", menu_dim)
+                draw_pill(mut v, "f_cv2", "Castlevania v2", true, c_crimson_hi(), .LoadCastlevaniaV2)
+                draw_pill(mut v, "f_ch2", "Chrono 3/4", false, c_emerald(), .LoadChronoSnesV2)
+                draw_pill(mut v, "f_ci2", "Cyber Boss", false, c_amber(), .LoadCyberIndustrialV2)
                 draw_pill(mut v, "f_boss", "Boss Metal", false, c_crimson(), .LoadBossMetal)
                 draw_pill(mut v, "f_dj78", "7/8 Djent", false, c_crimson_hi(), .LoadProgDjent78)
-                draw_pill(mut v, "f_nes", "NES 60Hz Arp", false, c_amber(), .LoadNesArpCastle)
+                draw_pill(mut v, "f_nes", "NES Arp", false, c_amber(), .LoadNesArpCastle)
                 draw_pill(mut v, "f_b54", "5/4 Boss", false, c_emerald(), .LoadOrchestralBoss54)
                 draw_pill(mut v, "f_cyber", "Cyberspace", false, c_crimson(), .LoadCyberspace)
-                draw_pill(mut v, "f_cyb16", "Cyb 16-Bit", false, c_emerald(), .LoadCyberspace16Bit)
-                draw_pill(mut v, "f_cyb8", "Cyb 8/16-Bit", false, c_amber(), .LoadCyberspaceRetro)
+                draw_pill(mut v, "f_cyb16", "Cyb 16b", false, c_emerald(), .LoadCyberspace16Bit)
             }
         }
         return
@@ -776,6 +786,21 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                         draw_pill(mut v, "fp_8b", "8-Bit", false, c_amber(), .ApplyFxPreset { kind: .BitCrusher8 })
                         draw_pill(mut v, "fp_by", "Bypass", false, c_crimson(), .ApplyFxPreset { kind: .BypassAll })
                     }
+                    v.text("fx_ch_lbl", "1-CLICK STUDIO FX CHAINS (V2)", sec_st)
+                    v.row("fx_ch1", ui.Box { gap: 3.0 }) { mut v =>
+                        draw_pill(mut v, "fc_dj", "5150 Djent", false, c_crimson_hi(), .ApplyTrackChain { kind: .Djent5150 })
+                        draw_pill(mut v, "fc_sh", "Dual-Cab", false, c_crimson(), .ApplyTrackChain { kind: .DualCabShred })
+                        draw_pill(mut v, "fc_bg", "Darkglass", false, c_amber(), .ApplyTrackChain { kind: .DarkglassBass })
+                    }
+                    v.row("fx_ch2", ui.Box { gap: 3.0 }) { mut v =>
+                        draw_pill(mut v, "fc_ch", "SNES Hall", false, c_emerald(), .ApplyTrackChain { kind: .SnesChronoHall })
+                        draw_pill(mut v, "fc_cv", "SNES Cave", false, c_amber(), .ApplyTrackChain { kind: .SnesCastlevaniaCave })
+                        draw_pill(mut v, "fc_dr", "Metal Drm", false, c_crimson_hi(), .ApplyTrackChain { kind: .MetalDrumBus })
+                    }
+                    v.row("fx_ch3", ui.Box { gap: 3.0 }) { mut v =>
+                        draw_pill(mut v, "fc_8b", "8-Bit VGM", false, c_amber(), .ApplyTrackChain { kind: .Vgm8BitCrunch })
+                        draw_pill(mut v, "fc_cl", "Clean Air", false, c_emerald(), .ApplyTrackChain { kind: .MasteringClean })
+                    }
 
                     // 0. Live FFT Spectrum + Interactive 4-Band Visual Parametric EQ Curve!
                     v.text("eq_v_h", "LIVE FFT & 4-BAND PARAMETRIC EQ (DRAG)", sec_st)
@@ -806,6 +831,8 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                         draw_pill(mut v, "ut_ph", "Phase", fx.phase_invert, c_crimson_hi(), .ToggleFx { which: .PhaseInvert })
                         draw_pill(mut v, "ut_mb", "Mono<120", fx.mono_bass, c_emerald(), .ToggleFx { which: .MonoBass })
                     }
+                    let mo_lbl = if tr.midi_out_ch == 0u8 { "Hardware MIDI Out: OFF" } else { "Hardware MIDI Out: Ch ${tr.midi_out_ch}" }
+                    draw_pill(mut v, "ut_mo", mo_lbl, tr.midi_out_ch > 0u8, c_emerald(), .ToggleFx { which: .CycleTrackMidiOut })
                     draw_pill(mut v, "ut_bnc", "Bounce Track -> Audio Track (24-bit)", false, c_emerald(), .BounceSelectedTrackToAudio)
                     draw_fx_row(mut v, "fx_pg", "Pre-Gain", "${fmt_f1(fx.pre_gain_db)}dB", (fx.pre_gain_db + 18.0) / 36.0, c_text_pri(), .PreGainDb)
                     draw_fx_row(mut v, "fx_sw", "Width", "${(fx.stereo_width * 100.0).to_u64()}%", fx.stereo_width / 1.8, c_crimson_hi(), .StereoWidth)
@@ -980,6 +1007,20 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                     draw_fx_row(mut v, "fx_smx", "Echo Mix", fmt_f2(fx.snes_echo_mix), fx.snes_echo_mix, c_emerald(), .SnesEchoMix)
                     draw_fx_row(mut v, "fx_sms", "Echo ms", "${fx.snes_echo_ms.to_u64()}ms", (fx.snes_echo_ms - 16.0) / 224.0, c_amber(), .SnesEchoMs)
                     draw_fx_row(mut v, "fx_sfb", "Echo Fdbk", fmt_f2(fx.snes_echo_fb), fx.snes_echo_fb / 0.88, c_crimson(), .SnesEchoFb)
+
+                    // 7. Studio FX V2: Sparse Velvet-Noise Convolution Hall, Mastering Exciter & 8-Band Cyber Vocoder
+                    v.row("v2_vh", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.text("t", "VELVET HALL (V2)", sec_st)
+                        draw_pill(mut v, "v2_vp", requiem_core.velvet_preset_label(fx.velvet_preset), fx.velvet_mix > 0.01, c_emerald(), .ToggleFx { which: .VelvetPresetCycle })
+                    }
+                    draw_fx_row(mut v, "fx_vmx", "Velvet Mix", fmt_f2(fx.velvet_mix), fx.velvet_mix, c_emerald(), .VelvetMix)
+                    draw_fx_row(mut v, "fx_vpd", "Pre-Dly ms", "${fx.velvet_predelay_ms.to_u64()}ms", fx.velvet_predelay_ms / 60.0, c_amber(), .VelvetPredelayMs)
+                    draw_fx_row(mut v, "fx_exc", "Exciter Air", fmt_f2(fx.exciter_amt), fx.exciter_amt, c_crimson_hi(), .ExciterAmt)
+                    draw_fx_row(mut v, "fx_vcm", "Vocoder", fmt_f2(fx.vocoder_mix), fx.vocoder_mix, c_amber(), .VocoderMix)
+                    if fx.vocoder_mix > 0.01 {
+                        draw_fx_row(mut v, "fx_vcv", "Voc Vowel", requiem_core.synth_vowel_label(fx.vocoder_vowel), fx.vocoder_vowel / 4.0, c_emerald(), .VocoderVowel)
+                        draw_fx_row(mut v, "fx_vcs", "Voc Shift", fmt_f2(fx.vocoder_shift), (fx.vocoder_shift + 1.0) * 0.5, c_crimson_hi(), .VocoderShift)
+                    }
                 }
             } else {
             v.scroll("insp_scroll", ui.Box { w: .Fill, h: .Fill, gap: 7.0 }) { mut v =>
@@ -1065,6 +1106,17 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                         }
                         if params.retro_chip_mode > 0u8 {
                             draw_param_row(mut v, "p_cvb", "Chip Vib", fmt_f2(params.retro_chip_sweep), std.f32.clamp(params.retro_chip_sweep, 0.0, 1.0), c_emerald(), .RetroChipVib)
+                        }
+
+                        v.text("s_phys", "PHYSICAL MODEL & CATHEDRAL ORGAN", sec_st)
+                        v.row("phys_r", ui.Box { gap: 4.0 }) { mut v =>
+                            draw_pill(mut v, "ph_m", requiem_core.synth_phys_mode_label(params.phys_mode), params.phys_mode > 0u8, c_amber(), .ToggleSynth { which: .PhysModeCycle })
+                            if params.phys_mode == 3u8 || params.phys_mode == 4u8 {
+                                draw_pill(mut v, "ph_rt", if params.organ_rotary_fast { "Leslie: FAST" } else { "Leslie: SLOW" }, params.organ_rotary_fast, c_emerald(), .ToggleSynth { which: .OrganRotaryToggle })
+                            }
+                        }
+                        if params.phys_mode == 1u8 || params.phys_mode == 2u8 {
+                            draw_param_row(mut v, "p_pkp", "Pick Pos", fmt_f2(params.pluck_pick_pos), std.f32.clamp((params.pluck_pick_pos - 0.08) / 0.42, 0.0, 1.0), c_amber(), .PluckPickPos)
                         }
 
                         v.text("s_mac", "4 TRACK MACROS (AUTOMATABLE)", sec_st)
@@ -2062,8 +2114,16 @@ pub fn draw_synth_rack_overlay(s: DawState, mut v: ui.View<Msg>) {
                         }
                         if presets.len() > 39u64 {
                             v.row("pr_c6", ui.Box { gap: 5.0 }) { mut v =>
-                                for i in 39..presets.len() {
+                                for i in 39..std.num.min(presets.len(), 42u64) {
                                     draw_pill(mut v, "rkp_${i}", presets[i].preset_name, params.preset_name == presets[i].preset_name, c_crimson_hi(), .ApplySynthPreset { preset_idx: i })
+                                }
+                            }
+                        }
+                        if presets.len() > 42u64 {
+                            v.text("h4", "PHYSICAL MODELING GUITAR/BASS & CATHEDRAL / B3 LESLIE ORGANS (V2)", sec_st)
+                            v.row("pr_c7", ui.Box { gap: 5.0 }) { mut v =>
+                                for i in 42..presets.len() {
+                                    draw_pill(mut v, "rkp_${i}", presets[i].preset_name, params.preset_name == presets[i].preset_name, c_amber(), .ApplySynthPreset { preset_idx: i })
                                 }
                             }
                         }

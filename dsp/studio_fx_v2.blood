@@ -1,0 +1,1187 @@
+namespace requiem_dsp
+
+// ============================================================================
+// STUDIO FX V2 DSP MODULE:
+//   1. VelvetHallConvolver — Sparse Velvet-Noise Early-Reflection + Modulated
+//                            4-Line Householder Stereo Tank Convolution Reverb
+//                            (4 Presets: Gothic Cathedral, Scoring Stage,
+//                             80s Gated Metal Room, Crystalline VGM Cavern)
+//   2. MasteringExciter    — 2-Band LR4 Spectral Harmonic Exciter & Analog
+//                            Transformer Warmth (DC-Blocked, Transparent Bypass)
+//   3. CyberVocoder        — 8-Band Resonant ZDF SVF Formant Bank / Talkbox
+//                            Shaper (5 Morphable Vowels A/E/I/O/U, 0.6x..1.6x
+//                            Formant Shift, Metallic Envelope Compression)
+//
+// 100% Zero-Allocation Real-Time Audio Path, Denormal-Flushed, NaN-Safe,
+// Sample-Rate Agnostic (44.1 / 48 / 96 kHz).
+// ============================================================================
+
+pub const SV2_VELVET_TAPS: u64 = 40u64
+pub const SV2_VELVET_PRESETS: u64 = 4u64
+pub const SV2_VOCODER_BANDS: u64 = 8u64
+
+/// Sanitize NaN/Inf and flush subnormal/denormal values to exact 0.0.
+priv fn sv2_clean(x: f32) -> f32 {
+    if x != x || std.f32.abs(x) > 1000000.0 {
+        0.0
+    } else if std.f32.abs(x) < 0.00000000000000000001 {
+        0.0
+    } else {
+        x
+    }
+}
+
+/// Smooth soft ceiling: bit-linear for |x| <= 0.90, soft tanh knee up to ~0.995.
+priv fn sv2_soft_ceiling(x: f32) -> f32 {
+    let c = sv2_clean(x)
+    let ax = std.f32.abs(c)
+    if ax <= 0.90 {
+        c
+    } else {
+        let excess = (ax - 0.90) / 0.095
+        let shaped = 0.90 + 0.095 * std.f32.tanh(excess)
+        if c < 0.0 { -shaped } else { shaped }
+    }
+}
+
+/// Zero-allocation linear-interpolated ring buffer delay read.
+priv fn sv2_read_delay(buf: [f32], write_idx: u64, delay_samps: f32) -> f32 {
+    let len = buf.len()
+    let max_d = (len - 2u64).to_f32()
+    let d = std.f32.clamp(delay_samps, 1.0, max_d)
+    let d_int = std.f32.floor(d).to_u64()
+    let frac = d - d_int.to_f32()
+    let i0 = (write_idx + len - d_int) % len
+    let i1 = (write_idx + len - d_int - 1u64) % len
+    buf[i0] + (buf[i1] - buf[i0]) * frac
+}
+
+/// 1-pole filter state for fast zero-allocation tone & DC blocking.
+@derive(Copy)
+priv struct Sv2OnePole {
+    z: f32 = 0.0
+}
+
+priv fn Sv2OnePole.lp(mut f: Sv2OnePole, x: f32, coeff: f32) -> f32 {
+    f.z = sv2_clean(f.z + coeff * (x - f.z))
+    f.z
+}
+
+priv fn Sv2OnePole.hp(mut f: Sv2OnePole, x: f32, coeff: f32) -> f32 {
+    f.z = sv2_clean(f.z + coeff * (x - f.z))
+    sv2_clean(x - f.z)
+}
+
+/// Direct Form II Transposed Biquad (used for LR4 Mastering Crossover).
+@derive(Copy)
+priv struct Sv2Biquad {
+    b0: f32 = 1.0
+    b1: f32 = 0.0
+    b2: f32 = 0.0
+    a1: f32 = 0.0
+    a2: f32 = 0.0
+    z1: f32 = 0.0
+    z2: f32 = 0.0
+}
+
+priv fn Sv2Biquad.set_lowpass(mut q: Sv2Biquad, sr_in: f32, freq: f32, q_val: f32) {
+    let sr = std.f32.max(sr_in, 8000.0)
+    let w0 = std.f32.TAU * std.f32.clamp(freq, 40.0, sr * 0.44) / sr
+    let cw = std.f32.cos(w0)
+    let sw = std.f32.sin(w0)
+    let alpha = sw / (2.0 * std.f32.max(q_val, 0.3))
+    let a0 = 1.0 + alpha
+    q.b0 = ((1.0 - cw) * 0.5) / a0
+    q.b1 = (1.0 - cw) / a0
+    q.b2 = ((1.0 - cw) * 0.5) / a0
+    q.a1 = (-2.0 * cw) / a0
+    q.a2 = (1.0 - alpha) / a0
+}
+
+priv fn Sv2Biquad.set_highpass(mut q: Sv2Biquad, sr_in: f32, freq: f32, q_val: f32) {
+    let sr = std.f32.max(sr_in, 8000.0)
+    let w0 = std.f32.TAU * std.f32.clamp(freq, 20.0, sr * 0.44) / sr
+    let cw = std.f32.cos(w0)
+    let sw = std.f32.sin(w0)
+    let alpha = sw / (2.0 * std.f32.max(q_val, 0.3))
+    let a0 = 1.0 + alpha
+    q.b0 = ((1.0 + cw) * 0.5) / a0
+    q.b1 = (-(1.0 + cw)) / a0
+    q.b2 = ((1.0 + cw) * 0.5) / a0
+    q.a1 = (-2.0 * cw) / a0
+    q.a2 = (1.0 - alpha) / a0
+}
+
+priv fn Sv2Biquad.reset_state(mut q: Sv2Biquad) {
+    q.z1 = 0.0
+    q.z2 = 0.0
+}
+
+priv fn Sv2Biquad.tick(mut q: Sv2Biquad, x: f32) -> f32 {
+    let y = sv2_clean(q.b0 * x + q.z1)
+    q.z1 = sv2_clean(q.b1 * x - q.a1 * y + q.z2)
+    q.z2 = sv2_clean(q.b2 * x - q.a2 * y)
+    y
+}
+
+// ============================================================================
+// 1. VELVET HALL CONVOLVER — SPARSE VELVET-NOISE ER + MODULATED STEREO TANK
+// ============================================================================
+
+/// Deterministic prime-hash generator for sparse velvet-noise tap jitter & sign (overflow-proof).
+priv fn sv2_velvet_hash(seed: u64, idx: u64) -> u64 {
+    let a = (seed & 65535u64) * 48271u64 + (idx + 1u64) * 16807u64
+    let b = ((a ^ (a >> 7u64)) & 16777215u64) * 65521u64 + (idx * 7919u64)
+    b ^ (b >> 11u64)
+}
+
+/// Populate 40 prime-jittered, energy-normalized (1/sqrt(E)) signed velvet taps for one preset/channel.
+priv fn sv2_fill_velvet_preset(
+    sr: f32,
+    er_buf_len: u64,
+    preset_idx: u64,
+    span_ms: f32,
+    tau_sec: f32,
+    seed: u64,
+    mut offs: [u64],
+    mut gains: [f32],
+) {
+    let base = preset_idx * SV2_VELVET_TAPS
+    let max_off = er_buf_len - 2u64
+    let span_samps = std.f32.clamp(span_ms * 0.001 * sr, (SV2_VELVET_TAPS * 3u64).to_f32(), max_off.to_f32())
+    let cell = span_samps / SV2_VELVET_TAPS.to_f32()
+    let energy: f32 = 0.0
+
+    for t in 0u64..SV2_VELVET_TAPS {
+        let h = sv2_velvet_hash(seed, t)
+        // Jitter within [0.10, 0.90] of each velvet grid cell so taps never collide
+        let u = (h & 65535u64).to_f32() / 65535.0
+        let jitter = 0.10 + u * 0.80
+        let pos_f = (t.to_f32() + jitter) * cell
+        let pos = std.num.clamp(std.f32.floor(pos_f).to_u64() + 1u64, 1u64, max_off)
+
+        // Signed impulse polarity (+/-1) decorrelated by prime hash bits
+        let sign: f32 = if ((h >> 17u64) & 1u64) == 0u64 { 1.0 } else { -1.0 }
+        let t_sec = pos.to_f32() / sr
+        let weight = sign * std.f32.exp(-t_sec / std.f32.max(tau_sec, 0.008))
+
+        offs[base + t] = pos
+        gains[base + t] = weight
+        energy += weight * weight
+    }
+
+    // Strict 1 / sqrt(energy) normalization guarantees consistent RMS and bounded gain
+    let inv_norm = 1.0 / std.f32.sqrt(std.f32.max(energy, 0.0001))
+    for t in 0u64..SV2_VELVET_TAPS {
+        gains[base + t] *= inv_norm
+    }
+}
+
+pub struct VelvetHallConvolver {
+    sample_rate: f32
+    // 120 Hz mud-cut HPF on wet send
+    hp_l: Sv2OnePole = Sv2OnePole {}
+    hp_r: Sv2OnePole = Sv2OnePole {}
+    // Smoothed predelay ring buffers (up to 110 ms + margin)
+    pd_buf_l: Vec<f32>
+    pd_buf_r: Vec<f32>
+    pd_w: u64 = 0u64
+    pd_cur: f32 = -1.0
+    // Early-reflection sparse velvet convolution ring buffers
+    er_buf_l: Vec<f32>
+    er_buf_r: Vec<f32>
+    er_w: u64 = 0u64
+    // Pre-computed sparse velvet tap tables (4 presets x 40 taps per channel)
+    tap_off_l: Vec<u64>
+    tap_gain_l: Vec<f32>
+    tap_off_r: Vec<u64>
+    tap_gain_r: Vec<f32>
+    // Modulated 4-line Householder FDN stereo feedback tank
+    tank0: Vec<f32>
+    tank1: Vec<f32>
+    tank2: Vec<f32>
+    tank3: Vec<f32>
+    tw0: u64 = 0u64
+    tw1: u64 = 0u64
+    tw2: u64 = 0u64
+    tw3: u64 = 0u64
+    // Base prime delay lengths (samples) for each FDN tank line
+    base_d0: f32
+    base_d1: f32
+    base_d2: f32
+    base_d3: f32
+    // 1-pole high-frequency air damping filters inside tank feedback loop
+    damp0: f32 = 0.0
+    damp1: f32 = 0.0
+    damp2: f32 = 0.0
+    damp3: f32 = 0.0
+    // Quadrature LFO phases for tank chorus modulation
+    lfo_ph0: f32 = 0.0
+    lfo_ph1: f32 = 1.5707963
+    lfo_ph2: f32 = 3.1415926
+    lfo_ph3: f32 = 4.7123889
+    // 80s Gated Metal Room (preset 2) envelope follower & hold counter
+    gate_env: f32 = 0.0
+    gate_hold_cnt: u64 = 0u64
+}
+
+pub fn VelvetHallConvolver.new(sample_rate: f32) -> VelvetHallConvolver {
+    let sr = std.f32.max(sample_rate, 8000.0)
+    let sc = sr / 44100.0
+
+    let pd_len = std.num.max((sr * 0.13).to_u64() + 32u64, 512u64)
+    let er_len = std.num.max((sr * 0.16).to_u64() + 64u64, 1024u64)
+
+    let total_taps = SV2_VELVET_PRESETS * SV2_VELVET_TAPS
+    let tap_off_l = Vec.filled(total_taps, 1u64)
+    let tap_gain_l = Vec.filled(total_taps, 0.0f32)
+    let tap_off_r = Vec.filled(total_taps, 1u64)
+    let tap_gain_r = Vec.filled(total_taps, 0.0f32)
+
+    // Preset 0: Gothic Cathedral (vast 112 ms early reflections, lush cathedral decay)
+    sv2_fill_velvet_preset(sr, er_len, 0u64, 112.0, 0.068, 131u64, mut tap_off_l.items.slice_mut(0u64, total_taps), mut tap_gain_l.items.slice_mut(0u64, total_taps))
+    sv2_fill_velvet_preset(sr, er_len, 0u64, 115.0, 0.070, 197u64, mut tap_off_r.items.slice_mut(0u64, total_taps), mut tap_gain_r.items.slice_mut(0u64, total_taps))
+    // Preset 1: Scoring Stage (cohesive 76 ms orchestral concert hall ERs)
+    sv2_fill_velvet_preset(sr, er_len, 1u64, 76.0, 0.048, 251u64, mut tap_off_l.items.slice_mut(0u64, total_taps), mut tap_gain_l.items.slice_mut(0u64, total_taps))
+    sv2_fill_velvet_preset(sr, er_len, 1u64, 79.0, 0.050, 313u64, mut tap_off_r.items.slice_mut(0u64, total_taps), mut tap_gain_r.items.slice_mut(0u64, total_taps))
+    // Preset 2: 80s Gated Metal Room (dense, punchy 54 ms live stone room ERs)
+    sv2_fill_velvet_preset(sr, er_len, 2u64, 54.0, 0.085, 389u64, mut tap_off_l.items.slice_mut(0u64, total_taps), mut tap_gain_l.items.slice_mut(0u64, total_taps))
+    sv2_fill_velvet_preset(sr, er_len, 2u64, 57.0, 0.085, 461u64, mut tap_off_r.items.slice_mut(0u64, total_taps), mut tap_gain_r.items.slice_mut(0u64, total_taps))
+    // Preset 3: Crystalline VGM Cavern (shimmering wide 94 ms fantasy cavern ERs)
+    sv2_fill_velvet_preset(sr, er_len, 3u64, 94.0, 0.062, 547u64, mut tap_off_l.items.slice_mut(0u64, total_taps), mut tap_gain_l.items.slice_mut(0u64, total_taps))
+    sv2_fill_velvet_preset(sr, er_len, 3u64, 98.0, 0.064, 619u64, mut tap_off_r.items.slice_mut(0u64, total_taps), mut tap_gain_r.items.slice_mut(0u64, total_taps))
+
+    // Mutually prime 4-line FDN delay lengths scaled by sample rate with modulation headroom
+    let mod_pad = std.num.max((sr * 0.004).to_u64() + 16u64, 32u64)
+    let d0 = std.f32.max(1187.0 * sc, 128.0)
+    let d1 = std.f32.max(1493.0 * sc, 160.0)
+    let d2 = std.f32.max(1823.0 * sc, 192.0)
+    let d3 = std.f32.max(2207.0 * sc, 224.0)
+
+    VelvetHallConvolver {
+        sample_rate: sr,
+        pd_buf_l: Vec.filled(pd_len, 0.0f32),
+        pd_buf_r: Vec.filled(pd_len, 0.0f32),
+        er_buf_l: Vec.filled(er_len, 0.0f32),
+        er_buf_r: Vec.filled(er_len, 0.0f32),
+        tap_off_l,
+        tap_gain_l,
+        tap_off_r,
+        tap_gain_r,
+        tank0: Vec.filled(d0.to_u64() + mod_pad, 0.0f32),
+        tank1: Vec.filled(d1.to_u64() + mod_pad, 0.0f32),
+        tank2: Vec.filled(d2.to_u64() + mod_pad, 0.0f32),
+        tank3: Vec.filled(d3.to_u64() + mod_pad, 0.0f32),
+        base_d0: d0,
+        base_d1: d1,
+        base_d2: d2,
+        base_d3: d3,
+    }
+}
+
+pub fn VelvetHallConvolver.reset(mut s: VelvetHallConvolver) {
+    s.hp_l.z = 0.0
+    s.hp_r.z = 0.0
+    for x in mut s.pd_buf_l { x = 0.0 }
+    for x in mut s.pd_buf_r { x = 0.0 }
+    s.pd_w = 0u64
+    s.pd_cur = -1.0
+    for x in mut s.er_buf_l { x = 0.0 }
+    for x in mut s.er_buf_r { x = 0.0 }
+    s.er_w = 0u64
+    for x in mut s.tank0 { x = 0.0 }
+    for x in mut s.tank1 { x = 0.0 }
+    for x in mut s.tank2 { x = 0.0 }
+    for x in mut s.tank3 { x = 0.0 }
+    s.tw0 = 0u64
+    s.tw1 = 0u64
+    s.tw2 = 0u64
+    s.tw3 = 0u64
+    s.damp0 = 0.0
+    s.damp1 = 0.0
+    s.damp2 = 0.0
+    s.damp3 = 0.0
+    s.lfo_ph0 = 0.0
+    s.lfo_ph1 = std.f32.PI * 0.5
+    s.lfo_ph2 = std.f32.PI
+    s.lfo_ph3 = std.f32.PI * 1.5
+    s.gate_env = 0.0
+    s.gate_hold_cnt = 0u64
+}
+
+/// Process a stereo block in-place through VelvetHallConvolver.
+/// - `preset`:      0=Gothic Cathedral, 1=Scoring Stage, 2=80s Gated Metal Room, 3=Crystalline VGM Cavern
+/// - `mix`:         0.0..1.0 (transparent bypass when <= 0.001)
+/// - `predelay_ms`: 0.0..100.0 ms (smoothly slewed)
+/// - `damping`:     0.0..1.0 (0=bright open air, 1=warm dark high-frequency rolloff)
+pub fn VelvetHallConvolver.process_block(
+    mut s: VelvetHallConvolver,
+    preset: u8,
+    mix: f32,
+    predelay_ms: f32,
+    damping: f32,
+    mut l: [f32],
+    mut r: [f32],
+) {
+    let n = std.num.min(l.len(), r.len())
+    if n == 0u64 {
+        return
+    }
+    let mix_c = std.f32.clamp(sv2_clean(mix), 0.0, 1.0)
+    if mix_c <= 0.001 {
+        return
+    }
+
+    let sr = s.sample_rate
+    let p_idx = (preset % 4u8).to_u64()
+    let tap_base = p_idx * SV2_VELVET_TAPS
+    let damp_in = std.f32.clamp(sv2_clean(damping), 0.0, 1.0)
+    let pd_ms = std.f32.clamp(sv2_clean(predelay_ms), 0.0, 100.0)
+
+    // Preset acoustic tuning (all strictly BIBO-stable with fb <= 0.86)
+    let fb: f32 = match preset % 4u8 {
+        0u8 => 0.86, // Gothic Cathedral
+        1u8 => 0.77, // Scoring Stage
+        2u8 => 0.82, // 80s Gated Metal Room
+        _ => 0.84,   // Crystalline VGM Cavern
+    }
+    let er_gain: f32 = match preset % 4u8 {
+        0u8 => 0.54,
+        1u8 => 0.62,
+        2u8 => 0.72,
+        _ => 0.56,
+    }
+    let tank_gain: f32 = match preset % 4u8 {
+        0u8 => 0.52,
+        1u8 => 0.46,
+        2u8 => 0.56,
+        _ => 0.54,
+    }
+    let preset_damp_bias: f32 = match preset % 4u8 {
+        0u8 => 0.28,
+        1u8 => 0.22,
+        2u8 => 0.16,
+        _ => 0.06,
+    }
+    let mod_depth_ms: f32 = match preset % 4u8 {
+        0u8 => 0.55,
+        1u8 => 0.26,
+        2u8 => 0.30,
+        _ => 0.78,
+    }
+    let mod_rate_hz: f32 = match preset % 4u8 {
+        0u8 => 0.41,
+        1u8 => 0.33,
+        2u8 => 0.53,
+        _ => 0.89,
+    }
+    let is_gated = (preset % 4u8) == 2u8
+
+    // 120 Hz mud-cut HPF coefficient on wet send
+    let hp_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 120.0 / sr), 0.001, 0.5)
+
+    // 1-pole air damping lowpass inside tank (14 kHz bright -> 1.4 kHz dark)
+    let eff_damp = std.f32.clamp(damp_in * 0.72 + preset_damp_bias, 0.0, 0.96)
+    let damp_hz = std.f32.clamp(14000.0 * std.f32.exp(-eff_damp * 2.30), 1200.0, sr * 0.44)
+    let damp_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * damp_hz / sr), 0.04, 0.98)
+
+    // Smoothed predelay setup
+    let pd_len = s.pd_buf_l.len()
+    let max_pd = (pd_len - 4u64).to_f32()
+    let tgt_pd = std.f32.clamp(pd_ms * 0.001 * sr, 0.0, max_pd)
+    if s.pd_cur < 0.0 {
+        s.pd_cur = tgt_pd
+    }
+    let pd_slew = std.f32.clamp(1.0 - std.f32.exp(-1.0 / (0.020 * sr)), 0.0002, 0.15)
+
+    // LFO modulation parameters (in samples)
+    let mod_samps = std.f32.clamp(mod_depth_ms * 0.001 * sr, 0.0, 48.0)
+    let lfo_inc0 = std.f32.TAU * mod_rate_hz / sr
+    let lfo_inc1 = std.f32.TAU * (mod_rate_hz * 1.13) / sr
+    let lfo_inc2 = std.f32.TAU * (mod_rate_hz * 0.89) / sr
+    let lfo_inc3 = std.f32.TAU * (mod_rate_hz * 1.27) / sr
+
+    // 80s Gated Metal Room envelope constants (~2 ms attack, 135 ms hold, ~24 ms sharp gate slam)
+    let gate_atk = std.f32.clamp(1.0 - std.f32.exp(-1.0 / (0.002 * sr)), 0.005, 0.5)
+    let gate_rel = std.f32.clamp(1.0 - std.f32.exp(-1.0 / (0.024 * sr)), 0.0005, 0.1)
+    let gate_hold_samps = std.num.max((0.135 * sr).to_u64(), 64u64)
+
+    // Equal-power dry/wet mix
+    let mix_ang = mix_c * (std.f32.PI * 0.5)
+    let dry_g = std.f32.cos(mix_ang)
+    let wet_g = std.f32.sin(mix_ang)
+
+    let er_len = s.er_buf_l.len()
+    let t0_len = s.tank0.len()
+    let t1_len = s.tank1.len()
+    let t2_len = s.tank2.len()
+    let t3_len = s.tank3.len()
+
+    let off_l_view = s.tap_off_l.view_of()
+    let gain_l_view = s.tap_gain_l.view_of()
+    let off_r_view = s.tap_off_r.view_of()
+    let gain_r_view = s.tap_gain_r.view_of()
+
+    for i in 0..n {
+        let in_l = sv2_clean(l[i])
+        let in_r = sv2_clean(r[i])
+
+        // 1. 120 Hz mud-cut HPF on stereo wet send
+        let send_l = s.hp_l.hp(in_l, hp_c)
+        let send_r = s.hp_r.hp(in_r, hp_c)
+
+        // 2. Smooth predelay stage
+        s.pd_cur += (tgt_pd - s.pd_cur) * pd_slew
+        let pw = s.pd_w
+        s.pd_buf_l[pw] = send_l
+        s.pd_buf_r[pw] = send_r
+        let pre_l = if s.pd_cur <= 0.5 {
+            send_l
+        } else {
+            sv2_read_delay(s.pd_buf_l.view_of(), pw, s.pd_cur)
+        }
+        let pre_r = if s.pd_cur <= 0.5 {
+            send_r
+        } else {
+            sv2_read_delay(s.pd_buf_r.view_of(), pw, s.pd_cur)
+        }
+        s.pd_w = (pw + 1u64) % pd_len
+
+        // 3. Sparse Velvet-Noise Early-Reflection Convolution (40 decorrelated signed taps L & R)
+        let ew = s.er_w
+        s.er_buf_l[ew] = pre_l
+        s.er_buf_r[ew] = pre_r
+
+        let er_l: f32 = 0.0
+        let er_r: f32 = 0.0
+        for t in 0u64..SV2_VELVET_TAPS {
+            let idx = tap_base + t
+            let rl = (ew + er_len - off_l_view[idx]) % er_len
+            let rr = (ew + er_len - off_r_view[idx]) % er_len
+            er_l += s.er_buf_l[rl] * gain_l_view[idx]
+            er_r += s.er_buf_r[rr] * gain_r_view[idx]
+        }
+        s.er_w = (ew + 1u64) % er_len
+        er_l = sv2_clean(er_l)
+        er_r = sv2_clean(er_r)
+
+        // 4. Modulated 4-Line Householder Stereo Feedback Tank
+        s.lfo_ph0 += lfo_inc0
+        if s.lfo_ph0 >= std.f32.TAU { s.lfo_ph0 -= std.f32.TAU }
+        s.lfo_ph1 += lfo_inc1
+        if s.lfo_ph1 >= std.f32.TAU { s.lfo_ph1 -= std.f32.TAU }
+        s.lfo_ph2 += lfo_inc2
+        if s.lfo_ph2 >= std.f32.TAU { s.lfo_ph2 -= std.f32.TAU }
+        s.lfo_ph3 += lfo_inc3
+        if s.lfo_ph3 >= std.f32.TAU { s.lfo_ph3 -= std.f32.TAU }
+
+        let rd0 = sv2_read_delay(s.tank0.view_of(), s.tw0, s.base_d0 + std.f32.sin(s.lfo_ph0) * mod_samps)
+        let rd1 = sv2_read_delay(s.tank1.view_of(), s.tw1, s.base_d1 + std.f32.sin(s.lfo_ph1) * mod_samps)
+        let rd2 = sv2_read_delay(s.tank2.view_of(), s.tw2, s.base_d2 + std.f32.sin(s.lfo_ph2) * mod_samps)
+        let rd3 = sv2_read_delay(s.tank3.view_of(), s.tw3, s.base_d3 + std.f32.sin(s.lfo_ph3) * mod_samps)
+
+        // 1-pole high-frequency air damping inside each tank line
+        s.damp0 = sv2_clean(s.damp0 + damp_c * (rd0 - s.damp0))
+        s.damp1 = sv2_clean(s.damp1 + damp_c * (rd1 - s.damp1))
+        s.damp2 = sv2_clean(s.damp2 + damp_c * (rd2 - s.damp2))
+        s.damp3 = sv2_clean(s.damp3 + damp_c * (rd3 - s.damp3))
+
+        // Unitary Householder feedback matrix H = 0.5*11^T - I (||H||_2 == 1.0)
+        let h_sum = 0.5 * (s.damp0 + s.damp1 + s.damp2 + s.damp3)
+        let m0 = (h_sum - s.damp0) * fb
+        let m1 = (h_sum - s.damp1) * fb
+        let m2 = (h_sum - s.damp2) * fb
+        let m3 = (h_sum - s.damp3) * fb
+
+        // Decorrelated stereo injection from velvet ER + predelayed dry send
+        let inj0 = er_l * 0.55 + pre_l * 0.25
+        let inj1 = er_r * 0.55 + pre_r * 0.25
+        let inj2 = (er_l - er_r) * 0.42 + pre_l * 0.18
+        let inj3 = (er_r - er_l) * 0.42 + pre_r * 0.18
+
+        s.tank0[s.tw0] = sv2_clean(m0 + inj0)
+        s.tank1[s.tw1] = sv2_clean(m1 + inj1)
+        s.tank2[s.tw2] = sv2_clean(m2 + inj2)
+        s.tank3[s.tw3] = sv2_clean(m3 + inj3)
+        s.tw0 = (s.tw0 + 1u64) % t0_len
+        s.tw1 = (s.tw1 + 1u64) % t1_len
+        s.tw2 = (s.tw2 + 1u64) % t2_len
+        s.tw3 = (s.tw3 + 1u64) % t3_len
+
+        // Stereo decorrelated wet output tap
+        let wet_l = er_l * er_gain + (s.damp0 + s.damp2 - s.damp1 * 0.5) * tank_gain
+        let wet_r = er_r * er_gain + (s.damp1 + s.damp3 - s.damp0 * 0.5) * tank_gain
+
+        // 5. Authentic 80s Gated Metal Room Envelope (Preset 2)
+        if is_gated {
+            let in_pk = std.f32.max(std.f32.abs(in_l), std.f32.abs(in_r))
+            if in_pk > 0.012 {
+                s.gate_hold_cnt = gate_hold_samps
+                s.gate_env = sv2_clean(s.gate_env + (1.0 - s.gate_env) * gate_atk)
+            } else if s.gate_hold_cnt > 0u64 {
+                s.gate_hold_cnt -= 1u64
+                s.gate_env = sv2_clean(s.gate_env + (1.0 - s.gate_env) * gate_atk)
+            } else {
+                s.gate_env = sv2_clean(s.gate_env * (1.0 - gate_rel))
+            }
+            // Shaped gate curve for punchy 80s slam without hard clicks
+            let g_curve = s.gate_env * s.gate_env
+            wet_l *= g_curve
+            wet_r *= g_curve
+        }
+
+        l[i] = sv2_clean(in_l * dry_g + wet_l * wet_g)
+        r[i] = sv2_clean(in_r * dry_g + wet_r * wet_g)
+    }
+}
+
+// ============================================================================
+// 2. MASTERING EXCITER — 2-BAND LR4 HARMONIC EXCITER & TRANSFORMER WARMTH
+// ============================================================================
+
+pub struct MasteringExciter {
+    sample_rate: f32
+    last_air_freq: f32 = -1.0
+    // LR4 (24 dB/oct) crossover filters (2 cascaded Butterworth biquads per band/channel)
+    lo_b1_l: Sv2Biquad = Sv2Biquad {}
+    lo_b2_l: Sv2Biquad = Sv2Biquad {}
+    lo_b1_r: Sv2Biquad = Sv2Biquad {}
+    lo_b2_r: Sv2Biquad = Sv2Biquad {}
+    hi_b1_l: Sv2Biquad = Sv2Biquad {}
+    hi_b2_l: Sv2Biquad = Sv2Biquad {}
+    hi_b1_r: Sv2Biquad = Sv2Biquad {}
+    hi_b2_r: Sv2Biquad = Sv2Biquad {}
+    // Dedicated DC-blocking highpass filters after asymmetric tube & transformer stages
+    hi_dc_l: Sv2OnePole = Sv2OnePole {}
+    hi_dc_r: Sv2OnePole = Sv2OnePole {}
+    lo_dc_l: Sv2OnePole = Sv2OnePole {}
+    lo_dc_r: Sv2OnePole = Sv2OnePole {}
+    // High-band harmonic cleanup HPF (keeps excited air sheen above crossover)
+    air_hp_l: Sv2OnePole = Sv2OnePole {}
+    air_hp_r: Sv2OnePole = Sv2OnePole {}
+}
+
+pub fn MasteringExciter.new(sample_rate: f32) -> MasteringExciter {
+    let sr = std.f32.max(sample_rate, 8000.0)
+    MasteringExciter {
+        sample_rate: sr,
+    }
+}
+
+pub fn MasteringExciter.reset(mut s: MasteringExciter) {
+    s.lo_b1_l.reset_state()
+    s.lo_b2_l.reset_state()
+    s.lo_b1_r.reset_state()
+    s.lo_b2_r.reset_state()
+    s.hi_b1_l.reset_state()
+    s.hi_b2_l.reset_state()
+    s.hi_b1_r.reset_state()
+    s.hi_b2_r.reset_state()
+    s.hi_dc_l.z = 0.0
+    s.hi_dc_r.z = 0.0
+    s.lo_dc_l.z = 0.0
+    s.lo_dc_r.z = 0.0
+    s.air_hp_l.z = 0.0
+    s.air_hp_r.z = 0.0
+}
+
+/// Process a stereo block in-place through MasteringExciter.
+/// - `amount`:      0.0..1.0 (bit-exact transparent bypass when <= 0.001)
+/// - `air_freq_hz`: 1800.0..6500.0 Hz (2-band LR4 crossover frequency)
+pub fn MasteringExciter.process_block(
+    mut s: MasteringExciter,
+    amount: f32,
+    air_freq_hz: f32,
+    mut l: [f32],
+    mut r: [f32],
+) {
+    let n = std.num.min(l.len(), r.len())
+    if n == 0u64 {
+        return
+    }
+    let amt = std.f32.clamp(sv2_clean(amount), 0.0, 1.0)
+    // Bit-exact transparent bypass when amount <= 0.001
+    if amt <= 0.001 {
+        return
+    }
+
+    let sr = s.sample_rate
+    let air_hz = std.f32.clamp(sv2_clean(air_freq_hz), 1800.0, std.f32.min(6500.0, sr * 0.42))
+
+    // Recompute LR4 Butterworth crossover coefficients only when frequency changes
+    if std.f32.abs(air_hz - s.last_air_freq) > 0.5 {
+        let q_bw: f32 = 0.70710678
+        s.lo_b1_l.set_lowpass(sr, air_hz, q_bw)
+        s.lo_b2_l.set_lowpass(sr, air_hz, q_bw)
+        s.lo_b1_r.set_lowpass(sr, air_hz, q_bw)
+        s.lo_b2_r.set_lowpass(sr, air_hz, q_bw)
+        s.hi_b1_l.set_highpass(sr, air_hz, q_bw)
+        s.hi_b2_l.set_highpass(sr, air_hz, q_bw)
+        s.hi_b1_r.set_highpass(sr, air_hz, q_bw)
+        s.hi_b2_r.set_highpass(sr, air_hz, q_bw)
+        s.last_air_freq = air_hz
+    }
+
+    // DC-blocker coefficients (25 Hz on high-band asymmetric tube, 10 Hz on low transformer)
+    let hi_dc_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 25.0 / sr), 0.0005, 0.2)
+    let lo_dc_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 10.0 / sr), 0.0002, 0.1)
+    // Cleanup HPF at 0.75 * air_hz removes sub-band IMD from high-band exciter harmonics
+    let air_hp_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * (air_hz * 0.75) / sr), 0.02, 0.85)
+
+    // Asymmetric even-harmonic soft tube drive parameters
+    let hi_drive = 1.0 + amt * 2.8
+    let inv_hi_drive = 1.0 / hi_drive
+    let even_amt = 0.52 * amt
+    let sheen_blend = amt * 0.65
+
+    // Gentle analog transformer core saturation on low band
+    let lo_drive = 1.0 + amt * 0.60
+    let inv_lo_drive = 1.0 / lo_drive
+    let lo_warm_mix = amt * 0.35
+
+    for i in 0..n {
+        let in_l = sv2_clean(l[i])
+        let in_r = sv2_clean(r[i])
+
+        // 1. Clean 2-band LR4 crossover split (sums flat in-phase)
+        let lo_l = s.lo_b2_l.tick(s.lo_b1_l.tick(in_l))
+        let hi_l = s.hi_b2_l.tick(s.hi_b1_l.tick(in_l))
+
+        let lo_r = s.lo_b2_r.tick(s.lo_b1_r.tick(in_r))
+        let hi_r = s.hi_b2_r.tick(s.hi_b1_r.tick(in_r))
+
+        // 2. High-band asymmetric soft tube saturation (rich even+odd harmonics) + DC removal
+        let ul = hi_l * hi_drive
+        let ur = hi_r * hi_drive
+        let ul2 = std.f32.min(ul * ul, 2.5)
+        let ur2 = std.f32.min(ur * ur, 2.5)
+        let tube_l = std.f32.tanh(ul + even_amt * ul2) * inv_hi_drive
+        let tube_r = std.f32.tanh(ur + even_amt * ur2) * inv_hi_drive
+
+        let dc_clean_l = s.hi_dc_l.hp(tube_l, hi_dc_c)
+        let dc_clean_r = s.hi_dc_r.hp(tube_r, hi_dc_c)
+
+        // Isolate harmonic excitation sheen above crossover so lows stay crystal clean
+        let harm_l = s.air_hp_l.hp(dc_clean_l - hi_l, air_hp_c)
+        let harm_r = s.air_hp_r.hp(dc_clean_r - hi_r, air_hp_c)
+
+        let hi_out_l = hi_l + harm_l * sheen_blend + dc_clean_l * (amt * 0.14)
+        let hi_out_r = hi_r + harm_r * sheen_blend + dc_clean_r * (amt * 0.14)
+
+        // 3. Low-band gentle analog transformer warmth (odd-harmonic glue, DC-blocked)
+        let xfrm_l = std.f32.tanh(lo_l * lo_drive) * inv_lo_drive
+        let xfrm_r = std.f32.tanh(lo_r * lo_drive) * inv_lo_drive
+        let lo_out_l = s.lo_dc_l.hp(lo_l * (1.0 - lo_warm_mix) + xfrm_l * lo_warm_mix, lo_dc_c)
+        let lo_out_r = s.lo_dc_r.hp(lo_r * (1.0 - lo_warm_mix) + xfrm_r * lo_warm_mix, lo_dc_c)
+
+        // 4. Phase-coherent recombine + mastering soft safety ceiling (no harsh clipping)
+        l[i] = sv2_soft_ceiling(lo_out_l + hi_out_l)
+        r[i] = sv2_soft_ceiling(lo_out_r + hi_out_r)
+    }
+}
+
+// ============================================================================
+// 3. CYBER VOCODER — 8-BAND RESONANT FORMANT BANK / TALKBOX SHAPER
+// ============================================================================
+
+/// Lookup (freq_hz, gain, q) for 5 cyber-vocal vowels (0=A, 1=E, 2=I, 3=O, 4=U) across 8 formant bands.
+priv fn sv2_vowel_band(vowel_idx: u64, band: u64) -> (f32, f32, f32) {
+    match vowel_idx {
+        // 0: 'A' ("ah") — open throat, strong F1=730 / F2=1090
+        0u64 => match band {
+            0u64 => (730.0, 1.00, 6.0),
+            1u64 => (920.0, 0.52, 7.0),
+            2u64 => (1090.0, 0.86, 7.5),
+            3u64 => (1650.0, 0.24, 6.5),
+            4u64 => (2440.0, 0.50, 8.0),
+            5u64 => (3250.0, 0.36, 8.5),
+            6u64 => (4100.0, 0.22, 7.5),
+            _    => (5600.0, 0.15, 6.0),
+        },
+        // 1: 'E' ("eh") — forward mid-high F2=1840 / F3=2480
+        1u64 => match band {
+            0u64 => (530.0, 0.94, 6.5),
+            1u64 => (820.0, 0.34, 7.0),
+            2u64 => (1840.0, 0.88, 8.0),
+            3u64 => (2150.0, 0.46, 7.5),
+            4u64 => (2480.0, 0.60, 8.5),
+            5u64 => (3450.0, 0.42, 8.5),
+            6u64 => (4400.0, 0.28, 7.5),
+            _    => (6200.0, 0.20, 6.0),
+        },
+        // 2: 'I' ("ee") — low F1=270, piercing cyber high F2=2290 / F3=3010
+        2u64 => match band {
+            0u64 => (270.0, 0.92, 7.0),
+            1u64 => (540.0, 0.20, 7.0),
+            2u64 => (2290.0, 0.92, 9.0),
+            3u64 => (2650.0, 0.56, 8.0),
+            4u64 => (3010.0, 0.74, 9.0),
+            5u64 => (3850.0, 0.48, 9.0),
+            6u64 => (4950.0, 0.34, 8.0),
+            _    => (6800.0, 0.24, 6.5),
+        },
+        // 3: 'O' ("oh") — warm rounded F1=570 / F2=840
+        3u64 => match band {
+            0u64 => (570.0, 1.00, 6.5),
+            1u64 => (740.0, 0.68, 7.0),
+            2u64 => (840.0, 0.82, 8.0),
+            3u64 => (1450.0, 0.20, 6.5),
+            4u64 => (2410.0, 0.36, 8.0),
+            5u64 => (3150.0, 0.26, 8.0),
+            6u64 => (3900.0, 0.16, 7.0),
+            _    => (5100.0, 0.10, 6.0),
+        },
+        // 4: 'U' ("oo") — deep dark rounded F1=300 / F2=870
+        _ => match band {
+            0u64 => (300.0, 1.00, 7.5),
+            1u64 => (580.0, 0.42, 7.0),
+            2u64 => (870.0, 0.66, 8.5),
+            3u64 => (1400.0, 0.16, 7.0),
+            4u64 => (2240.0, 0.30, 8.5),
+            5u64 => (2950.0, 0.20, 8.0),
+            6u64 => (3650.0, 0.12, 7.0),
+            _    => (4700.0, 0.08, 6.0),
+        },
+    }
+}
+
+pub struct CyberVocoder {
+    sample_rate: f32
+    initialized: bool = false
+    vowel_cur: f32 = 0.0
+    shift_cur: f32 = 0.0
+    // 8-band stereo ZDF SVF integrator states
+    ic1_l: Vec<f32>
+    ic2_l: Vec<f32>
+    ic1_r: Vec<f32>
+    ic2_r: Vec<f32>
+    // Pre-allocated per-band SVF coefficients & per-band envelope detectors (zero-alloc)
+    a1: Vec<f32>
+    a2: Vec<f32>
+    a3: Vec<f32>
+    k_val: Vec<f32>
+    b_gain: Vec<f32>
+    b_env: Vec<f32>
+    // Global talkbox metallic bus compressor envelope
+    bus_env: f32 = 0.0
+}
+
+pub fn CyberVocoder.new(sample_rate: f32) -> CyberVocoder {
+    let sr = std.f32.max(sample_rate, 8000.0)
+    CyberVocoder {
+        sample_rate: sr,
+        ic1_l: Vec.filled(SV2_VOCODER_BANDS, 0.0f32),
+        ic2_l: Vec.filled(SV2_VOCODER_BANDS, 0.0f32),
+        ic1_r: Vec.filled(SV2_VOCODER_BANDS, 0.0f32),
+        ic2_r: Vec.filled(SV2_VOCODER_BANDS, 0.0f32),
+        a1: Vec.filled(SV2_VOCODER_BANDS, 0.0f32),
+        a2: Vec.filled(SV2_VOCODER_BANDS, 0.0f32),
+        a3: Vec.filled(SV2_VOCODER_BANDS, 0.0f32),
+        k_val: Vec.filled(SV2_VOCODER_BANDS, 0.15f32),
+        b_gain: Vec.filled(SV2_VOCODER_BANDS, 0.0f32),
+        b_env: Vec.filled(SV2_VOCODER_BANDS, 0.0f32),
+    }
+}
+
+pub fn CyberVocoder.reset(mut s: CyberVocoder) {
+    s.initialized = false
+    s.vowel_cur = 0.0
+    s.shift_cur = 0.0
+    for x in mut s.ic1_l { x = 0.0 }
+    for x in mut s.ic2_l { x = 0.0 }
+    for x in mut s.ic1_r { x = 0.0 }
+    for x in mut s.ic2_r { x = 0.0 }
+    for x in mut s.b_env { x = 0.0 }
+    s.bus_env = 0.0
+}
+
+/// Update all 8 ZDF SVF bandpass coefficients for the given morphed vowel (0..4) and shift (-1..+1).
+priv fn sv2_update_vocoder_bands(mut s: CyberVocoder, vowel_val: f32, shift_val: f32) {
+    let sr = s.sample_rate
+    let v = std.f32.clamp(vowel_val, 0.0, 4.0)
+    let v0 = std.num.min(std.f32.floor(v).to_u64(), 4u64)
+    let v1 = std.num.min(v0 + 1u64, 4u64)
+    let frac = v - v0.to_f32()
+
+    // Formant frequency scale: shift in [-1, +1] -> [0.6x, 1.6x] (1.0x at 0.0)
+    let sh = std.f32.clamp(shift_val, -1.0, 1.0)
+    let freq_scale = if sh >= 0.0 { 1.0 + sh * 0.6 } else { 1.0 + sh * 0.4 }
+    let max_fc = sr * 0.42
+
+    for b in 0u64..SV2_VOCODER_BANDS {
+        let p0 = sv2_vowel_band(v0, b)
+        let p1 = sv2_vowel_band(v1, b)
+        // Smooth geometric/log-pitch interpolation between adjacent vowels
+        let ratio = std.f32.max(p1.0, 20.0) / std.f32.max(p0.0, 20.0)
+        let f_morph = p0.0 * std.f32.exp(frac * std.f32.ln(ratio))
+        let fc = std.f32.clamp(f_morph * freq_scale, 45.0, max_fc)
+        let gain = p0.1 + (p1.1 - p0.1) * frac
+        let q = std.f32.clamp(p0.2 + (p1.2 - p0.2) * frac, 1.5, 14.0)
+
+        let g = std.f32.tan(std.f32.PI * fc / sr)
+        let k = 1.0 / q
+        let a1 = 1.0 / (1.0 + g * (g + k))
+        let a2 = g * a1
+        let a3 = g * a2
+
+        s.a1[b] = a1
+        s.a2[b] = a2
+        s.a3[b] = a3
+        s.k_val[b] = k
+        s.b_gain[b] = gain
+    }
+}
+
+/// Process a stereo block in-place through CyberVocoder.
+/// - `mix`:   0.0..1.0 (transparent bypass when <= 0.001)
+/// - `vowel`: 0.0..4.0 (smoothly morphs 0=A, 1=E, 2=I, 3=O, 4=U)
+/// - `shift`: -1.0..+1.0 (formant frequency scaling 0.6x..1.6x)
+pub fn CyberVocoder.process_block(
+    mut s: CyberVocoder,
+    mix: f32,
+    vowel: f32,
+    shift: f32,
+    mut l: [f32],
+    mut r: [f32],
+) {
+    let n = std.num.min(l.len(), r.len())
+    if n == 0u64 {
+        return
+    }
+    let mix_c = std.f32.clamp(sv2_clean(mix), 0.0, 1.0)
+    if mix_c <= 0.001 {
+        return
+    }
+
+    let sr = s.sample_rate
+    let tgt_vowel = std.f32.clamp(sv2_clean(vowel), 0.0, 4.0)
+    let tgt_shift = std.f32.clamp(sv2_clean(shift), -1.0, 1.0)
+
+    if !s.initialized {
+        s.vowel_cur = tgt_vowel
+        s.shift_cur = tgt_shift
+        s.initialized = true
+        sv2_update_vocoder_bands(mut s, s.vowel_cur, s.shift_cur)
+    }
+
+    // Zipper-free 32-sample control-rate slewing for vowel & formant shift
+    let ctrl_slew = std.f32.clamp(1.0 - std.f32.exp(-32.0 / (0.015 * sr)), 0.05, 0.85)
+    // Per-band & bus metallic envelope detector speeds
+    let band_atk = std.f32.clamp(1.0 - std.f32.exp(-1.0 / (0.003 * sr)), 0.003, 0.4)
+    let band_rel = std.f32.clamp(1.0 - std.f32.exp(-1.0 / (0.045 * sr)), 0.0003, 0.08)
+    let bus_atk = std.f32.clamp(1.0 - std.f32.exp(-1.0 / (0.004 * sr)), 0.002, 0.35)
+    let bus_rel = std.f32.clamp(1.0 - std.f32.exp(-1.0 / (0.075 * sr)), 0.0002, 0.05)
+
+    for i in 0..n {
+        if (i & 31u64) == 0u64 {
+            let dv = tgt_vowel - s.vowel_cur
+            let ds = tgt_shift - s.shift_cur
+            if std.f32.abs(dv) > 0.0002 || std.f32.abs(ds) > 0.0002 {
+                s.vowel_cur += dv * ctrl_slew
+                s.shift_cur += ds * ctrl_slew
+                if std.f32.abs(tgt_vowel - s.vowel_cur) < 0.0005 { s.vowel_cur = tgt_vowel }
+                if std.f32.abs(tgt_shift - s.shift_cur) < 0.0005 { s.shift_cur = tgt_shift }
+                sv2_update_vocoder_bands(mut s, s.vowel_cur, s.shift_cur)
+            }
+        }
+
+        let in_l = sv2_clean(l[i])
+        let in_r = sv2_clean(r[i])
+
+        // Gentle talkbox carrier pre-shaping so sparse/clean signals excite upper formants richly
+        let drv_l = in_l + 0.18 * std.f32.tanh(in_l * 2.4)
+        let drv_r = in_r + 0.18 * std.f32.tanh(in_r * 2.4)
+
+        let sum_l: f32 = 0.0
+        let sum_r: f32 = 0.0
+
+        for b in 0u64..SV2_VOCODER_BANDS {
+            let a1 = s.a1[b]
+            let a2 = s.a2[b]
+            let a3 = s.a3[b]
+            let k = s.k_val[b]
+            let bg = s.b_gain[b]
+
+            // Left channel ZDF SVF bandpass (exact 0 dB center peak: bp = k * v1)
+            let ic1l = s.ic1_l[b]
+            let ic2l = s.ic2_l[b]
+            let v3l = drv_l - ic2l
+            let v1l = a1 * ic1l + a2 * v3l
+            let v2l = ic2l + a2 * ic1l + a3 * v3l
+            s.ic1_l[b] = sv2_clean(2.0 * v1l - ic1l)
+            s.ic2_l[b] = sv2_clean(2.0 * v2l - ic2l)
+            let bp_l = k * v1l
+
+            // Right channel ZDF SVF bandpass
+            let ic1r = s.ic1_r[b]
+            let ic2r = s.ic2_r[b]
+            let v3r = drv_r - ic2r
+            let v1r = a1 * ic1r + a2 * v3r
+            let v2r = ic2r + a2 * ic1r + a3 * v3r
+            s.ic1_r[b] = sv2_clean(2.0 * v1r - ic1r)
+            s.ic2_r[b] = sv2_clean(2.0 * v2r - ic2r)
+            let bp_r = k * v1r
+
+            // Per-band metallic envelope leveling (keeps upper cyber formants crisp and intelligible)
+            let b_pk = std.f32.max(std.f32.abs(bp_l), std.f32.abs(bp_r))
+            let b_c = if b_pk > s.b_env[b] { band_atk } else { band_rel }
+            let env_b = sv2_clean(s.b_env[b] + (b_pk - s.b_env[b]) * b_c)
+            s.b_env[b] = env_b
+            let band_comp = 1.25 / (1.0 + env_b * 1.65)
+
+            // Subtle alternating stereo spread across upper formant bands
+            let spread: f32 = if (b & 1u64) == 0u64 { 0.07 } else { -0.07 }
+            let w = bg * band_comp
+            sum_l += bp_l * w * (1.0 + spread)
+            sum_r += bp_r * w * (1.0 - spread)
+        }
+
+        // Global talkbox metallic envelope compressor + soft saturation
+        let bus_pk = std.f32.max(std.f32.abs(sum_l), std.f32.abs(sum_r))
+        let bc = if bus_pk > s.bus_env { bus_atk } else { bus_rel }
+        s.bus_env = sv2_clean(s.bus_env + (bus_pk - s.bus_env) * bc)
+        let bus_comp = 1.15 / (1.0 + s.bus_env * 1.10)
+
+        let wet_l = std.f32.tanh(sum_l * bus_comp * 1.15) * 0.92
+        let wet_r = std.f32.tanh(sum_r * bus_comp * 1.15) * 0.92
+
+        l[i] = sv2_clean(in_l * (1.0 - mix_c) + wet_l * mix_c)
+        r[i] = sv2_clean(in_r * (1.0 - mix_c) + wet_r * mix_c)
+    }
+}
+
+// ============================================================================
+// SELF-CONTAINED UNIT TESTS
+// ============================================================================
+
+test "velvet hall convolver all 4 presets produce lush bounded stereo decorrelated tails at 44.1khz and 48khz" {
+    let rates: [f32] = [44100.0, 48000.0]
+    for sr in rates {
+        for p in 0u8..4u8 {
+            let rev = VelvetHallConvolver.new(sr)
+            let len: u64 = 16384u64
+            let l = Vec.filled(len, 0.0f32)
+            let r = Vec.filled(len, 0.0f32)
+
+            // Feed identical mono impulse burst (first 1024 samples) to verify real L/R stereo decorrelation
+            for i in 0u64..1024u64 {
+                let env = 1.0 - i.to_f32() / 1024.0
+                let v = (std.f32.sin(i.to_f32() * 0.09) + 0.5 * std.f32.sin(i.to_f32() * 0.23)) * 0.55 * env
+                l[i] = v
+                r[i] = v
+            }
+
+            rev.process_block(p, 0.75, 12.0, 0.35, mut l.items.slice_mut(0u64, len), mut r.items.slice_mut(0u64, len))
+
+            let peak: f32 = 0.0
+            let tail_e: f64 = 0.0
+            let diff_e: f64 = 0.0
+            let late_gate_e: f64 = 0.0
+            for i in 0u64..len {
+                let vl = l[i]
+                let vr = r[i]
+                // Strict NaN & blowup safety
+                assert(vl == vl)
+                assert(vr == vr)
+                let al = std.f32.abs(vl)
+                let ar = std.f32.abs(vr)
+                assert(al < 4.0)
+                assert(ar < 4.0)
+                if al > peak { peak = al }
+                if ar > peak { peak = ar }
+
+                // Measure early+mid stereo reverb tail (samples 1500..6500, inside 80s gate hold window too)
+                if i >= 1500u64 && i < 6500u64 {
+                    tail_e += (vl * vl + vr * vr).to_f64()
+                    let d = vl - vr
+                    diff_e += (d * d).to_f64()
+                }
+                if i >= 13000u64 {
+                    late_gate_e += (vl * vl + vr * vr).to_f64()
+                }
+            }
+
+            assert(peak > 0.15)
+            assert(tail_e > 1.0)
+            // True stereo L/R decorrelation from identical mono input
+            assert(diff_e > 0.20)
+            // Preset 2 (80s Gated Metal Room) must visibly gate down the late tail
+            if p == 2u8 {
+                assert(late_gate_e < tail_e * 0.05)
+            }
+            rev.reset()
+        }
+    }
+}
+
+test "mastering exciter bit-exact bypass and clean high-frequency harmonic sheen without dc offset or clipping" {
+    let sr: f32 = 48000.0
+    let len: u64 = 8192u64
+
+    // 1. Verify bit-exact bypass at amount = 0.0
+    let ex_bp = MasteringExciter.new(sr)
+    let orig_l = Vec.filled(len, 0.0f32)
+    let orig_r = Vec.filled(len, 0.0f32)
+    let bp_l = Vec.filled(len, 0.0f32)
+    let bp_r = Vec.filled(len, 0.0f32)
+    for i in 0u64..len {
+        let t = i.to_f32() / sr
+        let vl = 0.35 * std.f32.sin(std.f32.TAU * 220.0 * t) + 0.25 * std.f32.sin(std.f32.TAU * 3000.0 * t)
+        let vr = 0.35 * std.f32.sin(std.f32.TAU * 220.0 * t + 0.4) + 0.25 * std.f32.sin(std.f32.TAU * 3000.0 * t + 0.2)
+        orig_l[i] = vl
+        orig_r[i] = vr
+        bp_l[i] = vl
+        bp_r[i] = vr
+    }
+    ex_bp.process_block(0.0, 2600.0, mut bp_l.items.slice_mut(0u64, len), mut bp_r.items.slice_mut(0u64, len))
+    for i in 0u64..len {
+        assert(bp_l[i] == orig_l[i])
+        assert(bp_r[i] == orig_r[i])
+    }
+
+    // 2. Active mode: pure 3000 Hz + 220 Hz input should gain measurable 6000 Hz (2nd) & 9000 Hz (3rd) harmonics
+    let ex = MasteringExciter.new(sr)
+    let act_l = Vec.filled(len, 0.0f32)
+    let act_r = Vec.filled(len, 0.0f32)
+    for i in 0u64..len {
+        act_l[i] = orig_l[i]
+        act_r[i] = orig_r[i]
+    }
+    ex.process_block(0.75, 2400.0, mut act_l.items.slice_mut(0u64, len), mut act_r.items.slice_mut(0u64, len))
+
+    let dc_sum_l: f64 = 0.0
+    let dc_sum_r: f64 = 0.0
+    let peak: f32 = 0.0
+    // Single-bin DFT at 6000 Hz (2nd harmonic of 3000 Hz) on steady-state second half
+    let re_6k_dry: f64 = 0.0
+    let im_6k_dry: f64 = 0.0
+    let re_6k_wet: f64 = 0.0
+    let im_6k_wet: f64 = 0.0
+    let start_i: u64 = 2048u64
+    let win_n = (len - start_i).to_f64()
+
+    for i in 0u64..len {
+        let vl = act_l[i]
+        let vr = act_r[i]
+        assert(vl == vl)
+        assert(vr == vr)
+        let al = std.f32.abs(vl)
+        let ar = std.f32.abs(vr)
+        assert(al < 1.0)
+        assert(ar < 1.0)
+        if al > peak { peak = al }
+        if ar > peak { peak = ar }
+
+        if i >= start_i {
+            dc_sum_l += vl.to_f64()
+            dc_sum_r += vr.to_f64()
+            let ang = std.f64.TAU * 6000.0 * i.to_f64() / sr.to_f64()
+            let c = std.f64.cos(ang)
+            let sn = std.f64.sin(ang)
+            re_6k_dry += orig_l[i].to_f64() * c
+            im_6k_dry += orig_l[i].to_f64() * sn
+            re_6k_wet += vl.to_f64() * c
+            im_6k_wet += vl.to_f64() * sn
+        }
+    }
+
+    let dc_mean_l = std.f64.abs(dc_sum_l / win_n)
+    let dc_mean_r = std.f64.abs(dc_sum_r / win_n)
+    // True single-bin sine amplitude = 2 * |DFT| / N
+    let amp_6k_dry = 2.0 * std.f64.sqrt(re_6k_dry * re_6k_dry + im_6k_dry * im_6k_dry) / win_n
+    let amp_6k_wet = 2.0 * std.f64.sqrt(re_6k_wet * re_6k_wet + im_6k_wet * im_6k_wet) / win_n
+
+    assert(peak > 0.30)
+    assert(dc_mean_l < 0.002)
+    assert(dc_mean_r < 0.002)
+    // Measurable even-harmonic sheen generated at 6000 Hz (>20x over dry noise floor)
+    assert(amp_6k_wet > amp_6k_dry + 0.005)
+    assert(amp_6k_wet > amp_6k_dry * 20.0)
+    ex.reset()
+}
+
+test "cyber vocoder distinct vowel settings produce distinct spectral outputs with zero nans and bounded gain" {
+    let sr: f32 = 48000.0
+    let len: u64 = 8192u64
+
+    // Rich harmonic sawtooth-like carrier exciting all vocal formant regions (150 Hz..7000 Hz)
+    let src_l = Vec.filled(len, 0.0f32)
+    let src_r = Vec.filled(len, 0.0f32)
+    for i in 0u64..len {
+        let ph = (i.to_f32() * 145.0 / sr)
+        let saw = (ph - std.f32.floor(ph)) * 2.0 - 1.0
+        src_l[i] = saw * 0.65
+        src_r[i] = saw * 0.65
+    }
+
+    // Process vowel 0.0 ('A': strong ~730/1090 Hz) vs vowel 2.0 ('I': strong ~270 & ~2290/3010 Hz)
+    let voc_a = CyberVocoder.new(sr)
+    let la = Vec.filled(len, 0.0f32)
+    let ra = Vec.filled(len, 0.0f32)
+    let voc_i = CyberVocoder.new(sr)
+    let li = Vec.filled(len, 0.0f32)
+    let ri = Vec.filled(len, 0.0f32)
+    for i in 0u64..len {
+        la[i] = src_l[i]
+        ra[i] = src_r[i]
+        li[i] = src_l[i]
+        ri[i] = src_r[i]
+    }
+
+    voc_a.process_block(1.0, 0.0, 0.0, mut la.items.slice_mut(0u64, len), mut ra.items.slice_mut(0u64, len))
+    voc_i.process_block(1.0, 2.0, 0.0, mut li.items.slice_mut(0u64, len), mut ri.items.slice_mut(0u64, len))
+
+    // Measure spectral energy around 1015 Hz (7th harmonic of 145 Hz, near 'A' F2=1090) vs 2320 Hz (16th harmonic, near 'I' F2=2290)
+    let a_re_lo: f64 = 0.0; let a_im_lo: f64 = 0.0
+    let a_re_hi: f64 = 0.0; let a_im_hi: f64 = 0.0
+    let i_re_lo: f64 = 0.0; let i_im_lo: f64 = 0.0
+    let i_re_hi: f64 = 0.0; let i_im_hi: f64 = 0.0
+    let diff_sq: f64 = 0.0
+    let start_i: u64 = 2048u64
+
+    for i in 0u64..len {
+        let vla = la[i]; let vra = ra[i]
+        let vli = li[i]; let vri = ri[i]
+        assert(vla == vla && vra == vra)
+        assert(vli == vli && vri == vri)
+        assert(std.f32.abs(vla) < 1.5 && std.f32.abs(vra) < 1.5)
+        assert(std.f32.abs(vli) < 1.5 && std.f32.abs(vri) < 1.5)
+
+        if i >= start_i {
+            let d = vla - vli
+            diff_sq += (d * d).to_f64()
+
+            let ang_lo = std.f64.TAU * 1015.0 * i.to_f64() / sr.to_f64()
+            let clo = std.f64.cos(ang_lo); let slo = std.f64.sin(ang_lo)
+            a_re_lo += vla.to_f64() * clo; a_im_lo += vla.to_f64() * slo
+            i_re_lo += vli.to_f64() * clo; i_im_lo += vli.to_f64() * slo
+
+            let ang_hi = std.f64.TAU * 2320.0 * i.to_f64() / sr.to_f64()
+            let chi = std.f64.cos(ang_hi); let shi = std.f64.sin(ang_hi)
+            a_re_hi += vla.to_f64() * chi; a_im_hi += vla.to_f64() * shi
+            i_re_hi += vli.to_f64() * chi; i_im_hi += vli.to_f64() * shi
+        }
+    }
+
+    let a_mag_lo = std.f64.sqrt(a_re_lo * a_re_lo + a_im_lo * a_im_lo)
+    let a_mag_hi = std.f64.sqrt(a_re_hi * a_re_hi + a_im_hi * a_im_hi)
+    let i_mag_lo = std.f64.sqrt(i_re_lo * i_re_lo + i_im_lo * i_im_lo)
+    let i_mag_hi = std.f64.sqrt(i_re_hi * i_re_hi + i_im_hi * i_im_hi)
+
+    assert(diff_sq > 5.0)
+    // Vowel 'A' (0.0) emphasizes ~1 kHz F2 over ~2.3 kHz; Vowel 'I' (2.0) emphasizes ~2.3 kHz F2 over ~1 kHz
+    assert(a_mag_lo > i_mag_lo * 1.4)
+    assert(i_mag_hi > a_mag_hi * 1.4)
+
+    // Also verify transparent bypass at mix = 0.0 and formant shift stability at 96 kHz
+    let voc_96 = CyberVocoder.new(96000.0)
+    let b96_l = Vec.filled(2048u64, 0.25f32)
+    let b96_r = Vec.filled(2048u64, -0.25f32)
+    voc_96.process_block(0.0, 2.0, 1.0, mut b96_l.items.slice_mut(0u64, 2048u64), mut b96_r.items.slice_mut(0u64, 2048u64))
+    assert(b96_l[100u64] == 0.25f32 && b96_r[100u64] == -0.25f32)
+    voc_96.process_block(0.85, 3.2, 0.85, mut b96_l.items.slice_mut(0u64, 2048u64), mut b96_r.items.slice_mut(0u64, 2048u64))
+    assert(b96_l[2000u64] == b96_l[2000u64] && std.f32.abs(b96_l[2000u64]) < 1.5)
+    voc_a.reset()
+    voc_i.reset()
+    voc_96.reset()
+}

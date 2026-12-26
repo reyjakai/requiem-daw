@@ -402,14 +402,14 @@ static int find_fl_data_dir_w(wchar_t *out, DWORD out_chars) {
     return 0;
 }
 
-// filter_kind: 0=Project/FLP/MIDI/FST, 1=WAV Audio, 2=VST Plugin, 3=Save Project, 4=Save WAV, 5=Save MIDI, 6=Portable Kit, 7=Harmor FST
+// filter_kind: 0=Project/FLP/MIDI/GP5/Tracker/FST, 1=WAV Audio, 2=VST Plugin, 3=Save Project, 4=Save WAV, 5=Save MIDI, 6=Portable Kit, 7=Harmor FST, 18=Save Guitar Tablature
 int32_t req_dialog_file(int32_t is_save, int32_t filter_kind, uint8_t *out, size_t out_cap) {
     wchar_t buf[2048];
     buf[0] = L'\0';
     wchar_t init_dir[1024];
     init_dir[0] = L'\0';
 
-    const wchar_t *filter = L"All Supported\0*.requiem.json;*.prism.json;*.json;*.flp;*.gp5;*.mid;*.midi;*.fst\0Requiem / Prism Project (*.json)\0*.json\0FL Studio Project (*.flp)\0*.flp\0Guitar Pro 5 Tab (*.gp5)\0*.gp5\0FL Harmor Preset (*.fst)\0*.fst\0MIDI File (*.mid)\0*.mid;*.midi\0All Files (*.*)\0*.*\0";
+    const wchar_t *filter = L"Requiem / FLP / MIDI / GP5 / Tracker (*.requiem;*.json;*.flp;*.mid;*.gp5;*.mod;*.xm)\0*.requiem;*.requiem.json;*.prism.json;*.json;*.flp;*.gp5;*.mid;*.midi;*.fst;*.mod;*.xm\0Requiem / Prism Project (*.json)\0*.json\0FL Studio Project (*.flp)\0*.flp\0Guitar Pro 5 Tab (*.gp5)\0*.gp5\0Tracker Module (*.mod;*.xm)\0*.mod;*.xm\0FL Harmor Preset (*.fst)\0*.fst\0MIDI File (*.mid)\0*.mid;*.midi\0All Files (*.*)\0*.*\0";
     const wchar_t *def_ext = L"json";
     if (filter_kind == 1) {
         filter = L"WAV Audio (*.wav)\0*.wav\0All Files (*.*)\0*.*\0";
@@ -487,6 +487,9 @@ int32_t req_dialog_file(int32_t is_save, int32_t filter_kind, uint8_t *out, size
     } else if (filter_kind == 17) {
         filter = L"DefleMask FM Patch (*.dmp)\0*.dmp\0All Files (*.*)\0*.*\0";
         def_ext = L"dmp";
+    } else if (filter_kind == 18) {
+        filter = L"Guitar Tablature (*.txt)\0*.txt\0All Files (*.*)\0*.*\0";
+        def_ext = L"txt";
     } else if (filter_kind == 0 && !is_save) {
         wchar_t base[1024];
         if (find_fl_data_dir_w(base, 1024)) {
@@ -851,6 +854,57 @@ uint32_t req_midi_poll(void) {
 }
 
 // ============================================================================
+// 6b. Hardware MIDI Output (winmm midiOutOpen / midiOutShortMsg)
+// ============================================================================
+
+static HMIDIOUT g_midi_out = NULL;
+static SRWLOCK  g_midi_out_lock = SRWLOCK_INIT;
+
+int32_t req_midi_out_open(void) {
+    AcquireSRWLockShared(&g_midi_out_lock);
+    if (g_midi_out != NULL) {
+        ReleaseSRWLockShared(&g_midi_out_lock);
+        return 1;
+    }
+    ReleaseSRWLockShared(&g_midi_out_lock);
+    if (midiOutGetNumDevs() == 0) return 0;
+    HMIDIOUT hmo = NULL;
+    if (midiOutOpen(&hmo, 0, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR || !hmo) {
+        return 0;
+    }
+    HMIDIOUT dup = NULL;
+    AcquireSRWLockExclusive(&g_midi_out_lock);
+    if (g_midi_out == NULL) {
+        g_midi_out = hmo;
+    } else {
+        dup = hmo;
+    }
+    ReleaseSRWLockExclusive(&g_midi_out_lock);
+    if (dup) midiOutClose(dup);
+    return 1;
+}
+
+void req_midi_out_close(void) {
+    AcquireSRWLockExclusive(&g_midi_out_lock);
+    HMIDIOUT hmo = g_midi_out;
+    g_midi_out = NULL;
+    ReleaseSRWLockExclusive(&g_midi_out_lock);
+    if (hmo) {
+        midiOutReset(hmo);
+        midiOutClose(hmo);
+    }
+}
+
+void req_midi_out_send(uint32_t status, uint32_t data1, uint32_t data2) {
+    if (!TryAcquireSRWLockShared(&g_midi_out_lock)) return;
+    if (g_midi_out) {
+        DWORD msg = (DWORD)((status & 0xFFu) | ((data1 & 0x7Fu) << 8) | ((data2 & 0x7Fu) << 16));
+        midiOutShortMsg(g_midi_out, msg);
+    }
+    ReleaseSRWLockShared(&g_midi_out_lock);
+}
+
+// ============================================================================
 // 7. Smooth Middle-Mouse Drag Panning + Window Maximize Persistence
 // ============================================================================
 
@@ -1005,6 +1059,27 @@ int32_t req_poll_wheel(float *out_vals, size_t out_len) {
 
 uint64_t req_monotonic_ms(void) {
     return (uint64_t)GetTickCount64();
+}
+
+uint64_t req_monotonic_us(void) {
+    static volatile LONGLONG s_qpc_freq = 0;
+    LONGLONG freq_ll = InterlockedCompareExchange64(&s_qpc_freq, 0, 0);
+    if (freq_ll == 0) {
+        LARGE_INTEGER fi;
+        if (QueryPerformanceFrequency(&fi) && fi.QuadPart > 0) {
+            freq_ll = fi.QuadPart;
+            InterlockedCompareExchange64(&s_qpc_freq, freq_ll, 0);
+        }
+    }
+    LARGE_INTEGER now;
+    if (freq_ll <= 0 || !QueryPerformanceCounter(&now)) {
+        return (uint64_t)GetTickCount64() * 1000ULL;
+    }
+    uint64_t ticks = (uint64_t)now.QuadPart;
+    uint64_t freq  = (uint64_t)freq_ll;
+    uint64_t secs  = ticks / freq;
+    uint64_t rem   = ticks % freq;
+    return secs * 1000000ULL + (rem * 1000000ULL) / freq;
 }
 
 // ============================================================================

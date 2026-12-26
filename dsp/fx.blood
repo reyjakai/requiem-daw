@@ -370,6 +370,13 @@ pub struct TrackFxProcessor {
     pub sc_env: f32 = 0.0
     // SNES S-DSP 8-Tap FIR Echo & 4-Bit BRR Lo-Fi Processor
     snes_echo: SnesEchoBrr
+    // Studio FX V2: Velvet-Noise Convolution Hall, 2-Band Mastering Exciter & 8-Band Cyber Vocoder
+    velvet_hall: VelvetHallConvolver
+    exciter: MasteringExciter
+    vocoder: CyberVocoder
+    velvet_was_on: bool = false
+    exciter_was_on: bool = false
+    vocoder_was_on: bool = false
 }
 
 pub fn TrackFxProcessor.new(sr_in: f32) -> TrackFxProcessor {
@@ -399,6 +406,9 @@ pub fn TrackFxProcessor.new(sr_in: f32) -> TrackFxProcessor {
         dt_buf_l: Vec.filled(std.num.max((1024.0 * sc).to_u64(), 256u64), 0.0f32),
         dt_buf_r: Vec.filled(std.num.max((1024.0 * sc).to_u64(), 256u64), 0.0f32),
         snes_echo: SnesEchoBrr.new(sample_rate),
+        velvet_hall: VelvetHallConvolver.new(sample_rate),
+        exciter: MasteringExciter.new(sample_rate),
+        vocoder: CyberVocoder.new(sample_rate),
     }
 }
 
@@ -520,6 +530,9 @@ pub fn TrackFxProcessor.reset(mut p: TrackFxProcessor) {
     for x in mut p.dt_buf_l { x = 0.0 }
     for x in mut p.dt_buf_r { x = 0.0 }
     p.snes_echo.reset()
+    p.velvet_hall.reset()
+    p.exciter.reset()
+    p.vocoder.reset()
 }
 
 priv fn db_to_lin(db: f32) -> f32 {
@@ -1056,6 +1069,29 @@ pub fn TrackFxProcessor.process_block(
             mut buf_l,
             mut buf_r,
         )
+    }
+    // 10. Studio FX V2: 8-Band Cyber Vocoder -> 2-Band Spectral Exciter -> Velvet-Noise Convolution Hall!
+    // Reset stale internal state cleanly on bypass transition so re-enabling never bursts frozen tails!
+    if fx.vocoder_mix > 0.005 {
+        p.vocoder_was_on = true
+        p.vocoder.process_block(fx.vocoder_mix, fx.vocoder_vowel, fx.vocoder_shift, mut buf_l, mut buf_r)
+    } else if p.vocoder_was_on {
+        p.vocoder.reset()
+        p.vocoder_was_on = false
+    }
+    if fx.exciter_amt > 0.005 {
+        p.exciter_was_on = true
+        p.exciter.process_block(fx.exciter_amt, 3200.0, mut buf_l, mut buf_r)
+    } else if p.exciter_was_on {
+        p.exciter.reset()
+        p.exciter_was_on = false
+    }
+    if fx.velvet_mix > 0.005 {
+        p.velvet_was_on = true
+        p.velvet_hall.process_block(fx.velvet_preset, fx.velvet_mix, fx.velvet_predelay_ms, 0.35, mut buf_l, mut buf_r)
+    } else if p.velvet_was_on {
+        p.velvet_hall.reset()
+        p.velvet_was_on = false
     }
     if mud_amt <= 0.01 {
         p.mud_gr_db = 0.0

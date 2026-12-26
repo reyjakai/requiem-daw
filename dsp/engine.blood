@@ -6,6 +6,7 @@ pub const MAX_METER_TRACKS: u64 = 32u64
 priv struct ActiveSeqNote {
     pitch: u8
     end_beat: f64
+    midi_out_ch: u8 = 0u8
 }
 
 priv struct TrackSlot {
@@ -16,6 +17,9 @@ priv struct TrackSlot {
     frozen_sample: Option<LoadedSample> = Option.None
     synth: RequiemSynth
     retro_chip: RetroChipSynth
+    karplus: KarplusPluckSynth
+    organ: CathedralOrganSynth
+    last_synth_engine: u8 = 0u8   // 0=Synth, 1=Karplus, 2=Organ, 3=RetroChip (panics outgoing engine on switch!)
     sampler: SamplerInstrument
     kit: KitPlayer
     audio_samples: Vec<LoadedSample>
@@ -44,6 +48,8 @@ priv fn TrackSlot.new(track_id: u64, sample_rate: f32) -> TrackSlot {
         track_id,
         synth: RequiemSynth.new(sample_rate),
         retro_chip: RetroChipSynth.new(sample_rate),
+        karplus: KarplusPluckSynth.new(sample_rate),
+        organ: CathedralOrganSynth.new(sample_rate),
         sampler: SamplerInstrument.new(sample_rate),
         kit: KitPlayer.new(sample_rate),
         audio_samples: [],
@@ -339,12 +345,33 @@ priv fn sample_audio_clip_linear(
     (l, r, loop_env)
 }
 
+priv fn send_midi_out_channel_panic(mch: u8) needs { requiem_core.VstHost } {
+    if mch >= 1u8 && mch <= 16u8 {
+        let ch = (mch - 1u8).to_u32()
+        requiem_core.VstHost.midi_out_send(0xB0u32 | ch, 123u32, 0u32)  // All Notes Off
+        requiem_core.VstHost.midi_out_send(0xE0u32 | ch, 0u32, 64u32)   // Pitch Bend Center
+        requiem_core.VstHost.midi_out_send(0xB0u32 | ch, 1u32, 0u32)    // Mod Wheel Zero
+    }
+}
+
 /// Remove a deleted track's slot cleanly (destroys its VST + unloads its NAM + frees buffers/peaks!).
 pub fn RenderCore.remove_track_slot(mut c: RenderCore, track_id: u64) needs { requiem_core.VstHost, requiem_core.NamHost } {
+    if !c.offline_exporting && !c.bypass_master_for_freeze {
+        for tr in c.project.tracks {
+            if tr.id == track_id { send_midi_out_channel_panic(tr.midi_out_ch); break }
+        }
+    }
     let keep: Vec<TrackSlot> = []
     let old = std.mem.take(mut c.slots)
     for sl in move old {
         if sl.track_id == track_id {
+            if !c.offline_exporting && !c.bypass_master_for_freeze {
+                for an in sl.active_notes {
+                    if an.midi_out_ch >= 1u8 && an.midi_out_ch <= 16u8 {
+                        requiem_core.VstHost.midi_out_send(0x80u32 | (an.midi_out_ch - 1u8).to_u32(), an.pitch.to_u32() & 0x7Fu32, 0u32)
+                    }
+                }
+            }
             if sl.vst_handle > 0 { requiem_core.VstHost.vst_destroy(sl.vst_handle) }
             if sl.vst_fx_handle > 0 { requiem_core.VstHost.vst_destroy(sl.vst_fx_handle) }
             if sl.nam_handle > 0 { requiem_core.NamHost.nam_unload(sl.nam_handle) }
@@ -357,6 +384,12 @@ pub fn RenderCore.remove_track_slot(mut c: RenderCore, track_id: u64) needs { re
 
 /// Destroy all native VST/NAM resources and wipe stale slots before loading a brand-new project!
 pub fn RenderCore.clear_slots_for_project(mut c: RenderCore) needs { requiem_core.VstHost, requiem_core.NamHost } {
+    if !c.offline_exporting && !c.bypass_master_for_freeze {
+        for tr in c.project.tracks { send_midi_out_channel_panic(tr.midi_out_ch) }
+        for sl in c.slots {
+            for an in sl.active_notes { send_midi_out_channel_panic(an.midi_out_ch) }
+        }
+    }
     requiem_core.VstHost.vst_destroy_all()
     requiem_core.NamHost.nam_unload_all()
     c.slots.clear()
@@ -616,9 +649,18 @@ pub fn RenderCore.preview_note_on(mut c: RenderCore, track_id: u64, pitch: u8, v
     let .Some(si) = c.slot_index(track_id) else { return }
     for ti in 0..c.project.tracks.len() {
         if c.project.tracks[ti].id == track_id {
+            let mch = c.project.tracks[ti].midi_out_ch
+            if mch >= 1u8 && mch <= 16u8 && !c.offline_exporting && !c.bypass_master_for_freeze {
+                let mv = std.num.clamp((velocity * 127.0).to_i32(), 1, 127).to_u32()
+                requiem_core.VstHost.midi_out_send(0x90u32 | (mch - 1u8).to_u32(), pitch.to_u32() & 0x7Fu32, mv)
+            }
             match c.project.tracks[ti].instrument {
                 .Synth { params } => {
-                    if params.retro_chip_mode > 0u8 {
+                    if params.phys_mode == 1u8 || params.phys_mode == 2u8 {
+                        c.slots[si].karplus.note_on_art(pitch, velocity, 0.0, 0u8, params.pluck_pick_pos, params.phys_mode == 2u8)
+                    } else if params.phys_mode == 3u8 || params.phys_mode == 4u8 {
+                        c.slots[si].organ.note_on(pitch, velocity)
+                    } else if params.retro_chip_mode > 0u8 {
                         c.slots[si].retro_chip.note_on(pitch, velocity, (params.retro_chip_mode - 1u8) % 5u8, params.retro_chip_duty)
                     } else {
                         c.slots[si].synth.note_on(pitch, velocity, params)
@@ -712,8 +754,16 @@ pub fn RenderCore.preview_pitch_bend(mut c: RenderCore, track_id: u64, norm: f32
     let .Some(si) = c.slot_index(track_id) else { return }
     for ti in 0..c.project.tracks.len() {
         if c.project.tracks[ti].id == track_id {
+            let mch = c.project.tracks[ti].midi_out_ch
+            if mch >= 1u8 && mch <= 16u8 && !c.offline_exporting && !c.bypass_master_for_freeze {
+                requiem_core.VstHost.midi_out_send(0xE0u32 | (mch - 1u8).to_u32(), d1 & 0x7Fu32, d2 & 0x7Fu32)
+            }
             match c.project.tracks[ti].instrument {
-                .Synth { .. } => c.slots[si].synth.set_pitch_bend(norm)
+                .Synth { .. } => {
+                    c.slots[si].synth.set_pitch_bend(norm)
+                    c.slots[si].karplus.set_pitch_bend(norm)
+                    c.slots[si].organ.set_pitch_bend(norm)
+                }
                 .Sampler { .. } => c.slots[si].sampler.set_pitch_bend(norm)
                 .Vst { .. } => {
                     let vh = c.slots[si].vst_handle
@@ -738,11 +788,23 @@ pub fn RenderCore.preview_midi_cc(mut c: RenderCore, track_id: u64, cc: u8, val:
     let norm = std.f32.clamp(val.to_f32() / 127.0, 0.0, 1.0)
     for ti in 0..c.project.tracks.len() {
         if c.project.tracks[ti].id == track_id {
+            let mch = c.project.tracks[ti].midi_out_ch
+            if mch >= 1u8 && mch <= 16u8 && !c.offline_exporting && !c.bypass_master_for_freeze {
+                requiem_core.VstHost.midi_out_send(0xB0u32 | (mch - 1u8).to_u32(), cc.to_u32() & 0x7Fu32, val.to_u32() & 0x7Fu32)
+            }
             match c.project.tracks[ti].instrument {
                 .Synth { .. } => {
-                    if cc == 1u8 { c.slots[si].synth.set_mod_wheel(norm) }
-                    else if cc == 64u8 { c.slots[si].synth.set_sustain(val >= 64u8) }
-                    else if cc == 74u8 { c.slots[si].synth.set_cc_cutoff(norm) }
+                    if cc == 1u8 {
+                        c.slots[si].synth.set_mod_wheel(norm)
+                        c.slots[si].karplus.set_mod_wheel(norm)
+                        c.slots[si].organ.set_mod_wheel(norm)
+                    } else if cc == 64u8 {
+                        c.slots[si].synth.set_sustain(val >= 64u8)
+                        c.slots[si].karplus.set_sustain(val >= 64u8)
+                        c.slots[si].organ.set_sustain(val >= 64u8)
+                    } else if cc == 74u8 {
+                        c.slots[si].synth.set_cc_cutoff(norm)
+                    }
                 }
                 .Sampler { params } => {
                     if cc == 1u8 { c.slots[si].sampler.set_mod_wheel(norm) }
@@ -777,10 +839,16 @@ pub fn RenderCore.preview_note_off(mut c: RenderCore, track_id: u64, pitch: u8) 
     let .Some(si) = c.slot_index(track_id) else { return }
     for ti in 0..c.project.tracks.len() {
         if c.project.tracks[ti].id == track_id {
+            let mch = c.project.tracks[ti].midi_out_ch
+            if mch >= 1u8 && mch <= 16u8 && !c.offline_exporting && !c.bypass_master_for_freeze {
+                requiem_core.VstHost.midi_out_send(0x80u32 | (mch - 1u8).to_u32(), pitch.to_u32() & 0x7Fu32, 0u32)
+            }
             match c.project.tracks[ti].instrument {
                 .Synth { .. } => {
                     c.slots[si].synth.note_off(pitch)
                     c.slots[si].retro_chip.note_off(pitch)
+                    c.slots[si].karplus.note_off(pitch)
+                    c.slots[si].organ.note_off(pitch)
                 }
                 .Sampler { params } => c.slots[si].sampler.note_off(pitch, params)
                 .Vst { .. } => {
@@ -1184,10 +1252,15 @@ pub fn RenderCore.release_all_seq_notes(mut c: RenderCore) needs { requiem_core.
         if c.slot_index(tid) is .Some(si) {
             let vh = c.slots[si].vst_handle
             for an in c.slots[si].active_notes {
+                if an.midi_out_ch >= 1u8 && an.midi_out_ch <= 16u8 && !c.offline_exporting && !c.bypass_master_for_freeze {
+                    requiem_core.VstHost.midi_out_send(0x80u32 | (an.midi_out_ch - 1u8).to_u32(), an.pitch.to_u32() & 0x7Fu32, 0u32)
+                }
                 match c.project.tracks[ti].instrument {
                     .Synth { .. } => {
                         c.slots[si].synth.note_off_immediate(an.pitch)
                         c.slots[si].retro_chip.note_off(an.pitch)
+                        c.slots[si].karplus.note_off_immediate(an.pitch)
+                        c.slots[si].organ.note_off_immediate(an.pitch)
                     }
                     .Sampler { params } => c.slots[si].sampler.note_off_immediate(an.pitch, params)
                     .Vst { .. } => {
@@ -1205,7 +1278,13 @@ pub fn RenderCore.release_all_seq_notes(mut c: RenderCore) needs { requiem_core.
             c.slots[si].active_notes.clear()
             c.slots[si].synth.set_auto_expression(0.0, 0.0)
             c.slots[si].retro_chip.set_auto_expression(0.0, 0.0)
+            c.slots[si].karplus.set_auto_expression(0.0, 0.0)
+            c.slots[si].organ.set_auto_expression(0.0, 0.0)
             c.slots[si].sampler.set_auto_expression(0.0, 0.0)
+            let mch = c.project.tracks[ti].midi_out_ch
+            if !c.offline_exporting && !c.bypass_master_for_freeze {
+                send_midi_out_channel_panic(mch)
+            }
             c.slots[si].kit.set_auto_expression(0.0, 0.0)
             if vh > 0 && requiem_core.VstHost.vst_status(vh) == 2 {
                 if c.slots[si].last_auto_pb != 8192 {
@@ -1228,7 +1307,17 @@ pub fn RenderCore.release_all_seq_notes(mut c: RenderCore) needs { requiem_core.
 }
 
 pub fn RenderCore.panic(mut c: RenderCore) needs { requiem_core.VstHost, requiem_core.NamHost } {
+    if !c.offline_exporting && !c.bypass_master_for_freeze {
+        for tr in c.project.tracks { send_midi_out_channel_panic(tr.midi_out_ch) }
+    }
     for sl in mut c.slots {
+        if !c.offline_exporting && !c.bypass_master_for_freeze {
+            for an in sl.active_notes {
+                if an.midi_out_ch >= 1u8 && an.midi_out_ch <= 16u8 {
+                    requiem_core.VstHost.midi_out_send(0x80u32 | (an.midi_out_ch - 1u8).to_u32(), an.pitch.to_u32() & 0x7Fu32, 0u32)
+                }
+            }
+        }
         sl.active_notes.clear()
         sl.last_sc_peak = 0.0
         sl.gain_inited = false
@@ -1257,6 +1346,8 @@ pub fn RenderCore.panic(mut c: RenderCore) needs { requiem_core.VstHost, requiem
         sl.last_keyswitch_pitch = 255u8
         sl.synth.panic()
         sl.retro_chip.panic()
+        sl.karplus.panic()
+        sl.organ.panic()
         sl.sampler.panic()
         sl.kit.panic()
         sl.fx.reset()
@@ -1605,6 +1696,11 @@ priv fn RenderCore.render_subblock(
         out_r[i] = 0.0
     }
 
+    let any_solo = false
+    for tr in c.project.tracks {
+        if tr.solo { any_solo = true; break }
+    }
+
     if do_seq {
         // Multi-meter-aware Metronome Click Track trigger (strictly disabled during offline export & freeze!)
         // Anchored to exact Bar-Map start so Beat 1 ALWAYS accents after mid-song 7/8 -> 5/4 -> 4/4 switches!
@@ -1626,25 +1722,31 @@ priv fn RenderCore.render_subblock(
             let .Some(si) = c.slot_index(tid) else { continue }
 
             let keep: Vec<ActiveSeqNote> = []
-            let ended_pitches: Vec<u8> = []
+            let ended_notes: Vec<ActiveSeqNote> = []
             for an in c.slots[si].active_notes {
                 if an.end_beat <= b1 {
-                    ended_pitches.push(an.pitch)
+                    ended_notes.push(an)
                 } else {
                     keep.push(an)
                 }
             }
             // Only release a pitch when NO overlapping note of the same pitch remains active in `keep`!
-            for ep in ended_pitches {
+            for en in ended_notes {
+                let ep = en.pitch
                 let still_held = false
                 for kn in keep {
                     if kn.pitch == ep { still_held = true; break }
                 }
                 if !still_held {
+                    if en.midi_out_ch >= 1u8 && en.midi_out_ch <= 16u8 && !c.offline_exporting && !c.bypass_master_for_freeze {
+                        requiem_core.VstHost.midi_out_send(0x80u32 | (en.midi_out_ch - 1u8).to_u32(), ep.to_u32() & 0x7Fu32, 0u32)
+                    }
                     match c.project.tracks[ti].instrument {
                         .Synth { .. } => {
                             c.slots[si].synth.note_off(ep)
                             c.slots[si].retro_chip.note_off(ep)
+                            c.slots[si].karplus.note_off(ep)
+                            c.slots[si].organ.note_off(ep)
                         }
                         .Sampler { params } => c.slots[si].sampler.note_off(ep, params)
                         .Vst { .. } => {
@@ -1696,9 +1798,19 @@ priv fn RenderCore.render_subblock(
                                 let eff_fp = ap.1
                                 let ks_on = c.project.tracks[ti].keyswitch_enabled
                                 let ks_prof = c.project.tracks[ti].keyswitch_profile
+                                let tr_audible = !c.project.tracks[ti].mute && (!any_solo || c.project.tracks[ti].solo)
+                                let mch_on = if tr_audible { c.project.tracks[ti].midi_out_ch } else { 0u8 }
+                                if mch_on >= 1u8 && mch_on <= 16u8 && !c.offline_exporting && !c.bypass_master_for_freeze {
+                                    let mv = std.num.clamp((eff_v * 127.0).to_i32(), 1, 127).to_u32()
+                                    requiem_core.VstHost.midi_out_send(0x90u32 | (mch_on - 1u8).to_u32(), note.pitch.to_u32() & 0x7Fu32, mv)
+                                }
                                 match c.project.tracks[ti].instrument {
                                     .Synth { params } => {
-                                        if params.retro_chip_mode > 0u8 {
+                                        if params.phys_mode == 1u8 || params.phys_mode == 2u8 {
+                                            c.slots[si].karplus.note_on_art(note.pitch, eff_v, eff_fp, note.articulation, params.pluck_pick_pos, params.phys_mode == 2u8)
+                                        } else if params.phys_mode == 3u8 || params.phys_mode == 4u8 {
+                                            c.slots[si].organ.note_on_ex(note.pitch, eff_v, eff_fp)
+                                        } else if params.retro_chip_mode > 0u8 {
                                             c.slots[si].retro_chip.note_on(note.pitch, eff_v, (params.retro_chip_mode - 1u8) % 5u8, params.retro_chip_duty)
                                         } else {
                                             c.slots[si].synth.note_on_art(note.pitch, eff_v, eff_fp, note.pan, note.articulation, params)
@@ -1718,7 +1830,7 @@ priv fn RenderCore.render_subblock(
                                     }
                                     .AudioTrack { .. } => {}
                                 }
-                                c.slots[si].active_notes.push(ActiveSeqNote { pitch: note.pitch, end_beat: abs_e })
+                                c.slots[si].active_notes.push(ActiveSeqNote { pitch: note.pitch, end_beat: abs_e, midi_out_ch: mch_on })
                             }
                         }
                     }
@@ -1734,6 +1846,8 @@ priv fn RenderCore.render_subblock(
                                 .Synth { .. } => {
                                     c.slots[si].synth.slide_to(note.pitch, note.fine_pitch, note.velocity, dur_sec)
                                     c.slots[si].retro_chip.slide_to(note.pitch, note.fine_pitch, note.velocity, dur_sec)
+                                    c.slots[si].karplus.slide_to(note.pitch, note.fine_pitch, note.velocity, dur_sec)
+                                    c.slots[si].organ.slide_to(note.pitch, note.fine_pitch, note.velocity, dur_sec)
                                 }
                                 .Sampler { .. } => c.slots[si].sampler.slide_to(note.pitch, note.fine_pitch, note.velocity, dur_sec)
                                 .Vst { .. } => {
@@ -1781,9 +1895,19 @@ priv fn RenderCore.render_subblock(
                                     let eff_fp = ap.1
                                     let ks_on = c.project.tracks[ti].keyswitch_enabled
                                     let ks_prof = c.project.tracks[ti].keyswitch_profile
+                                    let tr_audible = !c.project.tracks[ti].mute && (!any_solo || c.project.tracks[ti].solo)
+                                    let mch_on = if tr_audible { c.project.tracks[ti].midi_out_ch } else { 0u8 }
+                                    if mch_on >= 1u8 && mch_on <= 16u8 && !c.offline_exporting && !c.bypass_master_for_freeze {
+                                        let mv = std.num.clamp((eff_v * 127.0).to_i32(), 1, 127).to_u32()
+                                        requiem_core.VstHost.midi_out_send(0x90u32 | (mch_on - 1u8).to_u32(), note.pitch.to_u32() & 0x7Fu32, mv)
+                                    }
                                     match c.project.tracks[ti].instrument {
                                         .Synth { params } => {
-                                            if params.retro_chip_mode > 0u8 {
+                                            if params.phys_mode == 1u8 || params.phys_mode == 2u8 {
+                                                c.slots[si].karplus.note_on_art(note.pitch, eff_v, eff_fp, note.articulation, params.pluck_pick_pos, params.phys_mode == 2u8)
+                                            } else if params.phys_mode == 3u8 || params.phys_mode == 4u8 {
+                                                c.slots[si].organ.note_on_ex(note.pitch, eff_v, eff_fp)
+                                            } else if params.retro_chip_mode > 0u8 {
                                                 c.slots[si].retro_chip.note_on(note.pitch, eff_v, (params.retro_chip_mode - 1u8) % 5u8, params.retro_chip_duty)
                                             } else {
                                                 c.slots[si].synth.note_on_art(note.pitch, eff_v, eff_fp, note.pan, note.articulation, params)
@@ -1803,7 +1927,7 @@ priv fn RenderCore.render_subblock(
                                         }
                                         .AudioTrack { .. } => {}
                                     }
-                                    c.slots[si].active_notes.push(ActiveSeqNote { pitch: note.pitch, end_beat: abs_e })
+                                    c.slots[si].active_notes.push(ActiveSeqNote { pitch: note.pitch, end_beat: abs_e, midi_out_ch: mch_on })
                                 }
                             }
                         }
@@ -1822,6 +1946,8 @@ priv fn RenderCore.render_subblock(
                                     .Synth { .. } => {
                                         c.slots[si].synth.slide_to(note.pitch, note.fine_pitch, note.velocity, dur_sec)
                                         c.slots[si].retro_chip.slide_to(note.pitch, note.fine_pitch, note.velocity, dur_sec)
+                                        c.slots[si].karplus.slide_to(note.pitch, note.fine_pitch, note.velocity, dur_sec)
+                                        c.slots[si].organ.slide_to(note.pitch, note.fine_pitch, note.velocity, dur_sec)
                                     }
                                     .Sampler { .. } => c.slots[si].sampler.slide_to(note.pitch, note.fine_pitch, note.velocity, dur_sec)
                                     .Vst { .. } => {
@@ -1841,11 +1967,6 @@ priv fn RenderCore.render_subblock(
             }
             }
         }
-    }
-
-    let any_solo = false
-    for tr in c.project.tracks {
-        if tr.solo { any_solo = true; break }
     }
 
     let cur_beat = b0
@@ -1914,6 +2035,8 @@ priv fn RenderCore.render_subblock(
         let mw_auto: f32 = if auto_mw is .Some(mv) { mv } else { 0.0 }
         c.slots[si].synth.set_auto_expression(pb_st_auto, mw_auto)
         c.slots[si].retro_chip.set_auto_expression(pb_st_auto, mw_auto)
+        c.slots[si].karplus.set_auto_expression(pb_st_auto, mw_auto)
+        c.slots[si].organ.set_auto_expression(pb_st_auto, mw_auto)
         c.slots[si].sampler.set_auto_expression(pb_st_auto, mw_auto)
         c.slots[si].kit.set_auto_expression(pb_st_auto, mw_auto)
         // Forward automated Pitch-Bend, Mod-Wheel, 4 Macro Knobs, and VstParam automation to live VST2/VST3 plugins!
@@ -2018,7 +2141,47 @@ priv fn RenderCore.render_subblock(
         if !did_frozen {
         match c.project.tracks[ti].instrument {
             .Synth { params } => {
-                if params.retro_chip_mode > 0u8 {
+                let eng_grp: u8 = if params.phys_mode == 1u8 || params.phys_mode == 2u8 { 1u8 }
+                    else if params.phys_mode == 3u8 || params.phys_mode == 4u8 { 2u8 }
+                    else if params.retro_chip_mode > 0u8 { 3u8 }
+                    else { 0u8 }
+                if c.slots[si].last_synth_engine != eng_grp {
+                    let prev_e = c.slots[si].last_synth_engine
+                    if prev_e == 0u8 { c.slots[si].synth.panic() }
+                    else if prev_e == 1u8 { c.slots[si].karplus.panic() }
+                    else if prev_e == 2u8 { c.slots[si].organ.panic() }
+                    else { c.slots[si].retro_chip.panic() }
+                    c.slots[si].last_synth_engine = eng_grp
+                }
+                if params.phys_mode == 1u8 || params.phys_mode == 2u8 {
+                    let base_br = if auto_cut is .Some(cv) {
+                        std.f32.clamp(cv, 0.05, 1.0)
+                    } else {
+                        std.f32.log2(std.f32.max(params.filter_cutoff, 400.0) / 400.0) / 5.5
+                    }
+                    let bright = std.f32.clamp(base_br + (eff_m1 - 0.5) * 0.6, 0.10, 1.0)
+                    c.slots[si].karplus.render_block(
+                        bright,
+                        params.pluck_pick_pos,
+                        params.phys_mode == 2u8,
+                        mut c.scratch_l.items.slice_mut(0u64, frames),
+                        mut c.scratch_r.items.slice_mut(0u64, frames),
+                        1.0,
+                        1.0,
+                    )
+                } else if params.phys_mode == 3u8 || params.phys_mode == 4u8 {
+                    let base_drv = auto_drive ?? params.drive
+                    let org_drv = std.f32.clamp(base_drv + (eff_m2 - 0.5) * 0.7, 0.0, 1.0)
+                    c.slots[si].organ.render_block(
+                        params.phys_mode == 4u8,
+                        params.organ_rotary_fast,
+                        org_drv,
+                        mut c.scratch_l.items.slice_mut(0u64, frames),
+                        mut c.scratch_r.items.slice_mut(0u64, frames),
+                        1.0,
+                        1.0,
+                    )
+                } else if params.retro_chip_mode > 0u8 {
                     let chip_m = (params.retro_chip_mode - 1u8) % 5u8
                     let chip_vib = std.f32.clamp(std.f32.abs(params.retro_chip_sweep) + (eff_m1 - 0.5) * 0.9, 0.0, 1.0)
                     c.slots[si].retro_chip.render_block(
@@ -2125,7 +2288,12 @@ priv fn RenderCore.render_subblock(
             }
             .AudioTrack { input_monitor } => {
                 // 1. Stream all overlapping Playlist AudioClips with tempo-accurate wall-clock offset + fade-in/out!
-                if do_seq {
+                let any_solo = false
+    for tr in c.project.tracks {
+        if tr.solo { any_solo = true; break }
+    }
+
+    if do_seq {
                     let sr_f = std.f64.max(c.sample_rate.to_f64(), 8000.0)
                     let sec_b0 = c.project.beat_to_seconds(b0)
                     for ac in c.project.tracks[ti].audio_clips {
@@ -3164,6 +3332,7 @@ pub fn render_project_to_wav(
     let proj_copy = project.clone()
     proj_copy.loop_enabled = false
     let core = RenderCore.new(sample_rate.to_f32(), move proj_copy)
+    core.offline_exporting = true
     core.playing = true
     core.playhead_beat = 0.0
 

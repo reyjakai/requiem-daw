@@ -50,6 +50,19 @@ static fn_pcm_readi      p_pcm_readi = NULL;
 static fn_pcm_recover    p_pcm_recover = NULL;
 static fn_pcm_drop       p_pcm_drop = NULL;
 
+typedef struct snd_rawmidi snd_rawmidi_t;
+typedef int (*fn_rawmidi_open)(snd_rawmidi_t **, snd_rawmidi_t **, const char *, int);
+typedef int (*fn_rawmidi_close)(snd_rawmidi_t *);
+typedef ssize_t (*fn_rawmidi_write)(snd_rawmidi_t *, const void *, size_t);
+typedef int (*fn_rawmidi_drain)(snd_rawmidi_t *);
+
+static fn_rawmidi_open  p_rawmidi_open = NULL;
+static fn_rawmidi_close p_rawmidi_close = NULL;
+static fn_rawmidi_write p_rawmidi_write = NULL;
+static fn_rawmidi_drain p_rawmidi_drain = NULL;
+static pthread_mutex_t  g_rawmidi_mtx = PTHREAD_MUTEX_INITIALIZER;
+static snd_rawmidi_t   *g_rawmidi_out = NULL;
+
 static int load_alsa(void) {
     if (g_alsa_dl) return p_pcm_open != NULL;
     g_alsa_dl = dlopen("libasound.so.2", RTLD_LAZY);
@@ -62,6 +75,10 @@ static int load_alsa(void) {
     p_pcm_readi      = (fn_pcm_readi)dlsym(g_alsa_dl, "snd_pcm_readi");
     p_pcm_recover    = (fn_pcm_recover)dlsym(g_alsa_dl, "snd_pcm_recover");
     p_pcm_drop       = (fn_pcm_drop)dlsym(g_alsa_dl, "snd_pcm_drop");
+    p_rawmidi_open   = (fn_rawmidi_open)dlsym(g_alsa_dl, "snd_rawmidi_open");
+    p_rawmidi_close  = (fn_rawmidi_close)dlsym(g_alsa_dl, "snd_rawmidi_close");
+    p_rawmidi_write  = (fn_rawmidi_write)dlsym(g_alsa_dl, "snd_rawmidi_write");
+    p_rawmidi_drain  = (fn_rawmidi_drain)dlsym(g_alsa_dl, "snd_rawmidi_drain");
     return (p_pcm_open && p_pcm_close && p_pcm_set_params && p_pcm_writei && p_pcm_recover);
 }
 
@@ -74,11 +91,13 @@ static float g_out_r[REQ_RING_CAP];
 static _Atomic uint32_t g_out_w = 0;
 static _Atomic uint32_t g_out_r_idx = 0;
 static _Atomic int      g_out_run = 0;
+static _Atomic int      g_out_flush_req = 0;
 static _Atomic uint32_t g_underruns = 0;
 static pthread_t g_out_thr;
 static uint32_t  g_out_sr = 44100u;
 
 static inline int16_t f32_to_i16(float x) {
+    if (!(x == x)) return 0;
     if (x > 1.0f) x = 1.0f;
     else if (x < -1.0f) x = -1.0f;
     return (int16_t)(x * 32767.0f);
@@ -101,6 +120,10 @@ static void *alsa_out_thread(void *arg) {
     while (atomic_load(&g_out_run) != 0) {
         uint32_t r = atomic_load(&g_out_r_idx);
         uint32_t w = atomic_load(&g_out_w);
+        if (atomic_exchange(&g_out_flush_req, 0) != 0) {
+            r = w;
+            atomic_store(&g_out_r_idx, r);
+        }
         uint32_t avail = w - r;
         if (avail > REQ_RING_CAP) avail = 0;
         uint32_t n = avail < REQ_BLK_FRAMES ? avail : REQ_BLK_FRAMES;
@@ -173,8 +196,7 @@ uint32_t req_audio_push(const float *left, size_t left_len, const float *right, 
 }
 
 void req_audio_flush(void) {
-    uint32_t w = atomic_load(&g_out_w);
-    atomic_store(&g_out_r_idx, w);
+    atomic_store(&g_out_flush_req, 1);
 }
 
 uint32_t req_audio_underruns(void) {
@@ -392,6 +414,7 @@ int32_t req_transcode_audio(const uint8_t *iw, size_t il, const uint8_t *op, siz
 // ============================================================================
 
 int32_t req_get_env_path(int32_t kind, uint8_t *out, size_t out_cap) {
+    if (kind >= 2) return 0;
     const char *v = getenv(kind == 0 ? "XDG_CONFIG_HOME" : "HOME");
     if (!v && kind == 0) v = getenv("HOME");
     if (!v || !out || out_cap == 0) return 0;
@@ -410,6 +433,56 @@ int32_t req_poll_right_click(float *out_xy, size_t out_len) { (void)out_xy; (voi
 int32_t req_midi_start(void) { return 0; }
 void req_midi_stop(void) {}
 uint32_t req_midi_poll(void) { return 0; }
+int32_t req_midi_out_open(void) {
+#if defined(__linux__)
+    load_alsa();
+    if (!p_rawmidi_open || !p_rawmidi_close || !p_rawmidi_write) return 0;
+    pthread_mutex_lock(&g_rawmidi_mtx);
+    if (g_rawmidi_out != NULL) {
+        pthread_mutex_unlock(&g_rawmidi_mtx);
+        return 1;
+    }
+    const char *devs[3] = { "default", "hw:0,0", "virtual" };
+    snd_rawmidi_t *rm = NULL;
+    for (int i = 0; i < 3; i++) {
+        if (p_rawmidi_open(NULL, &rm, devs[i], 2 /* SND_RAWMIDI_NONBLOCK */) == 0 && rm != NULL) {
+            g_rawmidi_out = rm;
+            pthread_mutex_unlock(&g_rawmidi_mtx);
+            return 1;
+        }
+    }
+    pthread_mutex_unlock(&g_rawmidi_mtx);
+#endif
+    return 0;
+}
+void req_midi_out_close(void) {
+#if defined(__linux__)
+    pthread_mutex_lock(&g_rawmidi_mtx);
+    snd_rawmidi_t *rm = g_rawmidi_out;
+    g_rawmidi_out = NULL;
+    pthread_mutex_unlock(&g_rawmidi_mtx);
+    if (rm) {
+        if (p_rawmidi_drain) p_rawmidi_drain(rm);
+        if (p_rawmidi_close) p_rawmidi_close(rm);
+    }
+#endif
+}
+void req_midi_out_send(uint32_t status, uint32_t data1, uint32_t data2) {
+#if defined(__linux__)
+    if (!p_rawmidi_write) return;
+    if (pthread_mutex_trylock(&g_rawmidi_mtx) != 0) return;
+    if (g_rawmidi_out != NULL) {
+        uint8_t st = (uint8_t)(status & 0xFFu);
+        uint8_t hi = (uint8_t)(st & 0xF0u);
+        uint8_t msg[3] = { st, (uint8_t)(data1 & 0x7Fu), (uint8_t)(data2 & 0x7Fu) };
+        size_t len = (hi == 0xC0u || hi == 0xD0u) ? 2u : 3u;
+        (void)p_rawmidi_write(g_rawmidi_out, msg, len);
+    }
+    pthread_mutex_unlock(&g_rawmidi_mtx);
+#else
+    (void)status; (void)data1; (void)data2;
+#endif
+}
 int32_t req_poll_middle_drag(float *out_vals, size_t out_len) { (void)out_vals; (void)out_len; return 0; }
 void req_maximize_window(void) {}
 int32_t req_is_maximized(void) { return 0; }
@@ -418,6 +491,13 @@ uint64_t req_monotonic_ms(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
         return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+    }
+    return 0;
+}
+uint64_t req_monotonic_us(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000L);
     }
     return 0;
 }
