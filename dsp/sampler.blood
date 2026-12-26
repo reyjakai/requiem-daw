@@ -177,6 +177,8 @@ priv struct SamplerVoice {
     rate: f64 = 1.0
     age: f32 = 0.0
     releasing: bool = false
+    choking: bool = false
+    sustained: bool = false
     env: f32 = 1.0
     noise_state: u32 = 0xDEADBEEFu32
     noise_prev: f32 = 0.0
@@ -204,11 +206,20 @@ priv fn catmull(ym1: f32, y0: f32, y1: f32, y2: f32, t: f32) -> f32 {
     ((a0 * t + a1) * t + a2) * t + y0
 }
 
-/// 12-Voice Polyphonic WAV Sampler + 20 Procedural Metal & VGM Drum/SFX Voices.
+/// 16-Voice Polyphonic WAV Sampler + 20 Procedural Metal & VGM Drum/SFX Voices with Hi-Hat Choke, LPF & MIDI Expression!
 pub struct SamplerInstrument {
     sample_rate: f32
     loaded: Option<LoadedSample> = Option.None
     voices: Vec<SamplerVoice>
+    pitch_bend_st: f32 = 0.0
+    pitch_bend_cur: f32 = 0.0
+    auto_pitch_bend_st: f32 = 0.0
+    mod_wheel: f32 = 0.0
+    auto_mod_wheel: f32 = 0.0
+    vib_phase: f32 = 0.0
+    sustain_held: bool = false
+    lp_l: f32 = 0.0
+    lp_r: f32 = 0.0
 }
 
 pub fn SamplerInstrument.new(sample_rate: f32) -> SamplerInstrument {
@@ -222,6 +233,14 @@ pub fn SamplerInstrument.set_sample(mut s: SamplerInstrument, move sample: Optio
 }
 
 pub fn SamplerInstrument.note_on(mut s: SamplerInstrument, pitch: u8, velocity: f32, params: requiem_core.SamplerParams) {
+    // Realistic Metal Drum Kit Hi-Hat Choke: Closed Hat (42) / Pedal Hat (44) chokes ringing Open Hat (46)!
+    if params.drum_map_mode && (pitch == 42u8 || pitch == 44u8) {
+        for vi in 0..s.voices.len() {
+            if s.voices[vi].active && s.voices[vi].pitch == 46u8 {
+                s.voices[vi].choking = true
+            }
+        }
+    }
     let idx: u64 = 0u64
     let oldest_age: f32 = -1.0
     for i in 0..s.voices.len() {
@@ -236,9 +255,13 @@ pub fn SamplerInstrument.note_on(mut s: SamplerInstrument, pitch: u8, velocity: 
         params.builtin_drum
     }
     s.voices[idx].velocity = std.f32.clamp(velocity, 0.05, 1.0)
-    s.voices[idx].pos = 0.0
+    s.voices[idx].pos = if params.reverse_sample {
+        if s.loaded is .Some(ref_s) && ref_s.left.len() > 2u64 { (ref_s.left.len() - 2u64).to_f64() } else { 0.0 }
+    } else { 0.0 }
     s.voices[idx].age = 0.0
     s.voices[idx].releasing = false
+    s.voices[idx].choking = false
+    s.voices[idx].sustained = false
     s.voices[idx].env = 1.0
     s.voices[idx].drum_phase = 0.0
     s.voices[idx].chip_cnt = 0u32
@@ -279,12 +302,12 @@ pub fn SamplerInstrument.slide_to(
     let tgt_v = std.f32.clamp(target_vel, 0.05, 1.0)
     let has_earlier = false
     for v in s.voices {
-        if v.active && !v.releasing && v.pos > 160.0 { has_earlier = true; break }
+        if v.active && !v.releasing && v.age > 0.004 { has_earlier = true; break }
     }
     let ref_midi: Option<f32> = .None
     let best_dist: f32 = 9999.0
     for v in s.voices {
-        if v.active && !v.releasing && (!has_earlier || v.pos > 160.0) {
+        if v.active && !v.releasing && (!has_earlier || v.age > 0.004) {
             let d = std.f32.abs(v.cur_midi - tgt_m)
             if d < best_dist { best_dist = d; ref_midi = .Some(v.cur_midi) }
         }
@@ -292,7 +315,7 @@ pub fn SamplerInstrument.slide_to(
     let .Some(base_m) = ref_midi else { return }
     let delta = tgt_m - base_m
     for v in mut s.voices {
-        if v.active && !v.releasing && (!has_earlier || v.pos > 160.0) {
+        if v.active && !v.releasing && (!has_earlier || v.age > 0.004) {
             v.slide_target_midi = std.f32.clamp(v.cur_midi + delta, 12.0, 120.0)
             v.slide_rate = (v.slide_target_midi - v.cur_midi) / dur
             v.vel_target = tgt_v
@@ -305,12 +328,46 @@ pub fn SamplerInstrument.slide_to(
 pub fn SamplerInstrument.note_off(mut s: SamplerInstrument, pitch: u8, params: requiem_core.SamplerParams) {
     if params.one_shot { return }
     for v in mut s.voices {
-        if v.active && v.pitch == pitch { v.releasing = true }
+        if v.active && v.pitch == pitch && !v.releasing {
+            if s.sustain_held { v.sustained = true } else { v.releasing = true }
+        }
+    }
+}
+
+pub fn SamplerInstrument.note_off_immediate(mut s: SamplerInstrument, pitch: u8, params: requiem_core.SamplerParams) {
+    if params.one_shot { return }
+    for v in mut s.voices {
+        if v.active && v.pitch == pitch { v.sustained = false; v.releasing = true }
+    }
+}
+
+pub fn SamplerInstrument.set_pitch_bend(mut s: SamplerInstrument, norm: f32) {
+    s.pitch_bend_st = std.f32.clamp(norm, -1.0, 1.0) * 2.0
+}
+
+pub fn SamplerInstrument.set_mod_wheel(mut s: SamplerInstrument, norm: f32) {
+    s.mod_wheel = std.f32.clamp(norm, 0.0, 1.0)
+}
+
+pub fn SamplerInstrument.set_auto_expression(mut s: SamplerInstrument, bend_st: f32, mod_w: f32) {
+    s.auto_pitch_bend_st = std.f32.clamp(bend_st, -12.0, 12.0)
+    s.auto_mod_wheel = std.f32.clamp(mod_w, 0.0, 1.0)
+}
+
+pub fn SamplerInstrument.set_sustain(mut s: SamplerInstrument, held: bool) {
+    s.sustain_held = held
+    if !held {
+        for v in mut s.voices {
+            if v.active && v.sustained { v.sustained = false; v.releasing = true }
+        }
     }
 }
 
 pub fn SamplerInstrument.panic(mut s: SamplerInstrument) {
-    for v in mut s.voices { v.active = false }
+    s.pitch_bend_st = 0.0; s.pitch_bend_cur = 0.0; s.auto_pitch_bend_st = 0.0
+    s.mod_wheel = 0.0; s.auto_mod_wheel = 0.0; s.sustain_held = false
+    s.lp_l = 0.0; s.lp_r = 0.0
+    for v in mut s.voices { v.active = false; v.sustained = false; v.choking = false }
 }
 
 pub fn SamplerInstrument.render_block(
@@ -322,18 +379,38 @@ pub fn SamplerInstrument.render_block(
     gain_r: f32,
 ) {
     let frames = out_l.len()
-    let sr = s.sample_rate
+    let sr = std.f32.max(s.sample_rate, 8000.0)
     let inv_sr = 1.0 / sr
     let rel_step = 1.0 / (std.f32.max(params.decay, 0.02) * sr)
+    let choke_step = 1.0 / (0.008 * sr) // 8 ms crisp hi-hat choke fade-out!
     let p_gain = std.f32.clamp(params.gain, 0.0, 2.0)
+    let pb_coeff = 1.0 - std.f32.exp(-inv_sr / 0.005)
+    let vib_inc = 5.5 * std.f32.TAU * inv_sr
+    let use_lp = params.filter_cutoff < 17500.0
+    let lp_c = if use_lp {
+        std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * std.f32.clamp(params.filter_cutoff, 180.0, 17500.0) / sr), 0.004, 0.98)
+    } else { 1.0 }
 
     for i in 0..frames {
+        let pb_tgt = s.pitch_bend_st + s.auto_pitch_bend_st
+        s.pitch_bend_cur += (pb_tgt - s.pitch_bend_cur) * pb_coeff
+        let eff_mw = std.f32.clamp(std.f32.max(s.mod_wheel, s.auto_mod_wheel), 0.0, 1.0)
+        s.vib_phase = std.f32.rem_euclid(s.vib_phase + vib_inc, std.f32.TAU)
+        let expr_st = s.pitch_bend_cur + std.f32.sin(s.vib_phase) * eff_mw * 0.42
+        let expr_mult = if std.f32.abs(expr_st) > 0.001 { std.f64.exp2(expr_st.to_f64() / 12.0) } else { 1.0 }
+
         let sum_l: f32 = 0.0
         let sum_r: f32 = 0.0
 
         for vi in 0..s.voices.len() {
             if !s.voices[vi].active { continue }
-            if s.voices[vi].releasing {
+            if s.voices[vi].choking {
+                s.voices[vi].env -= choke_step
+                if s.voices[vi].env <= 0.001 {
+                    s.voices[vi].active = false
+                    continue
+                }
+            } else if s.voices[vi].releasing {
                 s.voices[vi].env -= rel_step
                 if s.voices[vi].env <= 0.001 {
                     s.voices[vi].active = false
@@ -342,6 +419,7 @@ pub fn SamplerInstrument.render_block(
             }
 
             if s.loaded is .Some(sample) {
+                s.voices[vi].age += inv_sr
                 if s.voices[vi].sliding {
                     let next_m = s.voices[vi].cur_midi + s.voices[vi].slide_rate * inv_sr
                     let done = (s.voices[vi].slide_rate >= 0.0 && next_m >= s.voices[vi].slide_target_midi) ||
@@ -357,7 +435,11 @@ pub fn SamplerInstrument.render_block(
                     let semi_f = (s.voices[vi].cur_midi - s.voices[vi].root_note_f).to_f64()
                     s.voices[vi].rate = std.f64.exp2(semi_f / 12.0) * s.voices[vi].base_sr_ratio
                 }
-                let len = sample.left.len()
+                let len = std.num.min(sample.left.len(), sample.right.len())
+                if len < 2u64 || s.voices[vi].pos < 0.0 || s.voices[vi].pos >= (len - 1u64).to_f64() {
+                    s.voices[vi].active = false
+                    continue
+                }
                 let i0 = s.voices[vi].pos.to_u64()
                 if i0 + 1u64 >= len {
                     s.voices[vi].active = false
@@ -369,7 +451,12 @@ pub fn SamplerInstrument.render_block(
                 let ip2 = std.num.min(i0 + 2u64, len - 1u64)
                 let l = catmull(sample.left[im1], sample.left[i0], sample.left[ip1], sample.left[ip2], frac)
                 let r = catmull(sample.right[im1], sample.right[i0], sample.right[ip1], sample.right[ip2], frac)
-                s.voices[vi].pos += s.voices[vi].rate
+                let step_f = s.voices[vi].rate * expr_mult
+                if params.reverse_sample {
+                    s.voices[vi].pos -= step_f
+                } else {
+                    s.voices[vi].pos += step_f
+                }
                 let g = s.voices[vi].velocity * s.voices[vi].env * 0.90 * p_gain
                 sum_l += l * g
                 sum_r += r * g
@@ -378,7 +465,7 @@ pub fn SamplerInstrument.render_block(
                 s.voices[vi].age += inv_sr
                 let active_drum = if params.drum_map_mode { s.voices[vi].voice_drum } else { params.builtin_drum }
                 let hi_tom_mult: f32 = if params.drum_map_mode && s.voices[vi].pitch == 45u8 { 1.35 } else { 1.0 }
-                let pm = std.f32.exp2(std.f32.clamp(params.pitch_semitones, -12.0, 12.0) / 12.0)
+                let pm = std.f32.exp2(std.f32.clamp(params.pitch_semitones, -12.0, 12.0) / 12.0) * expr_mult.to_f32()
                 let dm = std.f32.clamp(0.45 / std.f32.max(params.decay, 0.05), 0.25, 3.5)
                 let td = t * dm
                 let sv: f32 = match active_drum {
@@ -573,6 +660,15 @@ pub fn SamplerInstrument.render_block(
             }
         }
 
+        if use_lp {
+            s.lp_l = flush_denorm(s.lp_l + (sum_l - s.lp_l) * lp_c)
+            s.lp_r = flush_denorm(s.lp_r + (sum_r - s.lp_r) * lp_c)
+            sum_l = s.lp_l
+            sum_r = s.lp_r
+        } else {
+            s.lp_l = sum_l
+            s.lp_r = sum_r
+        }
         out_l[i] += sum_l * gain_l
         out_r[i] += sum_r * gain_r
     }
@@ -599,6 +695,7 @@ priv struct KitVoice {
     rate: f64 = 1.0
     velocity: f32 = 1.0
     releasing: bool = false
+    sustained: bool = false
     env: f32 = 1.0
     att_env: f32 = 1.0
 }
@@ -608,6 +705,13 @@ pub struct KitPlayer {
     kit: Option<requiem_core.RequiemKit> = Option.None
     voices: Vec<KitVoice>
     rr_counter: u64 = 0u64
+    pitch_bend_st: f32 = 0.0
+    pitch_bend_cur: f32 = 0.0
+    auto_pitch_bend_st: f32 = 0.0
+    mod_wheel: f32 = 0.0
+    auto_mod_wheel: f32 = 0.0
+    vib_phase: f32 = 0.0
+    sustain_held: bool = false
 }
 
 pub fn KitPlayer.new(sample_rate: f32) -> KitPlayer {
@@ -627,7 +731,9 @@ pub fn KitPlayer.has_kit(p: KitPlayer) -> bool {
 }
 
 pub fn KitPlayer.panic(mut p: KitPlayer) {
-    for v in mut p.voices { v.active = false }
+    p.pitch_bend_st = 0.0; p.pitch_bend_cur = 0.0; p.auto_pitch_bend_st = 0.0
+    p.mod_wheel = 0.0; p.auto_mod_wheel = 0.0; p.sustain_held = false
+    for v in mut p.voices { v.active = false; v.sustained = false }
 }
 
 pub fn KitPlayer.note_on(mut p: KitPlayer, pitch: u8, velocity: f32) {
@@ -752,9 +858,47 @@ pub fn KitPlayer.slide_to(
 pub fn KitPlayer.note_off(mut p: KitPlayer, pitch: u8) {
     let .Some(k) = p.kit else { return }
     for vi in 0..p.voices.len() {
+        if p.voices[vi].active && p.voices[vi].pitch == pitch && !p.voices[vi].releasing {
+            let rg = k.regions[p.voices[vi].region_ix]
+            if !rg.one_shot && !rg.free_ring {
+                if p.sustain_held { p.voices[vi].sustained = true } else { p.voices[vi].releasing = true }
+            }
+        }
+    }
+}
+
+pub fn KitPlayer.note_off_immediate(mut p: KitPlayer, pitch: u8) {
+    let .Some(k) = p.kit else { return }
+    for vi in 0..p.voices.len() {
         if p.voices[vi].active && p.voices[vi].pitch == pitch {
             let rg = k.regions[p.voices[vi].region_ix]
             if !rg.one_shot && !rg.free_ring {
+                p.voices[vi].sustained = false
+                p.voices[vi].releasing = true
+            }
+        }
+    }
+}
+
+pub fn KitPlayer.set_pitch_bend(mut p: KitPlayer, norm: f32) {
+    p.pitch_bend_st = std.f32.clamp(norm, -1.0, 1.0) * 2.0
+}
+
+pub fn KitPlayer.set_mod_wheel(mut p: KitPlayer, norm: f32) {
+    p.mod_wheel = std.f32.clamp(norm, 0.0, 1.0)
+}
+
+pub fn KitPlayer.set_auto_expression(mut p: KitPlayer, bend_st: f32, mod_w: f32) {
+    p.auto_pitch_bend_st = std.f32.clamp(bend_st, -12.0, 12.0)
+    p.auto_mod_wheel = std.f32.clamp(mod_w, 0.0, 1.0)
+}
+
+pub fn KitPlayer.set_sustain(mut p: KitPlayer, held: bool) {
+    p.sustain_held = held
+    if !held {
+        for vi in 0..p.voices.len() {
+            if p.voices[vi].active && p.voices[vi].sustained {
+                p.voices[vi].sustained = false
                 p.voices[vi].releasing = true
             }
         }
@@ -776,8 +920,17 @@ pub fn KitPlayer.render_block(
     let exp_rel_mul = std.f32.exp(-6.907755 / (std.f32.max(k.release_secs, 0.015) * sr_safe))
     let att_step = 1.0 / std.f32.max(0.0005 * sr_safe, 4.0)
     let total_len = std.num.min(k.left.len(), k.right.len())
+    let pb_coeff = 1.0 - std.f32.exp(-inv_sr / 0.005)
+    let vib_inc = 5.5 * std.f32.TAU * inv_sr
 
     for i in 0..frames {
+        let pb_tgt = p.pitch_bend_st + p.auto_pitch_bend_st
+        p.pitch_bend_cur += (pb_tgt - p.pitch_bend_cur) * pb_coeff
+        let eff_mw = std.f32.clamp(std.f32.max(p.mod_wheel, p.auto_mod_wheel), 0.0, 1.0)
+        p.vib_phase = std.f32.rem_euclid(p.vib_phase + vib_inc, std.f32.TAU)
+        let expr_st = if k.is_drum_kit { 0.0 } else { p.pitch_bend_cur + std.f32.sin(p.vib_phase) * eff_mw * 0.42 }
+        let expr_mult = if std.f32.abs(expr_st) > 0.001 { std.f64.exp2(expr_st.to_f64() / 12.0) } else { 1.0 }
+
         let sum_l: f32 = 0.0
         let sum_r: f32 = 0.0
         for vi in 0..p.voices.len() {
@@ -863,7 +1016,7 @@ pub fn KitPlayer.render_block(
             let off = rg.frame_offset
             let l = catmull(k.left[off + im1], k.left[off + i0], k.left[off + ip1], k.left[off + ip2], frac)
             let r = catmull(k.right[off + im1], k.right[off + i0], k.right[off + ip1], k.right[off + ip2], frac)
-            p.voices[vi].pos += p.voices[vi].rate
+            p.voices[vi].pos += p.voices[vi].rate * expr_mult
             let g = p.voices[vi].velocity * p.voices[vi].env * p.voices[vi].att_env
             sum_l += l * g
             sum_r += r * g

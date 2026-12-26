@@ -496,12 +496,12 @@ test "Cycle 5: Multi-lane automation, AudioClip split offset continuity, VST sta
 
     // 2. AudioClip split computes sample-accurate offset_sec on BOTH forward AND asymmetric reversed clips!
     p.tracks[0u64].audio_clips.push(AudioClip { id: 501u64, sample_idx: 0u64, start_beat: 0.0, length_beats: 4.0, offset_sec: 0.5, reversed: false })
-    let split_r = p.split_audio_clip_at(0u64, 501u64, 2.0)
+    let split_r = p.split_audio_clip_at(0u64, 501u64, 2.0, 4.0)
     assert(split_r.is_some() && p.tracks[0u64].audio_clips.len() == 2u64)
     assert(std.f64.abs(p.tracks[0u64].audio_clips[1u64].offset_sec - 1.5) < 0.01)
 
     p.tracks[0u64].audio_clips.push(AudioClip { id: 502u64, sample_idx: 0u64, start_beat: 4.0, length_beats: 4.0, offset_sec: 0.0, reversed: true })
-    let split_rev = p.split_audio_clip_at(0u64, 502u64, 5.0) // 1 beat (0.5s) left / 3 beats (1.5s) right!
+    let split_rev = p.split_audio_clip_at(0u64, 502u64, 5.0, 4.0) // 1 beat (0.5s) left / 3 beats (1.5s) right!
     assert(split_rev.is_some() && p.tracks[0u64].audio_clips.len() == 4u64)
     // Left half keeps offset 0.0 (plays sample_dur -> sample_dur - 0.5s), Right half starts at offset 0.5s (plays sample_dur - 0.5s -> sample_dur - 2.0s)!
     assert(std.f64.abs(p.tracks[0u64].audio_clips[2u64].offset_sec - 0.0) < 0.01)
@@ -532,4 +532,40 @@ test "Cycle 5: Multi-lane automation, AudioClip split offset continuity, VST sta
         assert(params.state_bytes is .Some(sb) && sb.len() == 6u64 && sb[0u64] == 0xDEu8 && sb[5u64] == 0x42u8)
     } else { assert(false) }
     assert(dec.tracks[1u64].vst_fx_state_bytes is .Some(fsb) && fsb.len() == 4u64 && fsb[0u64] == 0xCAu8 && fsb[3u64] == 0xBEu8)
+}
+
+test "Cycle 6: Odd-meter + Tempo/Section/CC/PitchBend MIDI roundtrip & AudioClip pitch/loop/sync JSON" {
+    let p = Project.prog_djent_7_8() // 7/8 time signature, 148 BPM!
+    p.set_tempo_marker(7.0, 168.0, 5u8, 4u8) // Mid-song tempo + 5/4 meter switch!
+    p.add_section_marker(0.0, "Intro", track_palette(0u64))
+    p.add_section_marker(7.0, "Boss Phase 2", track_palette(1u64))
+    p.tracks[0u64].record_auto_target_point(.PitchBend, 0.0, 0.5)
+    p.tracks[0u64].record_auto_target_point(.PitchBend, 1.0, 1.0)
+    p.tracks[0u64].record_auto_target_point(.ModWheel, 0.5, 0.75)
+
+    let mid = export_midi_bytes(p)
+    let imp = import_midi_bytes(mid.view_of(), "DjentRT") catch { _ => Project.new_empty() }
+    assert(imp.time_sig_num == 7u8 && imp.time_sig_den == 8u8)
+    assert(std.f64.abs(imp.bpm - 148.0) < 0.5)
+    assert(imp.tempo_markers.len() >= 2u64)
+    assert(imp.section_markers.len() >= 2u64)
+    assert(imp.tracks[0u64].eval_auto_target(.PitchBend, 1.0) is .Some(pbv) && pbv > 0.95)
+    assert(imp.tracks[0u64].eval_auto_target(.ModWheel, 0.5) is .Some(mwv) && mwv > 0.70)
+
+    // AudioClip pitch_semitones / source_bpm / loop_clip & Sampler reverse / filter_cutoff JSON roundtrip!
+    let pj = Project.new_empty()
+    pj.tracks[0u64].instrument = .Sampler { params: SamplerParams { reverse_sample: true, filter_cutoff: 1200.0 } }
+    pj.tracks[0u64].audio_clips.push(AudioClip { id: 801u64, sample_idx: 0u64, start_beat: 0.0, length_beats: 8.0, pitch_semitones: -3.5, source_bpm: 140.0, loop_clip: true })
+    let dec = decode_project_json(encode_project_json(pj)) catch { _ => Project.new_empty() }
+    if dec.tracks[0u64].instrument is .Sampler { params } {
+        assert(params.reverse_sample && std.f32.abs(params.filter_cutoff - 1200.0) < 1.0)
+    } else { assert(false) }
+    let ac = dec.tracks[0u64].audio_clips[0u64]
+    assert(ac.loop_clip && std.f32.abs(ac.pitch_semitones - (-3.5)) < 0.01 && std.f64.abs(ac.source_bpm - 140.0) < 0.1)
+
+    // Looped AudioClip split wraps offset_sec cleanly modulo sample_dur & preserves loop_clip/pitch_semitones/source_bpm!
+    let sp_lp = dec.split_audio_clip_at(0u64, 801u64, 4.0, 0.5)
+    assert(sp_lp.is_some() && dec.tracks[0u64].audio_clips.len() == 2u64)
+    let rhs = dec.tracks[0u64].audio_clips[1u64]
+    assert(rhs.loop_clip && rhs.offset_sec < 0.5 && std.f32.abs(rhs.pitch_semitones - (-3.5)) < 0.01)
 }

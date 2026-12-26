@@ -972,3 +972,45 @@ test "Cycle 5: 4-Op YM2612/OPL3 FM algorithms produce distinct timbres + multi-l
         assert(rms_stereo(off.0.view_of(), off.1.view_of()) > 0.05)
     }
 }
+
+test "Cycle 6: Metal Drum Hi-Hat Choke, Sampler Reverse/LPF, and AudioClip seamless loop-tiling" {
+    provide { requiem_core.VstHost.Null, requiem_core.NamHost.Null } {
+        // 1. Hi-Hat Choke: hitting Closed Hat (42) silences ringing Open Hat (46) rapidly!
+        let dp = requiem_core.SamplerParams.drum_kit()
+        let s_open = SamplerInstrument.new(44100.0)
+        s_open.note_on(46u8, 1.0, dp)
+        let ol = Vec.filled(8192u64, 0.0f32); let or = Vec.filled(8192u64, 0.0f32)
+        s_open.render_block(dp, mut ol.items.slice_mut(0u64, 8192u64), mut or.items.slice_mut(0u64, 8192u64), 1.0, 1.0)
+        let rms_ring = rms_stereo(ol.view_of()[3000..7000], or.view_of()[3000..7000])
+
+        let s_choke = SamplerInstrument.new(44100.0)
+        s_choke.note_on(46u8, 1.0, dp)
+        let cl1 = Vec.filled(512u64, 0.0f32); let cr1 = Vec.filled(512u64, 0.0f32)
+        s_choke.render_block(dp, mut cl1.items.slice_mut(0u64, 512u64), mut cr1.items.slice_mut(0u64, 512u64), 1.0, 1.0)
+        s_choke.note_on(42u8, 0.05, dp) // quiet closed hat triggers choke!
+        let cl2 = Vec.filled(7680u64, 0.0f32); let cr2 = Vec.filled(7680u64, 0.0f32)
+        s_choke.render_block(dp, mut cl2.items.slice_mut(0u64, 7680u64), mut cr2.items.slice_mut(0u64, 7680u64), 1.0, 1.0)
+        let rms_choked = rms_stereo(cl2.view_of()[2500..6500], cr2.view_of()[2500..6500])
+        assert(rms_ring > 0.02 && rms_choked < rms_ring * 0.25)
+
+        // 2. AudioClip loop_clip tiles a 0.25s sample seamlessly across a 1.5s clip (tail has full energy, not silence!)
+        let pa = requiem_core.Project.new_empty()
+        pa.bpm = 120.0; pa.loop_end_beat = 4.0
+        pa.tracks[0u64].instrument = .AudioTrack { input_monitor: false }
+        pa.tracks[0u64].clips.clear()
+        pa.tracks[0u64].audio_clips.push(requiem_core.AudioClip {
+            id: 901u64, sample_idx: 0u64, start_beat: 0.0, length_beats: 3.0, loop_clip: true, source_bpm: 120.0,
+        })
+        let tid = pa.tracks[0u64].id
+        let ca = RenderCore.new(44100.0, move pa)
+        let tone_l = Vec.filled(11025u64, 0.0f32); let tone_r = Vec.filled(11025u64, 0.0f32) // 0.25 sec!
+        for i in 0..11025u64 {
+            let v = std.f32.sin(i.to_f32() * 0.0628) * 0.65
+            tone_l[i] = v; tone_r[i] = v
+        }
+        let _ = ca.add_track_audio_sample(tid, LoadedSample { path: "loop.wav", sample_rate: 44100.0, left: move tone_l, right: move tone_r })
+        let off_l = ca.render_offline_stereo(1.5, false)
+        // Second half (0.75s..1.25s = 3rd-5th loop tiles) MUST still have strong signal!
+        assert(rms_stereo(off_l.0.view_of()[33000..55000], off_l.1.view_of()[33000..55000]) > 0.20)
+    }
+}

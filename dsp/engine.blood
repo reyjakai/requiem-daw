@@ -590,16 +590,19 @@ pub fn RenderCore.normalize_audio_clip(mut c: RenderCore, track_id: u64, sample_
     true
 }
 
-/// Real-time Hardware MIDI Pitch-Bend (`norm` in [-1.0..1.0]) routed to RequiemSynth & live VST2/VST3 plugins!
+/// Real-time Hardware MIDI Pitch-Bend (`norm` in [-1.0..1.0]) routed to Synth, Sampler, SFZ/Kit & live VST2/VST3 plugins!
 pub fn RenderCore.preview_pitch_bend(mut c: RenderCore, track_id: u64, norm: f32, d1: u32, d2: u32) needs { requiem_core.VstHost } {
     let .Some(si) = c.slot_index(track_id) else { return }
     for ti in 0..c.project.tracks.len() {
         if c.project.tracks[ti].id == track_id {
             match c.project.tracks[ti].instrument {
                 .Synth { .. } => c.slots[si].synth.set_pitch_bend(norm)
+                .Sampler { .. } => c.slots[si].sampler.set_pitch_bend(norm)
                 .Vst { .. } => {
                     let vh = c.slots[si].vst_handle
-                    if vh > 0 && requiem_core.VstHost.vst_status(vh) == 2 {
+                    if c.slots[si].kit.has_kit() {
+                        c.slots[si].kit.set_pitch_bend(norm)
+                    } else if vh > 0 && requiem_core.VstHost.vst_status(vh) == 2 {
                         requiem_core.VstHost.vst_midi(vh, 0xE0u32, d1, d2)
                     } else {
                         c.slots[si].synth.set_pitch_bend(norm)
@@ -624,9 +627,21 @@ pub fn RenderCore.preview_midi_cc(mut c: RenderCore, track_id: u64, cc: u8, val:
                     else if cc == 64u8 { c.slots[si].synth.set_sustain(val >= 64u8) }
                     else if cc == 74u8 { c.slots[si].synth.set_cc_cutoff(norm) }
                 }
+                .Sampler { params } => {
+                    if cc == 1u8 { c.slots[si].sampler.set_mod_wheel(norm) }
+                    else if cc == 64u8 { c.slots[si].sampler.set_sustain(val >= 64u8) }
+                    else if cc == 74u8 {
+                        let next = params.clone()
+                        next.filter_cutoff = 180.0 * std.f32.exp2(norm * 6.6438)
+                        c.project.tracks[ti].instrument = .Sampler { params: move next }
+                    }
+                }
                 .Vst { .. } => {
                     let vh = c.slots[si].vst_handle
-                    if vh > 0 && requiem_core.VstHost.vst_status(vh) == 2 {
+                    if c.slots[si].kit.has_kit() {
+                        if cc == 1u8 { c.slots[si].kit.set_mod_wheel(norm) }
+                        else if cc == 64u8 { c.slots[si].kit.set_sustain(val >= 64u8) }
+                    } else if vh > 0 && requiem_core.VstHost.vst_status(vh) == 2 {
                         requiem_core.VstHost.vst_midi(vh, 0xB0u32, cc.to_u32(), val.to_u32())
                     } else {
                         if cc == 1u8 { c.slots[si].synth.set_mod_wheel(norm) }
@@ -822,29 +837,66 @@ pub fn RenderCore.audio_clip_peaks_ex(
         fout *= sc
     }
     let rev_anchor = std.f64.max(sample_dur - std.f64.clamp(ac.offset_sec, 0.0, sample_dur), 0.0)
+    let pitch_r = std.f64.exp2(std.f32.clamp(ac.pitch_semitones, -12.0, 12.0).to_f64() / 12.0)
+    let total_src_dur = if ac.source_bpm > 20.0 {
+        ac.length_beats * (60.0 / ac.source_bpm) * pitch_r
+    } else {
+        clip_dur * pitch_r
+    }
+    let loop_span = std.f64.max(if ac.reversed { rev_anchor } else { sample_dur - std.f64.clamp(ac.offset_sec, 0.0, sample_dur) }, 0.05)
     let nb = out.len()
     let gain_vis = std.f32.clamp(ac.gain * ac.norm_gain, 0.0, 2.0)
     for bi in 0..nb {
-        let t0 = (bi.to_f64() / nb.to_f64()) * clip_dur
-        let t1 = ((bi + 1u64).to_f64() / nb.to_f64()) * clip_dur
-        let tm = (t0 + t1) * 0.5
+        let f0 = bi.to_f64() / nb.to_f64()
+        let f1 = (bi + 1u64).to_f64() / nb.to_f64()
+        let tm = ((f0 + f1) * 0.5) * clip_dur
         let env: f32 = 1.0
         if tm < fin { env *= (tm / fin).to_f32() }
         if clip_dur - tm < fout { env *= ((clip_dur - tm) / fout).to_f32() }
-        let sec_a = if ac.reversed { rev_anchor - t1 } else { ac.offset_sec + t0 }
-        let sec_b = if ac.reversed { rev_anchor - t0 } else { ac.offset_sec + t1 }
-        if sec_b <= 0.0 || sec_a >= sample_dur { continue }
-        let ca = std.f64.clamp(sec_a, 0.0, sample_dur)
-        let cb = std.f64.clamp(sec_b, 0.0, sample_dur)
-        let s0 = std.num.min((ca * sr_scale).to_u64(), total - 1u64)
-        let s1 = std.num.min(std.num.max((cb * sr_scale).to_u64(), s0 + 1u64), total)
-        let stride = std.num.max((s1 - s0) / 16u64, 1u64)
+        let rt0 = f0 * total_src_dur
+        let span_dt = (f1 - f0) * total_src_dur
         let pk: f32 = 0.0
-        let k = s0
-        while k < s1 {
-            let a = std.f32.max(std.f32.abs(smp.left[k]), std.f32.abs(smp.right[k]))
-            if a > pk { pk = a }
-            k += stride
+        if ac.loop_clip && loop_span > 0.05 {
+            let cyc = std.f64.floor(rt0 / loop_span)
+            let w0 = rt0 - cyc * loop_span
+            let w1 = std.f64.min(w0 + span_dt, loop_span)
+            // Scan first half up to loop seam AND wrapped head after loop seam (never drops kick transients!)
+            let segs_n: u64 = if w0 + span_dt > loop_span { 2u64 } else { 1u64 }
+            for sg in 0..segs_n {
+                let sa = if sg == 0u64 { w0 } else { 0.0 }
+                let sb = if sg == 0u64 { w1 } else { std.f64.min(w0 + span_dt - loop_span, loop_span) }
+                let sec_a = if ac.reversed { rev_anchor - sb } else { ac.offset_sec + sa }
+                let sec_b = if ac.reversed { rev_anchor - sa } else { ac.offset_sec + sb }
+                if sec_b <= 0.0 || sec_a >= sample_dur { continue }
+                let ca = std.f64.clamp(sec_a, 0.0, sample_dur)
+                let cb = std.f64.clamp(sec_b, 0.0, sample_dur)
+                let s0 = std.num.min((ca * sr_scale).to_u64(), total - 1u64)
+                let s1 = std.num.min(std.num.max((cb * sr_scale).to_u64(), s0 + 1u64), total)
+                let stride = std.num.max((s1 - s0) / 16u64, 1u64)
+                let k = s0
+                while k < s1 {
+                    let a = std.f32.max(std.f32.abs(smp.left[k]), std.f32.abs(smp.right[k]))
+                    if a > pk { pk = a }
+                    k += stride
+                }
+            }
+        } else {
+            let rt1 = rt0 + span_dt
+            let sec_a = if ac.reversed { rev_anchor - rt1 } else { ac.offset_sec + rt0 }
+            let sec_b = if ac.reversed { rev_anchor - rt0 } else { ac.offset_sec + rt1 }
+            if sec_b > 0.0 && sec_a < sample_dur {
+                let ca = std.f64.clamp(sec_a, 0.0, sample_dur)
+                let cb = std.f64.clamp(sec_b, 0.0, sample_dur)
+                let s0 = std.num.min((ca * sr_scale).to_u64(), total - 1u64)
+                let s1 = std.num.min(std.num.max((cb * sr_scale).to_u64(), s0 + 1u64), total)
+                let stride = std.num.max((s1 - s0) / 16u64, 1u64)
+                let k = s0
+                while k < s1 {
+                    let a = std.f32.max(std.f32.abs(smp.left[k]), std.f32.abs(smp.right[k]))
+                    if a > pk { pk = a }
+                    k += stride
+                }
+            }
         }
         out[bi] = std.f32.clamp(pk * env * gain_vis, 0.0, 1.0)
     }
@@ -884,10 +936,10 @@ pub fn RenderCore.release_all_seq_notes(mut c: RenderCore) needs { requiem_core.
             for an in c.slots[si].active_notes {
                 match c.project.tracks[ti].instrument {
                     .Synth { .. } => c.slots[si].synth.note_off_immediate(an.pitch)
-                    .Sampler { params } => c.slots[si].sampler.note_off(an.pitch, params)
+                    .Sampler { params } => c.slots[si].sampler.note_off_immediate(an.pitch, params)
                     .Vst { .. } => {
                         if c.slots[si].kit.has_kit() {
-                            c.slots[si].kit.note_off(an.pitch)
+                            c.slots[si].kit.note_off_immediate(an.pitch)
                         } else if vh > 0 && requiem_core.VstHost.vst_status(vh) == 2 {
                             requiem_core.VstHost.vst_note_off(vh, an.pitch)
                         } else {
@@ -899,6 +951,8 @@ pub fn RenderCore.release_all_seq_notes(mut c: RenderCore) needs { requiem_core.
             }
             c.slots[si].active_notes.clear()
             c.slots[si].synth.set_auto_expression(0.0, 0.0)
+            c.slots[si].sampler.set_auto_expression(0.0, 0.0)
+            c.slots[si].kit.set_auto_expression(0.0, 0.0)
             if vh > 0 && requiem_core.VstHost.vst_status(vh) == 2 {
                 if c.slots[si].last_auto_pb != 8192 {
                     requiem_core.VstHost.vst_midi(vh, 0xE0u32, 0u32, 64u32)
@@ -1358,6 +1412,8 @@ priv fn RenderCore.render_subblock(
         let pb_st_auto: f32 = if auto_pb is .Some(pv) { (pv * 2.0 - 1.0) * 2.0 } else { 0.0 }
         let mw_auto: f32 = if auto_mw is .Some(mv) { mv } else { 0.0 }
         c.slots[si].synth.set_auto_expression(pb_st_auto, mw_auto)
+        c.slots[si].sampler.set_auto_expression(pb_st_auto, mw_auto)
+        c.slots[si].kit.set_auto_expression(pb_st_auto, mw_auto)
         // Forward automated Pitch-Bend & Mod-Wheel to live VST2/VST3 instruments on change!
         let vh_auto = c.slots[si].vst_handle
         if vh_auto > 0 && requiem_core.VstHost.vst_status(vh_auto) == 2 {
@@ -1433,13 +1489,27 @@ priv fn RenderCore.render_subblock(
                     )
                 }
             }
-            .Sampler { params } => c.slots[si].sampler.render_block(
-                params,
-                mut c.scratch_l.items.slice_mut(0u64, frames),
-                mut c.scratch_r.items.slice_mut(0u64, frames),
-                1.0,
-                1.0,
-            )
+            .Sampler { params } => {
+                if auto_cut is .Some(cv) {
+                    let mod_sp = params.clone()
+                    mod_sp.filter_cutoff = 180.0 * std.f32.exp2(cv * 6.6438)
+                    c.slots[si].sampler.render_block(
+                        mod_sp,
+                        mut c.scratch_l.items.slice_mut(0u64, frames),
+                        mut c.scratch_r.items.slice_mut(0u64, frames),
+                        1.0,
+                        1.0,
+                    )
+                } else {
+                    c.slots[si].sampler.render_block(
+                        params,
+                        mut c.scratch_l.items.slice_mut(0u64, frames),
+                        mut c.scratch_r.items.slice_mut(0u64, frames),
+                        1.0,
+                        1.0,
+                    )
+                }
+            }
             .Vst { .. } => {
                 let vh = c.slots[si].vst_handle
                 if c.slots[si].kit.has_kit() {
@@ -1488,6 +1558,9 @@ priv fn RenderCore.render_subblock(
                         let sr_scale = std.f64.clamp(smp.sample_rate.to_f64(), 8000.0, 384000.0)
                         let sample_dur = (slen - 1u64).to_f64() / sr_scale
                         let rev_anchor = std.f64.max(sample_dur - std.f64.clamp(ac.offset_sec, 0.0, sample_dur), 0.0)
+                        let pitch_r = std.f64.exp2(std.f32.clamp(ac.pitch_semitones, -12.0, 12.0).to_f64() / 12.0)
+                        let loop_span = std.f64.max(if ac.reversed { rev_anchor } else { sample_dur - std.f64.clamp(ac.offset_sec, 0.0, sample_dur) }, 0.05)
+                        let seam_xf = std.f64.min(0.006, loop_span * 0.15)
                         let fin = std.f32.max(ac.fade_in_sec, 0.002).to_f64()
                         let fout = std.f32.max(ac.fade_out_sec, 0.002).to_f64()
                         if fin + fout > clip_dur_sec {
@@ -1496,13 +1569,29 @@ priv fn RenderCore.render_subblock(
                             fout *= sc
                         }
                         let base_t = sec_b0 - sec_ac_start
+                        let b_per_frame = (bpm / 60.0) / sr_f
                         for fi in 0..frames {
                             let rel_sec = base_t + (fi.to_f64() / sr_f)
                             if rel_sec < 0.0 || rel_sec >= clip_dur_sec { continue }
-                            let src_sec = if ac.reversed {
-                                rev_anchor - rel_sec
+                            // Beat-space integration when tempo-synced -> 100% glitch-free across mid-song tempo markers!
+                            let scaled_t = if ac.source_bpm > 20.0 {
+                                let rel_beats = (b0 - ac.start_beat) + fi.to_f64() * b_per_frame
+                                std.f64.max(rel_beats, 0.0) * (60.0 / ac.source_bpm) * pitch_r
                             } else {
-                                rel_sec + ac.offset_sec
+                                rel_sec * pitch_r
+                            }
+                            let loop_env: f32 = 1.0
+                            if ac.loop_clip && loop_span > 0.05 {
+                                let cyc = std.f64.floor(scaled_t / loop_span)
+                                scaled_t -= cyc * loop_span
+                                // Smooth 6 ms de-click seam envelope when wrapping across loop boundaries!
+                                if cyc > 0.0 && scaled_t < seam_xf { loop_env *= (scaled_t / seam_xf).to_f32() }
+                                if loop_span - scaled_t < seam_xf { loop_env *= ((loop_span - scaled_t) / seam_xf).to_f32() }
+                            }
+                            let src_sec = if ac.reversed {
+                                rev_anchor - scaled_t
+                            } else {
+                                scaled_t + ac.offset_sec
                             }
                             if src_sec < 0.0 || src_sec > sample_dur { continue }
                             let pos_f = std.f64.min(src_sec * sr_scale, (slen - 1u64).to_f64() - 0.0001)
@@ -1511,7 +1600,7 @@ priv fn RenderCore.render_subblock(
                             let l = smp.left[i0] + (smp.left[i0 + 1u64] - smp.left[i0]) * frac
                             let r = smp.right[i0] + (smp.right[i0 + 1u64] - smp.right[i0]) * frac
                             // Smooth proportional fade-in and fade-out envelope (never collapses when fin + fout > clip_dur!)
-                            let env: f32 = 1.0
+                            let env: f32 = loop_env
                             if rel_sec < fin { env *= (rel_sec / fin).to_f32() }
                             if clip_dur_sec - rel_sec < fout { env *= ((clip_dur_sec - rel_sec) / fout).to_f32() }
                             let g = env * ac.gain * ac.norm_gain

@@ -94,6 +94,9 @@ pub struct AudioClip {
     pub fade_in_sec: f32 = 0.01
     pub fade_out_sec: f32 = 0.01
     pub reversed: bool = false
+    pub pitch_semitones: f32 = 0.0
+    pub source_bpm: f64 = 0.0        // 0 = free 1:1 playback; >0 = tempo-sync rate (project_bpm / source_bpm)
+    pub loop_clip: bool = false
 }
 
 @derive(Copy)
@@ -2342,6 +2345,8 @@ pub struct SamplerParams {
     pub gain: f32 = 1.0
     pub pitch_semitones: f32 = 0.0
     pub decay: f32 = 0.45
+    pub reverse_sample: bool = false
+    pub filter_cutoff: f32 = 18000.0
 }
 
 pub fn SamplerParams.drum(d: BuiltinDrum, move sample_path: Option<str>) -> SamplerParams {
@@ -2816,7 +2821,7 @@ pub fn Project.set_tempo_marker(mut p: Project, beat: f64, bpm: f64, sig_num: u8
     let b = std.f64.max(beat, 0.0)
     let clamped_bpm = std.f64.clamp(bpm, 20.0, 400.0)
     for i in 0..p.tempo_markers.len() {
-        if std.f64.abs(p.tempo_markers[i].beat - b) < 0.25 {
+        if std.f64.abs(p.tempo_markers[i].beat - b) < 0.01 {
             p.tempo_markers[i].beat = b
             p.tempo_markers[i].bpm = clamped_bpm
             p.tempo_markers[i].sig_num = sig_num
@@ -2946,8 +2951,9 @@ pub fn Project.split_clip_at(mut p: Project, track_idx: u64, clip_id: u64, split
     .None
 }
 
-/// Split an AudioClip cleanly at `split_beat` with sample-accurate `offset_sec` continuity (both forward and reversed!).
-pub fn Project.split_audio_clip_at(mut p: Project, track_idx: u64, clip_id: u64, split_beat: f64) -> Option<u64> {
+/// Split an AudioClip cleanly at `split_beat` with sample-accurate `offset_sec` continuity
+/// (preserving pitch_semitones, source_bpm, loop_clip, and wrapping offset cleanly when looped!).
+pub fn Project.split_audio_clip_at(mut p: Project, track_idx: u64, clip_id: u64, split_beat: f64, sample_dur: f64) -> Option<u64> {
     if track_idx >= p.tracks.len() { return .None }
     for ci in 0..p.tracks[track_idx].audio_clips.len() {
         if p.tracks[track_idx].audio_clips[ci].id == clip_id {
@@ -2956,19 +2962,34 @@ pub fn Project.split_audio_clip_at(mut p: Project, track_idx: u64, clip_id: u64,
             let en = st + ac.length_beats
             if split_beat <= st + 0.5 || split_beat >= en - 0.5 { return .None }
             let left_dur_sec = std.f64.max(p.beat_to_seconds(split_beat) - p.beat_to_seconds(st), 0.0)
+            let pitch_r = std.f64.exp2(std.f32.clamp(ac.pitch_semitones, -12.0, 12.0).to_f64() / 12.0)
+            let consumed_src = if ac.source_bpm > 20.0 {
+                (split_beat - st) * (60.0 / ac.source_bpm) * pitch_r
+            } else {
+                left_dur_sec * pitch_r
+            }
+            let right_off = ac.offset_sec + consumed_src
+            if ac.loop_clip && sample_dur > 0.05 {
+                let rev_anchor = std.f64.max(sample_dur - std.f64.clamp(ac.offset_sec, 0.0, sample_dur), 0.0)
+                let loop_span = std.f64.max(if ac.reversed { rev_anchor } else { sample_dur - std.f64.clamp(ac.offset_sec, 0.0, sample_dur) }, 0.05)
+                let wrapped = consumed_src - std.f64.floor(consumed_src / loop_span) * loop_span
+                right_off = std.f64.min(ac.offset_sec + wrapped, std.f64.max(sample_dur - 0.05, 0.0))
+            }
             let new_id = p.alloc_id()
-            // Both forward (offset + rel_sec) and reversed (sample_dur - (offset + rel_sec)) measure offset from clip start!
             let right_ac = AudioClip {
                 id: new_id,
                 sample_idx: ac.sample_idx,
                 start_beat: split_beat,
                 length_beats: en - split_beat,
-                offset_sec: ac.offset_sec + left_dur_sec,
+                offset_sec: right_off,
                 gain: ac.gain,
                 norm_gain: ac.norm_gain,
                 fade_in_sec: 0.008,
                 fade_out_sec: ac.fade_out_sec,
                 reversed: ac.reversed,
+                pitch_semitones: ac.pitch_semitones,
+                source_bpm: ac.source_bpm,
+                loop_clip: ac.loop_clip,
             }
             p.tracks[track_idx].audio_clips[ci].length_beats = split_beat - st
             p.tracks[track_idx].audio_clips[ci].fade_out_sec = 0.008
@@ -4232,6 +4253,8 @@ pub fn encode_project_json(p: Project) -> str {
                 w.field_f32("gain", params.gain)
                 w.field_f32("pitch_semitones", params.pitch_semitones)
                 w.field_f32("decay", params.decay)
+                if params.reverse_sample { w.field_bool("reverse_sample", true) }
+                if params.filter_cutoff < 17900.0 { w.field_f32("filter_cutoff", params.filter_cutoff) }
                 w.end_object()
             }
             .Vst { params } => {
@@ -4341,6 +4364,9 @@ pub fn encode_project_json(p: Project) -> str {
                 w.field_f32("fade_in_sec", ac.fade_in_sec)
                 w.field_f32("fade_out_sec", ac.fade_out_sec)
                 if ac.reversed { w.field_bool("reversed", true) }
+                if std.f32.abs(ac.pitch_semitones) > 0.01 { w.field_f32("pitch_semitones", ac.pitch_semitones) }
+                if ac.source_bpm > 1.0 { w.field_f64("source_bpm", ac.source_bpm) }
+                if ac.loop_clip { w.field_bool("loop_clip", true) }
                 w.end_object()
             }
             w.end_array()
@@ -4674,6 +4700,8 @@ pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
                                 gain: j_f32(smv, "gain", 1.0),
                                 pitch_semitones: j_f32(smv, "pitch_semitones", 0.0),
                                 decay: j_f32(smv, "decay", 0.45),
+                                reverse_sample: j_bool(smv, "reverse_sample", false),
+                                filter_cutoff: std.f32.clamp(j_f32(smv, "filter_cutoff", 18000.0), 180.0, 18000.0),
                             },
                         }
                     } else if iv.get_view("VstPlugin") is .Some(vv) {
@@ -4776,6 +4804,9 @@ pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
                                 fade_in_sec: j_f32(cv, "fade_in_sec", 0.01),
                                 fade_out_sec: j_f32(cv, "fade_out_sec", 0.01),
                                 reversed: j_bool(cv, "reversed", false),
+                                pitch_semitones: std.f32.clamp(j_f32(cv, "pitch_semitones", 0.0), -12.0, 12.0),
+                                source_bpm: std.f64.clamp(j_f64(cv, "source_bpm", 0.0), 0.0, 400.0),
+                                loop_clip: j_bool(cv, "loop_clip", false),
                             })
                         }
                     }

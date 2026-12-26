@@ -240,7 +240,10 @@ pub fn draw_playlist(s: DawState, mut v: ui.View<Msg>) {
                             requiem_core.file_basename(tr.audio_clip_paths[ac.sample_idx])
                         } else { "Audio Clip" }
                         let rev_tag = if ac.reversed { " [REV]" } else { "" }
-                        let _ = v.paint_text("${aname}${rev_tag}", ui.PaintText {
+                        let lp_tag = if ac.loop_clip { " [LOOP]" } else { "" }
+                        let sy_tag = if ac.source_bpm > 20.0 { " [SYNC]" } else { "" }
+                        let pt_tag = if std.f32.abs(ac.pitch_semitones) > 0.05 { " [${fmt_f1(ac.pitch_semitones)}st]" } else { "" }
+                        let _ = v.paint_text("${aname}${rev_tag}${lp_tag}${sy_tag}${pt_tag}", ui.PaintText {
                             at: ui.Rect { x: vis_x + 5.0, y: ly + 4.0, w: vis_w - 10.0, h: 13.0 },
                             color: c_text_pri(),
                             font: f_micro(),

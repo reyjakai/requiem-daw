@@ -237,6 +237,7 @@ pub enum SamplerParamId {
     Gain
     Pitch
     Decay
+    FilterCutoff
 }
 
 @derive(Copy, Eq)
@@ -408,7 +409,11 @@ pub enum Msg {
     BounceSelectedTrackToAudio
     SetAudioClipParam { clip_idx: u64, param: u8, norm: f32 }
     ToggleAudioClipReverse { clip_idx: u64 }
+    ToggleAudioClipLoop { clip_idx: u64 }
+    ToggleAudioClipTempoSync { clip_idx: u64 }
     NormalizeAudioClip { clip_idx: u64 }
+    ToggleMixerBuses
+    CycleTrackBusIdx { idx: u64 }
 
     // Homemade FX Rack & Master Bus editing
     ToggleFx { which: FxToggleId }
@@ -455,6 +460,7 @@ pub enum Msg {
     SetSamplerDrum { drum: requiem_core.BuiltinDrum }
     ApplyDrumToSelected { drum: requiem_core.BuiltinDrum }
     ToggleSamplerOneShot
+    ToggleSamplerReverse
     ToggleSamplerDrumMap
     StampDrumGroove { kind: requiem_core.DrumGrooveKind }
     SetSamplerParam { param: SamplerParamId, norm: f32 }
@@ -585,6 +591,7 @@ pub struct DawState {
     pub show_step_seq: bool = false
     pub step_seq_bar: u64 = 0u64
     pub show_mixer: bool = true
+    pub show_mixer_buses: bool = false
     pub show_inspector: bool = true
     pub show_synth_rack: bool = false
     pub synth_rack_tab: SynthRackTab = SynthRackTab.OscTimbre
@@ -1545,7 +1552,7 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
 
                 let left_w: f32 = (if s.show_browser { 224.0 } else { 0.0 }) + 224.0
                 let right_x: f32 = win_w - (if s.show_inspector { 268.0 } else { 0.0 })
-                let mixer_h: f32 = if s.show_mixer { 164.0 } else { 0.0 }
+                let mixer_h: f32 = if s.show_mixer { 174.0 } else { 0.0 }
                 let mixer_top: f32 = win_h - 24.0 - mixer_h
                 let pl_h: f32 = if s.show_playlist {
                     std.f32.clamp(22.0 + s.core.project.tracks.len().to_f32() * 22.0 + 4.0, 96.0, 198.0) + 26.0
@@ -2361,6 +2368,8 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 } else if param == 3u8 {
                     let max_off = std.f64.max(s.core.audio_clip_duration_sec(tid, sidx) - 0.1, 1.0)
                     s.core.project.tracks[s.selected_track].audio_clips[clip_idx].offset_sec = v.to_f64() * max_off
+                } else if param == 4u8 {
+                    s.core.project.tracks[s.selected_track].audio_clips[clip_idx].pitch_semitones = std.f32.round((v * 24.0 - 12.0) * 2.0) * 0.5
                 }
                 s.autosave_dirty = true
                 s.project_dirty = true
@@ -2372,6 +2381,40 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 let cur = s.core.project.tracks[s.selected_track].audio_clips[clip_idx].reversed
                 s.core.project.tracks[s.selected_track].audio_clips[clip_idx].reversed = !cur
                 s.status_msg = if !cur { "Audio Clip Reversed (awesome for cymbal swells & transitions!)" } else { "Audio Clip Forward playback restored" }
+            }
+        }
+        .ToggleAudioClipLoop { clip_idx } => {
+            if s.selected_track < s.core.project.tracks.len() && clip_idx < s.core.project.tracks[s.selected_track].audio_clips.len() {
+                s.push_undo()
+                let cur = s.core.project.tracks[s.selected_track].audio_clips[clip_idx].loop_clip
+                s.core.project.tracks[s.selected_track].audio_clips[clip_idx].loop_clip = !cur
+                s.status_msg = if !cur { "Audio Clip Loop-Tiling: ON (drag right edge to repeat seamlessly!)" } else { "Audio Clip Loop-Tiling: OFF" }
+            }
+        }
+        .ToggleAudioClipTempoSync { clip_idx } => {
+            if s.selected_track < s.core.project.tracks.len() && clip_idx < s.core.project.tracks[s.selected_track].audio_clips.len() {
+                s.push_undo()
+                let cur = s.core.project.tracks[s.selected_track].audio_clips[clip_idx].source_bpm
+                if cur > 20.0 {
+                    s.core.project.tracks[s.selected_track].audio_clips[clip_idx].source_bpm = 0.0
+                    s.status_msg = "Audio Clip Tempo-Sync: OFF (free 1:1 playback)"
+                } else {
+                    let b = s.core.project.bpm_at(s.core.project.tracks[s.selected_track].audio_clips[clip_idx].start_beat)
+                    s.core.project.tracks[s.selected_track].audio_clips[clip_idx].source_bpm = b
+                    s.status_msg = "Audio Clip Tempo-Synced to ${fmt_f1(b.to_f32())} BPM (follows project BPM changes!)"
+                }
+            }
+        }
+        .ToggleMixerBuses => {
+            s.show_mixer_buses = !s.show_mixer_buses
+            s.status_msg = if s.show_mixer_buses { "Mixer Sub-Bus Dock ON (Drum / Guitar / VGM Buses)" } else { "Mixer Sub-Bus Dock hidden" }
+        }
+        .CycleTrackBusIdx { idx } => {
+            if idx < s.core.project.tracks.len() {
+                s.push_undo()
+                let nb = (s.core.project.tracks[idx].bus + 1u8) % 4u8
+                s.core.project.tracks[idx].bus = nb
+                s.status_msg = "Routed '${s.core.project.tracks[idx].name}' -> ${requiem_core.mix_bus_label(nb)}"
             }
         }
         .NormalizeAudioClip { clip_idx } => {
@@ -2957,6 +3000,8 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 .AuxDlyFb => s.core.project.master_fx.aux_delay_fb = v * 0.84
                 .RefGainDb => s.core.project.master_fx.ref_gain_db = -18.0 + v * 24.0
             }
+            s.project_dirty = true
+            s.autosave_dirty = true
         }
         .ApplyMasterPreset { kind } => {
             let prev = s.core.project.master_fx
@@ -3283,15 +3328,29 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
         .ToggleSamplerOneShot => {
             if s.selected_track < s.core.project.tracks.len() {
                 if s.core.project.tracks[s.selected_track].instrument is .Sampler { params } {
+                    s.push_undo()
                     let next = params.clone()
                     next.one_shot = !next.one_shot
                     s.core.project.tracks[s.selected_track].instrument = .Sampler { params: move next }
                 }
             }
         }
+        .ToggleSamplerReverse => {
+            if s.selected_track < s.core.project.tracks.len() {
+                if s.core.project.tracks[s.selected_track].instrument is .Sampler { params } {
+                    s.push_undo()
+                    let next = params.clone()
+                    next.reverse_sample = !next.reverse_sample
+                    let on = next.reverse_sample
+                    s.core.project.tracks[s.selected_track].instrument = .Sampler { params: move next }
+                    s.status_msg = if on { "Sampler WAV Reverse: ON" } else { "Sampler WAV Reverse: OFF" }
+                }
+            }
+        }
         .ToggleSamplerDrumMap => {
             if s.selected_track < s.core.project.tracks.len() {
                 if s.core.project.tracks[s.selected_track].instrument is .Sampler { params } {
+                    s.push_undo()
                     let next = params.clone()
                     next.drum_map_mode = !next.drum_map_mode
                     if next.drum_map_mode {
@@ -3331,8 +3390,11 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                         .Gain => next.gain = v * 2.0
                         .Pitch => next.pitch_semitones = v * 24.0 - 12.0
                         .Decay => next.decay = 0.05 + v * 1.45
+                        .FilterCutoff => next.filter_cutoff = 180.0 * std.f32.exp2(v * 6.6438)
                     }
                     s.core.project.tracks[s.selected_track].instrument = .Sampler { params: move next }
+                    s.project_dirty = true
+                    s.autosave_dirty = true
                 }
             }
         }
@@ -3850,7 +3912,12 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 if target_cid > 0u64 {
                     s.push_undo()
                     if target_is_audio {
-                        if s.core.project.split_audio_clip_at(s.selected_track, target_cid, split_b) is .Some(new_cid) {
+                        let ac_sidx: u64 = 0u64
+                        for ac in s.core.project.tracks[s.selected_track].audio_clips {
+                            if ac.id == target_cid { ac_sidx = ac.sample_idx; break }
+                        }
+                        let sdur = s.core.audio_clip_duration_sec(s.core.project.tracks[s.selected_track].id, ac_sidx)
+                        if s.core.project.split_audio_clip_at(s.selected_track, target_cid, split_b, sdur) is .Some(new_cid) {
                             s.selected_clip_id = .Some(new_cid)
                             s.status_msg = "Split Audio Clip at beat ${split_b.to_u64()} (sample-accurate offset!)"
                         }
@@ -3916,6 +3983,9 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                         fade_in_sec: ac.fade_in_sec,
                         fade_out_sec: ac.fade_out_sec,
                         reversed: ac.reversed,
+                        pitch_semitones: ac.pitch_semitones,
+                        source_bpm: ac.source_bpm,
+                        loop_clip: ac.loop_clip,
                     })
                     if n_st + ac.length_beats > s.core.project.loop_end_beat {
                         s.core.project.loop_end_beat = n_st + ac.length_beats

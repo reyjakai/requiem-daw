@@ -965,7 +965,10 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                             draw_pill(mut v, "g_tf", "Tom Fill", false, c_emerald(), .StampDrumGroove { kind: .TomFill })
                         }
                         draw_pill(mut v, "load_wav_btn", "Load WAV Sample...", false, c_crimson(), .LoadTrackWav)
-                        draw_pill(mut v, "os_tog", if params.one_shot { "One-Shot Mode: ON" } else { "One-Shot Mode: OFF" }, params.one_shot, c_emerald(), .ToggleSamplerOneShot)
+                        v.row("sm_tog_r", ui.Box { gap: 4.0 }) { mut v =>
+                            draw_pill(mut v, "os_tog", if params.one_shot { "One-Shot: ON" } else { "One-Shot: OFF" }, params.one_shot, c_emerald(), .ToggleSamplerOneShot)
+                            draw_pill(mut v, "rv_tog", if params.reverse_sample { "Reverse: ON" } else { "Reverse" }, params.reverse_sample, c_amber(), .ToggleSamplerReverse)
+                        }
 
                         v.text("dr_sec", "BUILT-IN DRUM VOICES", sec_st)
                         let drums = requiem_core.BuiltinDrum.all()
@@ -986,6 +989,11 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                         v.row("sm_d", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
                             v.text("l", "Decay", dim_st)
                             draw_h_slider(mut v, "s", 130.0, (params.decay - 0.05) / 1.45, c_emerald()) { vn => .SetSamplerParam { param: .Decay, norm: vn } }
+                        }
+                        v.row("sm_fc", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("l", "LPF (${params.filter_cutoff.to_u64()}Hz)", dim_st)
+                            let fc_n = std.f32.clamp(std.f32.log2(std.f32.max(params.filter_cutoff, 180.0) / 180.0) / 6.6438, 0.0, 1.0)
+                            draw_h_slider(mut v, "s", 104.0, fc_n, c_crimson()) { vn => .SetSamplerParam { param: .FilterCutoff, norm: vn } }
                         }
                     }
                     .Vst { params } => {
@@ -1088,18 +1096,23 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                                 pad: ui.Insets { left: 6.0, top: 4.0, right: 6.0, bottom: 4.0 },
                             })
                             v.col("ac_box_${ci}", ui.Box { gap: 3.0, style: ac_card }) { mut v =>
-                                v.row("ac_h_${ci}", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
-                                    v.text("t", "${nm} (${fmt_f1(ac.length_beats.to_f32())}b)", dim_st)
-                                    v.row("ab", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
-                                        draw_pill(mut v, "ac_rv_${ci}", "Rev", ac.reversed, c_crimson_hi(), .ToggleAudioClipReverse { clip_idx: ci })
-                                        let is_norm = std.f32.abs(ac.norm_gain - 1.0) > 0.005
-                                        draw_pill(mut v, "ac_nm_${ci}", "Norm", is_norm, c_emerald(), .NormalizeAudioClip { clip_idx: ci })
-                                    }
+                                v.text("ac_t_${ci}", "${nm} (${fmt_f1(ac.length_beats.to_f32())}b)", dim_st)
+                                v.row("ab_${ci}", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                                    draw_pill(mut v, "ac_lp_${ci}", "Loop", ac.loop_clip, c_amber(), .ToggleAudioClipLoop { clip_idx: ci })
+                                    draw_pill(mut v, "ac_sy_${ci}", if ac.source_bpm > 20.0 { "Sync" } else { "Free" }, ac.source_bpm > 20.0, c_emerald(), .ToggleAudioClipTempoSync { clip_idx: ci })
+                                    draw_pill(mut v, "ac_rv_${ci}", "Rev", ac.reversed, c_crimson_hi(), .ToggleAudioClipReverse { clip_idx: ci })
+                                    let is_norm = std.f32.abs(ac.norm_gain - 1.0) > 0.005
+                                    draw_pill(mut v, "ac_nm_${ci}", "Norm", is_norm, c_emerald(), .NormalizeAudioClip { clip_idx: ci })
                                 }
                                 v.row("ac_g_${ci}", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
                                     v.text("l", "Gain", dim_st)
                                     draw_h_slider(mut v, "s", 110.0, ac.gain * 0.5, c_emerald()) { vn => .SetAudioClipParam { clip_idx: ci, param: 0u8, norm: vn } }
                                     v.text("v", fmt_f2(ac.gain), dim_st)
+                                }
+                                v.row("ac_pt_${ci}", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                                    v.text("l", "Pitch", dim_st)
+                                    draw_h_slider(mut v, "s", 110.0, (ac.pitch_semitones + 12.0) / 24.0, c_crimson_hi()) { vn => .SetAudioClipParam { clip_idx: ci, param: 4u8, norm: vn } }
+                                    v.text("v", "${fmt_f1(ac.pitch_semitones)}st", dim_st)
                                 }
                                 v.row("ac_fi_${ci}", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
                                     v.text("l", "Fade In", dim_st)
@@ -1144,8 +1157,9 @@ pub fn draw_mixer(s: DawState, mut v: ui.View<Msg>) {
     let db_st = v.style(ui.Style { color: .Some(c_text_sec()), font: f_micro_mono() })
 
     let vp_w = v.width()
-    let avail_w = std.f32.max(vp_w - 132.0, 240.0)
-    let strip_w: f32 = 84.0
+    let bus_dock_w: f32 = if s.show_mixer_buses { 210.0 } else { 0.0 }
+    let avail_w = std.f32.max(vp_w - 132.0 - bus_dock_w, 220.0)
+    let strip_w: f32 = 88.0
     let max_vis = std.num.max(std.f32.floor(avail_w / (strip_w + 6.0)).to_u64(), 1u64)
     let total_tr = s.core.project.tracks.len()
     let max_start = if total_tr > max_vis { total_tr - max_vis } else { 0u64 }
@@ -1156,7 +1170,8 @@ pub fn draw_mixer(s: DawState, mut v: ui.View<Msg>) {
         v.row("mx_hdr", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
             v.row("mx_hl", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
                 v.text("mx_ttl", "MIXER CONSOLE", hdr_st)
-                v.text("mx_hint", "Drag faders & rotary pan dials  |  Wheel over mixer to scroll channels (${start_ix + 1u64}-${end_ix} of ${total_tr})", dim_st)
+                draw_pill(mut v, "mx_bus_tog", if s.show_mixer_buses { "Buses: ON" } else { "Buses" }, s.show_mixer_buses, c_amber(), .ToggleMixerBuses)
+                v.text("mx_hint", "Click Bus badge (M/DRM/GTR/VGM) to route  |  Channels ${start_ix + 1u64}-${end_ix} of ${total_tr}", dim_st)
             }
             if total_tr > max_vis {
                 v.row("mx_nav", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
@@ -1176,7 +1191,7 @@ pub fn draw_mixer(s: DawState, mut v: ui.View<Msg>) {
                         border: .Some(if is_sel { c_crimson() } else { c_border() }),
                         border_w: 1.0,
                         radius: 5.0,
-                        pad: ui.Insets { left: 6.0, top: 5.0, right: 6.0, bottom: 5.0 },
+                        pad: ui.Insets { left: 6.0, top: 4.0, right: 6.0, bottom: 4.0 },
                     })
                     let nm_st = v.style(ui.Style { color: .Some(c_text_pri()), font: f_micro() })
                     let pk_l = if ti < s.core.track_peaks_l.len() { s.core.track_peaks_l[ti] } else { 0.0 }
@@ -1187,34 +1202,48 @@ pub fn draw_mixer(s: DawState, mut v: ui.View<Msg>) {
                         v.rect("cap", ui.Box { w: .Fill, h: .Fixed { pt: 3.0 }, style: cap_st })
                         v.text("nm", tr.name, nm_st)
 
-                        v.row("mid", ui.Box { align: .Center, justify: .Center, gap: 5.0 }) { mut v =>
-                            draw_v_fader(mut v, "fad", 22.0, 68.0, tr.volume / 1.25, rgb_color(tr.color, 0.95)) { vn =>
+                        v.row("mid", ui.Box { align: .Center, justify: .Center, gap: 3.0 }) { mut v =>
+                            draw_v_fader(mut v, "fad", 22.0, 62.0, tr.volume / 1.25, rgb_color(tr.color, 0.95)) { vn =>
                                 .SetTrackVolume { idx: ti, norm: vn }
                             }
-                            draw_vu_meter(mut v, "vu", 12.0, 68.0, pk_l, pk_r)
+                            draw_vu_meter(mut v, "vu", 12.0, 62.0, pk_l, pk_r)
                             draw_rotary_knob(mut v, "pan", "", 22.0, (tr.pan + 1.0) * 0.5, rgb_color(tr.color, 0.90)) { vn =>
                                 .SetTrackPan { idx: ti, norm: vn }
                             }
                         }
 
-                        v.text("db", fmt_db(tr.volume), db_st)
+                        v.row("mx_meta", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("db", fmt_db(tr.volume), db_st)
+                            let bus_col = match tr.bus { 1u8 => c_crimson_hi(), 2u8 => c_amber(), 3u8 => c_emerald(), _ => c_text_dim() }
+                            let bus_st = v.style(ui.Style {
+                                bg: .Some(if tr.bus > 0u8 { c_raised() } else { c_well() }),
+                                hover_bg: .Some(c_hover()),
+                                border: .Some(bus_col),
+                                border_w: 1.0,
+                                color: .Some(bus_col),
+                                font: f_micro_mono(),
+                                pad: ui.Insets { left: 3.0, top: 0.5, right: 3.0, bottom: 0.5 },
+                                radius: 2.0,
+                            })
+                            v.button_styled("bus", requiem_core.mix_bus_short(tr.bus), bus_st, .CycleTrackBusIdx { idx: ti })
+                        }
 
-                        v.row("ms", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+                        v.row("ms", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
                             let m_st = v.style(ui.Style {
                                 bg: .Some(if tr.mute { c_crimson() } else { c_raised() }),
                                 color: .Some(if tr.mute { c_text_pri() } else { c_text_sec() }),
                                 font: f_micro(),
-                                pad: ui.Insets { left: 6.0, top: 1.5, right: 6.0, bottom: 1.5 },
+                                pad: ui.Insets { left: 5.0, top: 1.5, right: 5.0, bottom: 1.5 },
                                 radius: 3.0,
                             })
                             let s_st = v.style(ui.Style {
                                 bg: .Some(if tr.solo { c_amber() } else { c_raised() }),
                                 color: .Some(if tr.solo { c_well() } else { c_text_sec() }),
                                 font: f_micro(),
-                                pad: ui.Insets { left: 6.0, top: 1.5, right: 6.0, bottom: 1.5 },
+                                pad: ui.Insets { left: 5.0, top: 1.5, right: 5.0, bottom: 1.5 },
                                 radius: 3.0,
                             })
-                            let fx_on = tr.fx.any_active()
+                            let fx_on = tr.fx.any_active() || tr.send_reverb > 0.01 || tr.send_delay > 0.01
                             let fx_st = v.style(ui.Style {
                                 bg: .Some(if fx_on { c_amber_bg() } else { c_raised() }),
                                 hover_bg: .Some(c_hover()),
@@ -1222,7 +1251,7 @@ pub fn draw_mixer(s: DawState, mut v: ui.View<Msg>) {
                                 border_w: 1.0,
                                 color: .Some(if fx_on { c_amber() } else { c_text_dim() }),
                                 font: f_micro(),
-                                pad: ui.Insets { left: 4.0, top: 2.0, right: 4.0, bottom: 2.0 },
+                                pad: ui.Insets { left: 4.0, top: 1.5, right: 4.0, bottom: 1.5 },
                                 radius: 3.0,
                             })
                             v.button_styled("fx", "FX", fx_st, .OpenTrackFx { idx: ti })
@@ -1244,6 +1273,38 @@ pub fn draw_mixer(s: DawState, mut v: ui.View<Msg>) {
                             if d != 0 { .Send(.MixerScroll { delta: d }) } else { .Pass }
                         }
                         _ => .Pass
+                    }
+                }
+            }
+
+            // Optional Collapsible Console Sub-Bus Dock (DRUM / GUITAR / VGM Bus Faders right beside Master!)
+            if s.show_mixer_buses {
+                let mf = s.core.project.master_fx
+                let bus_card = v.style(ui.Style {
+                    bg: .Some(c_panel()),
+                    border: .Some(c_border()),
+                    border_w: 1.0,
+                    radius: 5.0,
+                    pad: ui.Insets { left: 5.0, top: 4.0, right: 5.0, bottom: 4.0 },
+                })
+                let b_ttl_d = v.style(ui.Style { color: .Some(c_crimson_hi()), font: f_micro_mono() })
+                let b_ttl_g = v.style(ui.Style { color: .Some(c_amber()), font: f_micro_mono() })
+                let b_ttl_v = v.style(ui.Style { color: .Some(c_emerald()), font: f_micro_mono() })
+                v.row("mx_buses", ui.Box { w: .Fixed { pt: 204.0 }, h: .Fill, gap: 4.0 }) { mut v =>
+                    v.col("mb_drm", ui.Box { w: .Fixed { pt: 64.0 }, h: .Fill, align: .Center, justify: .SpaceBetween, style: bus_card }) { mut v =>
+                        v.text("t", "DRM BUS", b_ttl_d)
+                        draw_v_fader(mut v, "f", 22.0, 74.0, mf.drum_bus_vol / 1.5, c_crimson_hi()) { vn => .SetMasterParam { param: .DrumBusVol, norm: vn } }
+                        v.text("v", fmt_db(mf.drum_bus_vol), db_st)
+                    }
+                    v.col("mb_gtr", ui.Box { w: .Fixed { pt: 64.0 }, h: .Fill, align: .Center, justify: .SpaceBetween, style: bus_card }) { mut v =>
+                        v.text("t", "GTR BUS", b_ttl_g)
+                        draw_v_fader(mut v, "f", 22.0, 74.0, mf.guitar_bus_vol / 1.5, c_amber()) { vn => .SetMasterParam { param: .GuitarBusVol, norm: vn } }
+                        v.text("v", fmt_db(mf.guitar_bus_vol), db_st)
+                    }
+                    v.col("mb_vgm", ui.Box { w: .Fixed { pt: 64.0 }, h: .Fill, align: .Center, justify: .SpaceBetween, style: bus_card }) { mut v =>
+                        v.text("t", "VGM BUS", b_ttl_v)
+                        draw_v_fader(mut v, "f", 22.0, 74.0, mf.synth_bus_vol / 1.5, c_emerald()) { vn => .SetMasterParam { param: .SynthBusVol, norm: vn } }
+                        v.text("v", fmt_db(mf.synth_bus_vol), db_st)
                     }
                 }
             }
