@@ -560,6 +560,8 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                 draw_pill(mut v, "pr_tab", "Tab", s.show_guitar_tab, c_amber(), .ToggleGuitarTab)
                 if s.show_guitar_tab {
                     draw_pill(mut v, "pr_tun", s.guitar_tuning.label(), true, c_emerald(), .CycleGuitarTuning)
+                    draw_pill(mut v, "pr_fm", "-", false, c_crimson(), .StepTabFret { delta: -1 })
+                    draw_pill(mut v, "pr_fv", "F:${s.tab_fret_cursor}", s.tab_fret_cursor > 0u8, c_amber(), .StepTabFret { delta: 1 })
                 }
                 v.text("pr_scl_lbl", "Scale:", dim_st)
                 draw_pill(mut v, "pr_sroot", root_name(s.scale_root), s.scale_kind != .Off, c_crimson(), .CycleScaleRoot)
@@ -593,6 +595,11 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                     draw_pill(mut v, "pt_flp", "Flip", false, c_emerald(), .ApplyPrTool { kind: .FlipVertical })
                     draw_pill(mut v, "pt_2x", "2x", false, c_crimson(), .ApplyPrTool { kind: .DoubleTime })
                     draw_pill(mut v, "pt_hx", "1/2", false, c_crimson(), .ApplyPrTool { kind: .HalfTime })
+                    draw_pill(mut v, "pt_art", "Art", false, c_amber(), .CycleSelectedArticulation)
+                    draw_pill(mut v, "pt_e5", "E(5,16)", false, c_crimson_hi(), .StampEuclidean { preset: .Djent5_16 })
+                    draw_pill(mut v, "pt_e7", "E(7,16)", false, c_emerald(), .StampEuclidean { preset: .Prog7_16 })
+                    draw_pill(mut v, "pt_e3", "E(3,8)", false, c_amber(), .StampEuclidean { preset: .Tresillo3_8 })
+                    draw_pill(mut v, "pt_e12", "E(5,12)", false, c_crimson(), .StampEuclidean { preset: .Triplet5_12 })
                 }
                 v.row("pr_tl_r2", ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
                     v.row("pr_tl_ed", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
@@ -878,6 +885,12 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                             note_sel_border
                         } else if n.slide {
                             c_text_pri()
+                        } else if n.articulation == 1u8 {
+                            c_amber()
+                        } else if n.articulation == 2u8 {
+                            c_text_dim()
+                        } else if n.articulation == 3u8 {
+                            c_emerald()
                         } else {
                             note_border
                         }
@@ -885,7 +898,7 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                             at: ui.Rect { x: nx, y: ny + 1.0, w: nw, h: row_h - 2.0 },
                             fill: n_fill,
                             radius: 2.5,
-                            border_w: if is_sel || n.slide { 1.5 } else { 1.0 },
+                            border_w: if is_sel || n.slide || n.articulation != 0u8 { 1.5 } else { 1.0 },
                             border_color: n_border,
                         })
                         if n.slide {
@@ -902,7 +915,13 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                             } else {
                                 requiem_core.note_name(n.pitch)
                             }
-                            let lbl = if n.slide { "${base_lbl} /" } else { base_lbl }
+                            let art_tag = match n.articulation {
+                                1u8 => " PM"
+                                2u8 => " X"
+                                3u8 => " H"
+                                _ => ""
+                            }
+                            let lbl = if n.slide { "${base_lbl} /" } else { "${base_lbl}${art_tag}" }
                             let _ = v.paint_text(lbl, ui.PaintText {
                                 at: ui.Rect { x: nx + 3.0, y: ny + 1.5, w: nw - 10.0, h: row_h - 2.0 },
                                 color: ui.Color.srgb(14u8, 16u8, 22u8, 1.0),
@@ -1159,19 +1178,25 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                             if requiem_core.assign_guitar_fret(n.pitch, s.guitar_tuning) is .Some(pos) {
                                 let sy = 5.0 + pos.0.to_f32() * str_h
                                 let is_sel = s.selected_notes.contains(n.id)
-                                let is_pm = n.duration_beats <= 0.25 && !n.slide
-                                let fret_txt = if n.slide { "${pos.1}/" } else { "${pos.1}" }
-                                let box_w: f32 = if fret_txt.len() >= 2u64 { 20.0 } else { 15.0 }
+                                let is_pm = n.articulation == 1u8
+                                let is_dead = n.articulation == 2u8
+                                let is_harm = n.articulation == 3u8
+                                let fret_txt = if is_dead { "X" }
+                                    else if is_harm { "<${pos.1}>" }
+                                    else if n.slide { "${pos.1}/" }
+                                    else if is_pm { "${pos.1}P" }
+                                    else { "${pos.1}" }
+                                let box_w: f32 = if fret_txt.len() >= 3u64 { 26.0 } else if fret_txt.len() >= 2u64 { 20.0 } else { 15.0 }
                                 let _ = v.paint_rect(ui.PaintRect {
                                     at: ui.Rect { x: nx - 1.0, y: sy, w: box_w, h: str_h - 1.0 },
-                                    fill: if is_sel { c_crimson() } else if n.slide { c_amber() } else if is_pm { ui.Color.srgb(46u8, 32u8, 42u8, 1.0) } else { c_panel() },
+                                    fill: if is_sel { c_crimson() } else if is_harm { c_emerald() } else if n.slide { c_amber() } else if is_pm || is_dead { ui.Color.srgb(46u8, 32u8, 42u8, 1.0) } else { c_panel() },
                                     radius: 2.0,
                                     border_w: 1.0,
-                                    border_color: if is_sel { c_text_pri() } else if is_pm { c_crimson_hi() } else { c_border_hi() },
+                                    border_color: if is_sel { c_text_pri() } else if is_pm || is_dead { c_crimson_hi() } else { c_border_hi() },
                                 })
                                 let _ = v.paint_text(fret_txt, ui.PaintText {
                                     at: ui.Rect { x: nx + 2.0, y: sy + 0.5, w: box_w - 2.0, h: str_h - 1.0 },
-                                    color: if n.slide { c_well() } else { c_text_pri() },
+                                    color: if n.slide || is_harm { c_well() } else { c_text_pri() },
                                     font: f_micro_mono(),
                                 })
                             }
@@ -1185,12 +1210,19 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                             fill: c_emerald(),
                         })
                     }
+                    let fret_cur = s.tab_fret_cursor
                     v.on_input { move ev =>
                         match ev.kind {
                             .Down { button: .Left, .. } => {
                                 let beat = std.f64.max(((ev.x + scroll_x) / std.f32.max(zoom_x, 1.0)).to_f64(), 0.0)
                                 let sidx = std.num.clamp(std.f32.floor(std.f32.max(ev.y - 5.0, 0.0) / str_h).to_u64(), 0u64, n_str - 1u64)
-                                .Send(.TabClickNote { beat, pitch: str_pitches[sidx] })
+                                let p = std.num.min(str_pitches[sidx].to_u64() + fret_cur.to_u64(), 108u64).to_u8()
+                                .Send(.TabClickNote { beat, pitch: p })
+                            }
+                            .Down { button: .Right, .. } => {
+                                let beat = std.f64.max(((ev.x + scroll_x) / std.f32.max(zoom_x, 1.0)).to_f64(), 0.0)
+                                let sidx = std.num.clamp(std.f32.floor(std.f32.max(ev.y - 5.0, 0.0) / str_h).to_u64(), 0u64, n_str - 1u64)
+                                .Send(.TabEraseNote { beat, string_idx: sidx })
                             }
                             .Up { .. } => .Send(.AuditionStop)
                             _ => .Pass

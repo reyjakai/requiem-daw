@@ -1,0 +1,332 @@
+namespace requiem_core
+
+// Hardware-accurate Sega Genesis / Mega Drive `.vgm` (v1.70) Binary Exporter!
+// Converts a RequiemDAW Project into a genuine YM2612 (6x 4-Op FM channels) + SN76489 (PSG/Noise drums)
+// VGM v1.70 stream playable in DefleMask, Furnace, foobar2000/vgmplay, BlastEm, and real Sega Genesis hardware!
+
+@derive(Copy)
+priv struct VgmEvent {
+    sample_time: u64
+    kind: u8       // 0 = YM2612 NoteOff, 1 = PSG Drum Off, 2 = YM2612 NoteOn, 3 = PSG Drum On (Offs ALWAYS sort before Ons!)
+    ch: u8         // 0..5 for YM2612, 0..3 for PSG
+    pitch: u8
+    vel: u8
+}
+
+priv fn vgm_write_ym(mut d: std.bytes.Bytes, ch: u8, reg: u8, val: u8) {
+    let port_cmd: u8 = if ch < 3u8 { 0x52u8 } else { 0x53u8 }
+    d.push_byte(port_cmd)
+    d.push_byte(reg)
+    d.push_byte(val)
+}
+
+priv fn vgm_write_psg(mut d: std.bytes.Bytes, val: u8) {
+    d.push_byte(0x50u8)
+    d.push_byte(val)
+}
+
+priv fn vgm_write_wait(mut d: std.bytes.Bytes, samples: u64) {
+    let rem = samples
+    while rem > 0u64 {
+        if rem == 735u64 {
+            d.push_byte(0x62u8) // Exact 60 Hz NTSC frame wait!
+            rem = 0u64
+        } else if rem <= 16u64 {
+            d.push_byte((0x70u8 + (rem - 1u64).to_u8()))
+            rem = 0u64
+        } else {
+            let chunk = std.num.min(rem, 65535u64).to_u16()
+            d.push_byte(0x61u8)
+            d.push_u16_le(chunk)
+            rem -= chunk.to_u64()
+        }
+    }
+}
+
+/// Program a musical 4-Op YM2612 FM patch on channel `ch` (0..5) derived from RequiemSynth's FM parameters!
+/// Returns the programmed YM2612 algorithm (0..7) so velocity TL updates scale ALL carrier operators cleanly.
+priv fn vgm_load_ym_patch(mut d: std.bytes.Bytes, ch: u8, sp: SynthParams) -> u8 {
+    let c = ch % 3u8
+    let algo: u8 = match sp.fm_algo % 4u8 {
+        1u8 => 0u8 // Serial 4-op stack (Carrier: Op4)
+        2u8 => 4u8 // Dual 2-op Genesis Slap/Bass pair (Carriers: Op2 + Op4!)
+        3u8 => 5u8 // 1-mod -> 3-carriers OPL3/Brass (Carriers: Op2 + Op3 + Op4!)
+        _ => 2u8   // Rich harmonic lead (Carrier: Op4)
+    }
+    let fb = std.num.clamp(std.f32.round(std.f32.clamp(sp.fm_feedback, 0.0, 1.0) * 7.0).to_u64(), 0u64, 7u64).to_u8()
+    // 0xB0+c: FB (bits 5..3) | ALGO (bits 2..0)
+    vgm_write_ym(mut d, ch, 0xB0u8 + c, (fb << 3u8) | algo)
+    // 0xB4+c: L+R stereo enable (0xC0)
+    vgm_write_ym(mut d, ch, 0xB4u8 + c, 0xC0u8)
+
+    let mod_mul = std.num.clamp(std.f32.round(std.f32.clamp(sp.fm_ratio, 0.5, 12.0)).to_u64(), 1u64, 12u64).to_u8()
+    let mod_tl = std.num.clamp(44u64 - std.f32.round(std.f32.clamp(sp.fm_amount, 0.0, 1.0) * 32.0).to_u64(), 8u64, 48u64).to_u8()
+    let car_ar = std.num.clamp(31u64 - std.f32.round(std.f32.clamp(sp.attack * 24.0, 0.0, 18.0)).to_u64(), 12u64, 31u64).to_u8()
+    let car_dr = std.num.clamp(std.f32.round((1.0 - std.f32.clamp(sp.sustain, 0.0, 1.0)) * 18.0).to_u64(), 2u64, 22u64).to_u8()
+    let car_rr = std.num.clamp(12u64 - std.f32.round(std.f32.clamp(sp.release * 8.0, 0.0, 9.0)).to_u64(), 3u64, 14u64).to_u8()
+
+    // 4 YM2612 operator register offsets: [Op1=0x00, Op3=0x04, Op2=0x08, Op4=0x0C]
+    // Ensure ALL carriers for the selected algorithm have mul = 1 and clean carrier TL!
+    let op_offs: [u8] = [0x00u8, 0x04u8, 0x08u8, 0x0Cu8]
+    let op2_is_car = algo == 4u8 || algo == 5u8
+    let op3_is_car = algo == 5u8
+    let muls: [u8] = [
+        mod_mul,
+        if op3_is_car { 1u8 } else { 1u8 },
+        if op2_is_car { 1u8 } else { std.num.min(mod_mul * 2u8, 15u8) },
+        1u8,
+    ]
+    let tls: [u8] = [
+        mod_tl,
+        if op3_is_car { 12u8 } else { mod_tl + 6u8 },
+        if op2_is_car { 12u8 } else { mod_tl + 4u8 },
+        10u8,
+    ]
+    let dts: [u8] = [0x10u8, 0x30u8, 0x50u8, 0x00u8]
+    for oi in 0..4u64 {
+        let o = op_offs[oi] + c
+        vgm_write_ym(mut d, ch, 0x30u8 + o, dts[oi] | (muls[oi] & 0x0Fu8)) // DT / MUL
+        vgm_write_ym(mut d, ch, 0x40u8 + o, tls[oi] & 0x7Fu8)             // Total Level
+        vgm_write_ym(mut d, ch, 0x50u8 + o, 0x40u8 | (car_ar & 0x1Fu8))   // RS / AR
+        vgm_write_ym(mut d, ch, 0x60u8 + o, car_dr & 0x1Fu8)              // AM / D1R
+        vgm_write_ym(mut d, ch, 0x70u8 + o, 2u8)                          // D2R
+        vgm_write_ym(mut d, ch, 0x80u8 + o, 0x20u8 | (car_rr & 0x0Fu8))   // SL / RR
+        vgm_write_ym(mut d, ch, 0x90u8 + o, 0u8)                          // SSG-EG off
+    }
+    algo
+}
+
+/// Compute exact NTSC Sega Genesis YM2612 `(block 0..7, fnum 0..2047)` for any MIDI pitch!
+/// Formula: fnum = (144 * freq * 2^20 / 7670454) / 2^(block - 1)
+priv fn midi_to_ym2612_fnum(pitch: u8) -> (u8, u16) {
+    let freq = 440.0 * std.f64.exp2((pitch.to_f64() - 69.0) / 12.0)
+    let block: i32 = std.num.clamp((pitch.to_i32() / 12) - 1, 0, 7)
+    let scale = std.f64.exp2((20 - (block - 1)).to_f64())
+    let fnum_f = (144.0 * freq * scale) / 7670454.0
+    let fnum = std.num.clamp(std.f64.round(fnum_f).to_u64(), 1u64, 2047u64).to_u16()
+    (block.to_u8(), fnum)
+}
+
+/// Export a RequiemDAW Project to a valid hardware-playable `.vgm` (v1.70, YM2612 + SN76489) byte vector!
+pub fn export_vgm_bytes(project: Project) -> Vec<u8> {
+    let sr: f64 = 44100.0
+    let total_beats = std.f64.max(project.loop_end_beat, 4.0)
+    let total_sec = project.beat_to_seconds(total_beats)
+    let total_samples = std.num.max(std.f64.round(total_sec * sr).to_u64(), 4410u64)
+    let do_loop = project.loop_enabled && project.loop_start_beat < total_beats - 0.25
+    let loop_start_s = if do_loop {
+        std.f64.round(project.beat_to_seconds(project.loop_start_beat) * sr).to_u64()
+    } else {
+        0u64
+    }
+
+    let data = std.bytes.Bytes.with_capacity(8192u64)
+
+    // Initialize YM2612 global registers (LFO off, Timer off, DAC off, all 6 channels Key-Off)
+    vgm_write_ym(mut data, 0u8, 0x22u8, 0x00u8)
+    vgm_write_ym(mut data, 0u8, 0x27u8, 0x00u8)
+    vgm_write_ym(mut data, 0u8, 0x2Bu8, 0x00u8)
+    let ym_ch_codes: [u8] = [0u8, 1u8, 2u8, 4u8, 5u8, 6u8]
+    for ci in 0..6u64 { vgm_write_ym(mut data, 0u8, 0x28u8, ym_ch_codes[ci]) }
+    // Silence all 4 SN76489 PSG channels initially
+    vgm_write_psg(mut data, 0x9Fu8)
+    vgm_write_psg(mut data, 0xBFu8)
+    vgm_write_psg(mut data, 0xDFu8)
+    vgm_write_psg(mut data, 0xFFu8)
+
+    // Assign up to 6 active melodic tracks -> YM2612 channels 0..5, drum tracks -> SN76489 PSG percussion!
+    let events: Vec<VgmEvent> = []
+    let ch_algo = Vec.filled(6u64, 2u8)
+    let next_ym_ch: u8 = 0u8
+    let any_solo = false
+    for tr in project.tracks { if tr.solo { any_solo = true; break } }
+
+    for ti in 0..project.tracks.len() {
+        let tr = project.tracks[ti]
+        if tr.mute || (any_solo && !tr.solo) { continue }
+        if tr.clips.is_empty() { continue }
+        if tr.instrument is .AudioTrack { .. } { continue }
+        // Distinguish real drum tracks (GM kits + single-drum built-in samplers) from melodic samplers!
+        let is_drum = false
+        let fixed_drum_pitch: Option<u8> = .None
+        match tr.instrument {
+            .Sampler { params } => {
+                if params.drum_map_mode {
+                    is_drum = true
+                } else if params.sample_path.is_none() {
+                    is_drum = true
+                    fixed_drum_pitch = match params.builtin_drum {
+                        .DanceKick | .Sub808Kick | .AcousticKick | .MetalKick => .Some(36u8)
+                        .PunchSnare | .ElectroSnare | .Clap909 | .MetalSnare => .Some(38u8)
+                        _ => .Some(42u8)
+                    }
+                }
+            }
+            .Vst { params } => {
+                if params.is_drum_kit { is_drum = true }
+            }
+            _ => {}
+        }
+        let ym_ch: Option<u8> = if !is_drum && next_ym_ch < 6u8 {
+            let assigned = next_ym_ch
+            next_ym_ch += 1u8
+            let sp = match tr.instrument {
+                .Synth { params } => params.clone()
+                _ => SynthParams.preset_sovereign_16bit_lead()
+            }
+            ch_algo[assigned.to_u64()] = vgm_load_ym_patch(mut data, assigned, sp)
+            .Some(assigned)
+        } else { .None }
+
+        if !is_drum && ym_ch.is_none() { continue }
+
+        for cl in tr.clips {
+            if project.pattern_index(cl.pattern_id) is .Some(pix) {
+                let pat = project.patterns[pix]
+                let plen = std.f64.max(pat.length_beats, 0.25)
+                let off: f64 = 0.0
+                while off < cl.length_beats - 0.0001 {
+                    for n in pat.notes {
+                        if n.slide { continue }
+                        let rel = off + n.start_beat
+                        if rel >= cl.length_beats - 0.0001 { continue }
+                        let abs_s = cl.start_beat + rel
+                        if abs_s >= total_beats { continue }
+                        let dur = std.f64.min(n.duration_beats, cl.length_beats - rel)
+                        let abs_e = std.f64.min(abs_s + std.f64.max(dur, 0.05), total_beats)
+                        let s0 = std.f64.round(project.beat_to_seconds(abs_s) * sr).to_u64()
+                        let s1 = std.num.max(std.f64.round(project.beat_to_seconds(abs_e) * sr).to_u64(), s0 + 256u64)
+                        let v8 = std.num.clamp(std.f32.round(n.velocity * 127.0).to_u64(), 1u64, 127u64).to_u8()
+                        if is_drum {
+                            let dp = if fixed_drum_pitch is .Some(fp) { fp } else { n.pitch }
+                            let psg_end = std.num.min(s0 + 3200u64, total_samples)
+                            events.push(VgmEvent { sample_time: s0, kind: 3u8, ch: 3u8, pitch: dp, vel: v8 })
+                            events.push(VgmEvent { sample_time: psg_end, kind: 1u8, ch: 3u8, pitch: dp, vel: 0u8 })
+                        } else if ym_ch is .Some(ych) {
+                            events.push(VgmEvent { sample_time: s0, kind: 2u8, ch: ych, pitch: n.pitch, vel: v8 })
+                            events.push(VgmEvent { sample_time: std.num.min(s1, total_samples), kind: 0u8, ch: ych, pitch: n.pitch, vel: 0u8 })
+                        }
+                    }
+                    off += plen
+                }
+            }
+        }
+    }
+
+    // Chronological sort (YM Off [0] & PSG Off [1] ALWAYS sort BEFORE YM On [2] & PSG On [3]!)
+    events.sort_by { (a: VgmEvent, b: VgmEvent) -> Ordering =>
+        if a.sample_time < b.sample_time { .Less }
+        else if a.sample_time > b.sample_time { .Greater }
+        else if a.kind < b.kind { .Less }
+        else if a.kind > b.kind { .Greater }
+        else { .Equal }
+    }
+
+    // Stream sorted events with exact wait opcodes + record loop byte offset (only when do_loop!)
+    let cur_sample: u64 = 0u64
+    let loop_byte_pos: Option<u64> = if do_loop && loop_start_s == 0u64 { .Some(data.len()) } else { .None }
+    let active_pitch = Vec.filled(6u64, 255u8)
+    let psg_active_gates: u64 = 0u64
+
+    for ev in events {
+        if ev.sample_time > total_samples { break }
+        if do_loop && loop_byte_pos.is_none() && ev.sample_time >= loop_start_s {
+            if loop_start_s > cur_sample {
+                vgm_write_wait(mut data, loop_start_s - cur_sample)
+                cur_sample = loop_start_s
+            }
+            loop_byte_pos = .Some(data.len())
+        }
+        if ev.sample_time > cur_sample {
+            vgm_write_wait(mut data, ev.sample_time - cur_sample)
+            cur_sample = ev.sample_time
+        }
+        if ev.kind == 2u8 && ev.ch < 6u8 {
+            let code = ym_ch_codes[ev.ch.to_u64()]
+            // Brief Key-Off before re-triggering for clean YM2612 envelope attack!
+            vgm_write_ym(mut data, 0u8, 0x28u8, code)
+            let bf = midi_to_ym2612_fnum(ev.pitch)
+            let c = ev.ch % 3u8
+            let hi = ((bf.0 & 0x07u8) << 3u8) | ((bf.1 >> 8u16) & 0x07u16).to_u8()
+            let lo = (bf.1 & 0xFFu16).to_u8()
+            // YM2612 spec: MUST write 0xA4 (high) BEFORE 0xA0 (low)!
+            vgm_write_ym(mut data, ev.ch, 0xA4u8 + c, hi)
+            vgm_write_ym(mut data, ev.ch, 0xA0u8 + c, lo)
+            // Scale ALL Carrier operators for this channel's YM2612 algorithm from velocity!
+            let att = std.num.clamp(28u64 - (ev.vel.to_u64() * 24u64) / 127u64, 4u64, 34u64).to_u8()
+            let alg = ch_algo[ev.ch.to_u64()]
+            vgm_write_ym(mut data, ev.ch, 0x4Cu8 + c, att) // Op4 is always a carrier
+            if alg == 4u8 || alg == 5u8 {
+                vgm_write_ym(mut data, ev.ch, 0x48u8 + c, att) // Op2 carrier in algo 4 & 5
+            }
+            if alg == 5u8 {
+                vgm_write_ym(mut data, ev.ch, 0x44u8 + c, att) // Op3 carrier in algo 5
+            }
+            // Key-On all 4 operators (0xF0 | code)
+            vgm_write_ym(mut data, 0u8, 0x28u8, 0xF0u8 | code)
+            active_pitch[ev.ch.to_u64()] = ev.pitch
+        } else if ev.kind == 0u8 && ev.ch < 6u8 {
+            if active_pitch[ev.ch.to_u64()] == ev.pitch {
+                vgm_write_ym(mut data, 0u8, 0x28u8, ym_ch_codes[ev.ch.to_u64()])
+                active_pitch[ev.ch.to_u64()] = 255u8
+            }
+        } else if ev.kind == 3u8 {
+            // SN76489 PSG percussion: Kick = low periodic noise (0xE2), Snare = mid white noise (0xE5), Hat = fast white noise (0xE4)
+            let nctrl: u8 = if ev.pitch <= 37u8 { 0xE2u8 } else if ev.pitch == 38u8 || ev.pitch == 40u8 { 0xE5u8 } else { 0xE4u8 }
+            let pattn = std.num.clamp(12u64 - (ev.vel.to_u64() * 10u64) / 127u64, 1u64, 14u64).to_u8()
+            vgm_write_psg(mut data, nctrl)
+            vgm_write_psg(mut data, 0xF0u8 | pattn)
+            psg_active_gates += 1u64
+        } else if ev.kind == 1u8 {
+            if psg_active_gates > 0u64 { psg_active_gates -= 1u64 }
+            if psg_active_gates == 0u64 {
+                vgm_write_psg(mut data, 0xFFu8) // Mute PSG noise only when ALL overlapping drum gates expire!
+            }
+        }
+    }
+
+    // Ensure loop point is always stamped even if no events occur at/after loop_start_s!
+    if do_loop && loop_byte_pos.is_none() && loop_start_s <= total_samples {
+        if loop_start_s > cur_sample {
+            vgm_write_wait(mut data, loop_start_s - cur_sample)
+            cur_sample = loop_start_s
+        }
+        loop_byte_pos = .Some(data.len())
+    }
+    if total_samples > cur_sample {
+        vgm_write_wait(mut data, total_samples - cur_sample)
+    }
+    data.push_byte(0x66u8) // End of VGM sound data!
+
+    let payload = std.bytes.Bytes.into_vec(move data)
+    let hdr_size: u32 = 256u32
+    let file_size = hdr_size + payload.len().to_u32()
+
+    let out = std.bytes.Bytes.with_capacity(file_size.to_u64())
+    out.push_str("Vgm ")                                           // 0x00: Magic
+    out.push_u32_le(file_size - 4u32)                              // 0x04: EoF offset (relative to 0x04)
+    out.push_u32_le(0x00000170u32)                                 // 0x08: Version 1.70
+    out.push_u32_le(3579545u32)                                    // 0x0C: SN76489 NTSC clock
+    out.push_u32_le(0u32)                                          // 0x10: YM2413 unused
+    out.push_u32_le(0u32)                                          // 0x14: GD3 offset
+    out.push_u32_le(total_samples.to_u32())                        // 0x18: Total # samples
+    let loop_abs_off: u32 = if loop_byte_pos is .Some(lb) {
+        (hdr_size + lb.to_u32()) - 0x1Cu32
+    } else { 0u32 }
+    let loop_samps: u32 = if loop_byte_pos.is_some() && total_samples > loop_start_s {
+        (total_samples - loop_start_s).to_u32()
+    } else { 0u32 }
+    out.push_u32_le(loop_abs_off)                                  // 0x1C: Loop offset (relative to 0x1C)
+    out.push_u32_le(loop_samps)                                    // 0x20: Loop # samples
+    out.push_u32_le(60u32)                                         // 0x24: Rate (60 Hz NTSC)
+    out.push_u16_le(0x0009u16)                                     // 0x28: SN76489 feedback
+    out.push_byte(16u8)                                            // 0x2A: SN76489 shift reg width
+    out.push_byte(0u8)                                             // 0x2B: SN76489 flags
+    out.push_u32_le(7670454u32)                                    // 0x2C: YM2612 NTSC clock!
+    out.push_u32_le(0u32)                                          // 0x30: YM2151 unused
+    out.push_u32_le(hdr_size - 0x34u32)                            // 0x34: VGM data offset (relative to 0x34 -> 0xCC!)
+    // Pad remainder of 256-byte v1.70 header with zeros (0x38..0xFF)
+    for _ in 0x38u64..256u64 { out.push_byte(0u8) }
+    for b in payload { out.push_byte(b) }
+    std.bytes.Bytes.into_vec(move out)
+}

@@ -65,6 +65,16 @@ pub struct Note {
     pub slide: bool = false
     pub pan: f32 = 0.0
     pub fine_pitch: f32 = 0.0
+    pub articulation: u8 = 0u8 // 0=Normal, 1=PalmMute, 2=Dead/Ghost, 3=PinchHarmonic
+}
+
+pub fn note_articulation_label(art: u8) -> str {
+    match art % 4u8 {
+        1u8 => "Palm Mute"
+        2u8 => "Dead / Ghost"
+        3u8 => "Harmonic"
+        _ => "Normal"
+    }
 }
 
 pub struct Pattern {
@@ -547,6 +557,7 @@ pub fn apply_pr_tool(mut proj: Project, pat_idx: u64, selected: [u64], kind: PrT
                                 slide: n.slide,
                                 pan: n.pan,
                                 fine_pitch: n.fine_pitch,
+                                articulation: n.articulation,
                             })
                             added += 1u64
                         }
@@ -611,6 +622,7 @@ pub fn apply_pr_tool(mut proj: Project, pat_idx: u64, selected: [u64], kind: PrT
                         start_beat: n0.start_beat + si.to_f64() * step,
                         duration_beats: step * 0.90,
                         velocity: vel,
+                        articulation: n0.articulation,
                     })
                     created += 1u64
                 }
@@ -2429,6 +2441,7 @@ pub struct TrackFxParams {
     pub eq_mid_db: f32 = 0.0
     pub eq_high_db: f32 = 0.0
     pub eq_lpf_hz: f32 = 20000.0
+    pub dynamic_mud_tamer: f32 = 0.0 // 190 Hz Dynamic Palm-Mute Chug Tamer (0..1)
     // 5. Tempo-Synced Stereo Ping-Pong Delay (delay_div: 0=1/8, 1=3/16 dotted, 2=1/4, 3=1/2)
     pub delay_mix: f32 = 0.0
     pub delay_div: u8 = 1u8
@@ -2451,6 +2464,7 @@ pub fn TrackFxParams.any_active(fx: TrackFxParams) -> bool {
     fx.amp_enabled || fx.nam_enabled || fx.bass_grit_enabled || fx.crush_enabled || fx.drum_fx_enabled ||
     fx.eq_hpf_hz > 22.0 || fx.eq_lpf_hz < 19500.0 ||
     std.f32.abs(fx.eq_low_db) > 0.1 || std.f32.abs(fx.eq_mid_db) > 0.1 || std.f32.abs(fx.eq_high_db) > 0.1 ||
+    fx.dynamic_mud_tamer > 0.01 ||
     fx.delay_mix > 0.005 || fx.reverb_mix > 0.005 || fx.double_track > 0.005 || fx.vst_fx_enabled
 }
 
@@ -2478,6 +2492,7 @@ pub struct MasterFxParams {
     pub guitar_bus_low_db: f32 = 0.0
     pub guitar_bus_high_db: f32 = 0.0
     pub guitar_bus_sat: f32 = 0.0
+    pub guitar_bus_mud_tamer: f32 = 0.0 // Dynamic 190 Hz Metal Guitar Bus Palm-Mute Tamer!
     pub synth_bus_glue: f32 = 0.20
     pub synth_bus_vol: f32 = 1.0
     pub synth_bus_mute: bool = false
@@ -3008,6 +3023,7 @@ pub fn Project.make_clip_unique(mut p: Project, track_idx: u64, clip_id: u64) ->
             slide: n.slide,
             pan: n.pan,
             fine_pitch: n.fine_pitch,
+            articulation: n.articulation,
         })
     }
     let new_pat = Pattern {
@@ -3565,6 +3581,119 @@ pub fn stamp_metal_riff(mut proj: Project, pat_idx: u64, scale_root: u8, scale: 
             }
         }
     }
+}
+
+/// Pure-Blood Bjorklund Euclidean Rhythm Generator `E(pulses, steps)` with optional rotation!
+/// Generates authentic Meshuggah/Periphery Djent chugs (`E(5,16)`), Prog blasts (`E(7,16)`),
+/// Tresillo (`E(3,8)`), and VGM polyrhythms!
+pub fn euclidean_pattern(pulses_in: u64, steps_in: u64, rotation: u64) -> Vec<bool> {
+    let steps = std.num.clamp(steps_in, 1u64, 64u64)
+    let pulses = std.num.min(pulses_in, steps)
+    let base = Vec.filled(steps, false)
+    if pulses == 0u64 { return base }
+    if pulses == steps {
+        for i in 0..steps { base[i] = true }
+        return base
+    }
+    // Exact step-0-anchored Bjorklund distribution: hit at i iff ((i * pulses) % steps) < pulses!
+    for i in 0..steps {
+        base[i] = ((i * pulses) % steps) < pulses
+    }
+    if rotation % steps == 0u64 { return base }
+    let rot = rotation % steps
+    let out = Vec.filled(steps, false)
+    for i in 0..steps {
+        out[(i + rot) % steps] = base[i]
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum EuclideanPreset {
+    Djent5_16
+    Prog7_16
+    Tresillo3_8
+    Triplet5_12
+}
+
+pub fn EuclideanPreset.label(e: EuclideanPreset) -> str {
+    match e {
+        .Djent5_16 => "E(5,16)"
+        .Prog7_16 => "E(7,16)"
+        .Tresillo3_8 => "E(3,8)"
+        .Triplet5_12 => "E(5,12)"
+    }
+}
+
+/// Stamp a Euclidean polyrhythm across `bars` bars (GM Kick/Snare/China on drum kits; Palm-Mute + Accent riff on synths/guitars!).
+pub fn stamp_euclidean_pattern(
+    mut proj: Project,
+    pat_idx: u64,
+    is_drum_kit: bool,
+    root_p: u8,
+    scale_root: u8,
+    scale: ScaleKind,
+    preset: EuclideanPreset,
+    start_beat: f64,
+    bars: u64,
+) -> u64 {
+    if pat_idx >= proj.patterns.len() { return 0u64 }
+    let pulses: u64 = match preset { .Djent5_16 => 5u64, .Prog7_16 => 7u64, .Tresillo3_8 => 3u64, .Triplet5_12 => 5u64 }
+    let steps: u64 = match preset { .Djent5_16 => 16u64, .Prog7_16 => 16u64, .Tresillo3_8 => 8u64, .Triplet5_12 => 12u64 }
+    let step_beats: f64 = match preset { .Triplet5_12 => 1.0 / 3.0, .Tresillo3_8 => 0.5, _ => 0.25 }
+    let pat = euclidean_pattern(pulses, steps, 0u64)
+    let eff_scale = if scale == .Off { ScaleKind.Phrygian } else { scale }
+    let added: u64 = 0u64
+    let n_bars = std.num.clamp(bars, 1u64, 4u64)
+    let cur_bar_start = start_beat
+    let max_end_b = start_beat
+    for bi in 0..n_bars {
+        let span = proj.next_bar_span(cur_bar_start)
+        let bar_len = std.f64.max(span.0, 1.0)
+        let bar_steps = std.num.max(std.f64.round(bar_len / step_beats).to_u64(), 1u64)
+        for in_bar in 0..bar_steps {
+            let hit = pat[in_bar % steps]
+            let sb = cur_bar_start + in_bar.to_f64() * step_beats
+            let eb = sb + step_beats
+            if eb > max_end_b { max_end_b = eb }
+            if is_drum_kit {
+                if hit {
+                    let nk = proj.alloc_id()
+                    proj.patterns[pat_idx].notes.push(Note { id: nk, pitch: 36u8, start_beat: sb, duration_beats: 0.20, velocity: 0.96 })
+                    added += 1u64
+                }
+                // Half-time metal snare on bar midpoint + quarter-note China cymbal over polyrhythmic kick!
+                if in_bar == bar_steps / 2u64 {
+                    let ns = proj.alloc_id()
+                    proj.patterns[pat_idx].notes.push(Note { id: ns, pitch: 38u8, start_beat: sb, duration_beats: 0.22, velocity: 0.98 })
+                    added += 1u64
+                }
+                if in_bar % std.num.max(steps / 4u64, 1u64) == 0u64 {
+                    let nc = proj.alloc_id()
+                    proj.patterns[pat_idx].notes.push(Note { id: nc, pitch: 52u8, start_beat: sb, duration_beats: 0.25, velocity: 0.80 })
+                    added += 1u64
+                }
+            } else if hit {
+                let accent = in_bar == 0u64 || ((bi % 2u64 == 1u64) && in_bar + 1u64 == bar_steps)
+                let p = if accent { step_scale_degrees(root_p, scale_root, eff_scale, 1u64) } else { root_p }
+                let nid = proj.alloc_id()
+                proj.patterns[pat_idx].notes.push(Note {
+                    id: nid,
+                    pitch: p,
+                    start_beat: sb,
+                    duration_beats: step_beats * 0.82,
+                    velocity: if accent { 0.98 } else { 0.86 },
+                    articulation: if accent { 0u8 } else { 1u8 }, // Open accent vs Palm-Muted chug!
+                })
+                added += 1u64
+            }
+        }
+        cur_bar_start += bar_len
+    }
+    if max_end_b > proj.patterns[pat_idx].length_beats {
+        proj.patterns[pat_idx].length_beats = cur_bar_start
+    }
+    added
 }
 
 pub fn file_basename(path: str) -> str {
@@ -4395,6 +4524,7 @@ pub fn encode_project_json(p: Project) -> str {
     if std.f32.abs(p.master_fx.guitar_bus_low_db) > 0.05 { w.field_f32("guitar_bus_low_db", p.master_fx.guitar_bus_low_db) }
     if std.f32.abs(p.master_fx.guitar_bus_high_db) > 0.05 { w.field_f32("guitar_bus_high_db", p.master_fx.guitar_bus_high_db) }
     if p.master_fx.guitar_bus_sat > 0.005 { w.field_f32("guitar_bus_sat", p.master_fx.guitar_bus_sat) }
+    if p.master_fx.guitar_bus_mud_tamer > 0.005 { w.field_f32("guitar_bus_mud_tamer", p.master_fx.guitar_bus_mud_tamer) }
     w.field_f32("synth_bus_glue", p.master_fx.synth_bus_glue)
     w.field_f32("synth_bus_vol", p.master_fx.synth_bus_vol)
     if p.master_fx.synth_bus_mute { w.field_bool("synth_bus_mute", true) }
@@ -4539,6 +4669,7 @@ pub fn encode_project_json(p: Project) -> str {
         w.field_f32("eq_mid_db", tr.fx.eq_mid_db)
         w.field_f32("eq_high_db", tr.fx.eq_high_db)
         if tr.fx.eq_lpf_hz < 19800.0 { w.field_f32("eq_lpf_hz", tr.fx.eq_lpf_hz) }
+        if tr.fx.dynamic_mud_tamer > 0.005 { w.field_f32("dynamic_mud_tamer", tr.fx.dynamic_mud_tamer) }
         w.field_f32("delay_mix", tr.fx.delay_mix)
         w.field_u64("delay_div", tr.fx.delay_div.to_u64())
         w.field_f32("delay_feedback", tr.fx.delay_feedback)
@@ -4660,6 +4791,7 @@ pub fn encode_project_json(p: Project) -> str {
             if n.slide { w.field_bool("slide", true) }
             if std.f32.abs(n.pan) > 0.005 { w.field_f32("pan", n.pan) }
             if std.f32.abs(n.fine_pitch) > 0.005 { w.field_f32("fine_pitch", n.fine_pitch) }
+            if n.articulation > 0u8 { w.field_u64("articulation", n.articulation.to_u64()) }
             w.end_object()
         }
         w.end_array()
@@ -4854,6 +4986,7 @@ pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
                 guitar_bus_low_db: std.f32.clamp(j_f32(mfv, "guitar_bus_low_db", 0.0), -9.0, 9.0),
                 guitar_bus_high_db: std.f32.clamp(j_f32(mfv, "guitar_bus_high_db", 0.0), -9.0, 9.0),
                 guitar_bus_sat: std.f32.clamp(j_f32(mfv, "guitar_bus_sat", 0.0), 0.0, 1.0),
+                guitar_bus_mud_tamer: std.f32.clamp(j_f32(mfv, "guitar_bus_mud_tamer", 0.0), 0.0, 1.0),
                 synth_bus_glue: j_f32(mfv, "synth_bus_glue", 0.20),
                 synth_bus_vol: j_f32(mfv, "synth_bus_vol", 1.0),
                 synth_bus_mute: j_bool(mfv, "synth_bus_mute", false),
@@ -4993,6 +5126,7 @@ pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
                         eq_mid_db: j_f32(fv, "eq_mid_db", 0.0),
                         eq_high_db: j_f32(fv, "eq_high_db", j_f32(fv, "high_air_db", 0.0)),
                         eq_lpf_hz: j_f32(fv, "eq_lpf_hz", 20000.0),
+                        dynamic_mud_tamer: std.f32.clamp(j_f32(fv, "dynamic_mud_tamer", 0.0), 0.0, 1.0),
                         delay_mix: j_f32(fv, "delay_mix", 0.0),
                         delay_div: std.num.clamp(j_u64(fv, "delay_div", 1u64), 0u64, 3u64).to_u8(),
                         delay_feedback: j_f32(fv, "delay_feedback", 0.38),
@@ -5146,6 +5280,7 @@ pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
                                 slide: j_bool(nv, "slide", false),
                                 pan: std.f32.clamp(j_f32(nv, "pan", 0.0), -1.0, 1.0),
                                 fine_pitch: std.f32.clamp(j_f32(nv, "fine_pitch", 0.0), -24.0, 24.0),
+                                articulation: (j_u64(nv, "articulation", 0u64) % 4u64).to_u8(),
                             })
                         }
                     }

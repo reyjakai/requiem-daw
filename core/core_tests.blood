@@ -729,3 +729,45 @@ test "Cycle 8: Guitar Tunings + Pure-Blood GP5 Importer + AudioClip Warp & Sub-B
     assert(std.f32.abs(dec.master_fx.guitar_bus_sat - 0.65) < 0.01 && std.f32.abs(dec.master_fx.synth_bus_high_db - 3.5) < 0.01)
     assert(dec.tracks[0u64].audio_clips[0u64].stretch_mode)
 }
+
+test "Cycle 9: Sega Genesis .vgm v1.70 Exporter, Euclidean Polyrhythms, Note Articulation & Mud-Tamer JSON" {
+    // 1. Hardware-accurate Sega Genesis .vgm v1.70 export from Boss Battle Metal!
+    let p = Project.boss_battle_metal()
+    let vgm = export_vgm_bytes(p)
+    assert(vgm.len() > 300u64)
+    // Check "Vgm " magic, v1.70 (0x70, 0x01, 0x00, 0x00), data_offset 0xCC @ 0x34, and 0x66 EOF opcode!
+    assert(vgm[0u64] == 86u8 && vgm[1u64] == 103u8 && vgm[2u64] == 109u8 && vgm[3u64] == 32u8)
+    assert(vgm[8u64] == 0x70u8 && vgm[9u64] == 0x01u8)
+    assert(vgm[0x34u64] == 0xCCu8 && vgm[0x35u64] == 0x00u8)
+    assert(vgm[vgm.len() - 1u64] == 0x66u8)
+    // Verify YM2612 clock = 7670454 (0x007509B6) at 0x2C + non-looping song has 0 loop offset!
+    let ym_clk = vgm[0x2Cu64].to_u32() | (vgm[0x2Du64].to_u32() << 8u32) | (vgm[0x2Eu64].to_u32() << 16u32) | (vgm[0x2Fu64].to_u32() << 24u32)
+    assert(ym_clk == 7670454u32)
+    let p_noloop = Project.boss_battle_metal()
+    p_noloop.loop_enabled = false
+    let vgm_nl = export_vgm_bytes(p_noloop)
+    let loop_off_nl = vgm_nl[0x1Cu64].to_u32() | (vgm_nl[0x1Du64].to_u32() << 8u32) | (vgm_nl[0x1Eu64].to_u32() << 16u32) | (vgm_nl[0x1Fu64].to_u32() << 24u32)
+    assert(loop_off_nl == 0u32)
+
+    // 2. Bjorklund Euclidean Rhythm Generator: E(5,16) == 5 pulses, E(7,16) == 7 pulses, E(3,8) == 3 pulses!
+    let e5 = euclidean_pattern(5u64, 16u64, 0u64)
+    let c5: u64 = 0u64
+    for h in e5 { if h { c5 += 1u64 } }
+    assert(e5.len() == 16u64 && c5 == 5u64 && e5[0u64])
+    let e7 = euclidean_pattern(7u64, 16u64, 0u64)
+    let c7: u64 = 0u64
+    for h in e7 { if h { c7 += 1u64 } }
+    assert(c7 == 7u64)
+
+    // 3. Stamp Euclidean Djent riff + Note Articulation + Dynamic Mud-Tamer JSON roundtrip!
+    let pe = Project.new_empty()
+    let stamped = stamp_euclidean_pattern(mut pe, 0u64, false, 40u8, 4u8, .Phrygian, .Djent5_16, 0.0, 2u64)
+    assert(stamped == 10u64 && pe.patterns[0u64].notes.len() == 10u64)
+    assert(pe.patterns[0u64].notes[1u64].articulation == 1u8) // Palm Mute chug!
+    pe.tracks[0u64].fx.dynamic_mud_tamer = 0.72
+    pe.master_fx.guitar_bus_mud_tamer = 0.58
+    let dec = decode_project_json(encode_project_json(pe)) catch { _ => Project.new_empty() }
+    assert(dec.patterns[0u64].notes[1u64].articulation == 1u8)
+    assert(std.f32.abs(dec.tracks[0u64].fx.dynamic_mud_tamer - 0.72) < 0.01)
+    assert(std.f32.abs(dec.master_fx.guitar_bus_mud_tamer - 0.58) < 0.01)
+}

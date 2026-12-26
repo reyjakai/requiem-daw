@@ -481,6 +481,9 @@ int32_t req_dialog_file(int32_t is_save, int32_t filter_kind, uint8_t *out, size
     } else if (filter_kind == 15) {
         filter = L"Cabinet Impulse Response (*.wav)\0*.wav\0All Files (*.*)\0*.*\0";
         def_ext = L"wav";
+    } else if (filter_kind == 16) {
+        filter = L"Sega Genesis VGM (*.vgm)\0*.vgm\0";
+        def_ext = L"vgm";
     } else if (filter_kind == 0 && !is_save) {
         wchar_t base[1024];
         if (find_fl_data_dir_w(base, 1024)) {

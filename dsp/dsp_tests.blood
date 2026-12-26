@@ -1125,3 +1125,61 @@ test "Cycle 8: WSOLA Pitch-Locked Stretch, Audio->MIDI Transcriber, Drum Trigger
         assert(cb.bus_peaks_l[0u64] > 0.05 && cb.bus_peaks_l[1u64] < 0.001)
     }
 }
+
+test "Cycle 9: ITU-R BS.1770-4 K-Weighted LUFS, Dynamic 190Hz Guitar Mud-Tamer & Palm-Mute/Harmonic Articulation" {
+    provide { requiem_core.VstHost.Null, requiem_core.NamHost.Null } {
+        // 1. Dynamic 190 Hz Mud-Tamer ducks loud 190 Hz palm-mute boom while leaving 2 kHz open chords clean!
+        let sr: f32 = 44100.0
+        let n: u64 = 4096u64
+        let ml = Vec.filled(n, 0.0f32); let mr = Vec.filled(n, 0.0f32)
+        let hl = Vec.filled(n, 0.0f32); let hr = Vec.filled(n, 0.0f32)
+        for i in 0..n {
+            let v190 = std.f32.sin(std.f32.TAU * 190.0 * i.to_f32() / sr) * 0.70
+            let v2k  = std.f32.sin(std.f32.TAU * 2000.0 * i.to_f32() / sr) * 0.70
+            ml[i] = v190; mr[i] = v190
+            hl[i] = v2k;  hr[i] = v2k
+        }
+        let rms_190_pre = rms_stereo(ml.view_of()[1024..4096], mr.view_of()[1024..4096])
+        let rms_2k_pre  = rms_stereo(hl.view_of()[1024..4096], hr.view_of()[1024..4096])
+        let fx_m = TrackFxProcessor.new(sr)
+        let fx_h = TrackFxProcessor.new(sr)
+        let p_mud = requiem_core.TrackFxParams { dynamic_mud_tamer: 0.90 }
+        fx_m.process_block(p_mud, 140.0, mut ml.items.slice_mut(0u64, n), mut mr.items.slice_mut(0u64, n))
+        fx_h.process_block(p_mud, 140.0, mut hl.items.slice_mut(0u64, n), mut hr.items.slice_mut(0u64, n))
+        let rms_190_post = rms_stereo(ml.view_of()[1024..4096], mr.view_of()[1024..4096])
+        let rms_2k_post  = rms_stereo(hl.view_of()[1024..4096], hr.view_of()[1024..4096])
+        assert(rms_190_post < rms_190_pre * 0.75) // 190 Hz mud boom dynamically tamed!
+        assert(rms_2k_post > rms_2k_pre * 0.92)   // 2 kHz clarity completely preserved!
+
+        // 2. Guitar Articulation: PalmMute (1) vs Normal (0) vs PinchHarmonic (3)!
+        let sp = requiem_core.SynthParams.preset_metal_chug()
+        let sy_n = RequiemSynth.new(sr); let sy_pm = RequiemSynth.new(sr); let sy_h = RequiemSynth.new(sr)
+        sy_n.note_on_art(40u8, 0.95, 0.0, 0.0, 0u8, sp)
+        sy_pm.note_on_art(40u8, 0.95, 0.0, 0.0, 1u8, sp)
+        sy_h.note_on_art(40u8, 0.95, 0.0, 0.0, 3u8, sp)
+        let nl = Vec.filled(8192u64, 0.0f32); let nr = Vec.filled(8192u64, 0.0f32)
+        let pl = Vec.filled(8192u64, 0.0f32); let pr = Vec.filled(8192u64, 0.0f32)
+        let al = Vec.filled(8192u64, 0.0f32); let ar = Vec.filled(8192u64, 0.0f32)
+        sy_n.render_block(sp, mut nl.items.slice_mut(0u64, 8192u64), mut nr.items.slice_mut(0u64, 8192u64), 1.0, 1.0)
+        sy_pm.render_block(sp, mut pl.items.slice_mut(0u64, 8192u64), mut pr.items.slice_mut(0u64, 8192u64), 1.0, 1.0)
+        sy_h.render_block(sp, mut al.items.slice_mut(0u64, 8192u64), mut ar.items.slice_mut(0u64, 8192u64), 1.0, 1.0)
+        assert(rms_stereo(pl.view_of()[4000..8000], pr.view_of()[4000..8000]) < rms_stereo(nl.view_of()[4000..8000], nr.view_of()[4000..8000]) * 0.70)
+        assert(rms_stereo(al.view_of(), ar.view_of()) > 0.05)
+
+        // 3. Exact ITU-R BS.1770-4 K-Weighting 48 kHz coefficients + Live Momentary/Short-Term LUFS + True-Peak Hold!
+        let k1_48 = make_kweight_shelf(48000.0)
+        let k2_48 = make_kweight_hpf(48000.0)
+        assert(std.f32.abs(k1_48.0 - 1.5351248) < 0.001)
+        assert(std.f32.abs(k1_48.3 - (-1.6906592)) < 0.001)
+        assert(std.f32.abs(k2_48.0 - 1.0) < 0.0001 && std.f32.abs(k2_48.1 - (-2.0)) < 0.0001)
+        let plf = requiem_core.Project.boss_battle_metal()
+        let clf = RenderCore.new(44100.0, move plf)
+        clf.playing = true
+        let l1 = Vec.filled(4096u64, 0.0f32); let r1 = Vec.filled(4096u64, 0.0f32)
+        for _ in 0..8u64 {
+            clf.render_block(mut l1.items.slice_mut(0u64, 4096u64), mut r1.items.slice_mut(0u64, 4096u64))
+        }
+        assert(clf.master_lufs > -30.0 && clf.master_lufs < 0.0)
+        assert(clf.master_lufs_short > -35.0 && clf.master_true_peak_db > -20.0 && clf.master_true_peak_db <= 0.1)
+    }
+}

@@ -111,6 +111,7 @@ pub enum MasterParamId {
     GuitarBusLowDb
     GuitarBusHighDb
     GuitarBusSat
+    GuitarBusMudTamer
     SynthBusGlue
     SynthBusVol
     SynthBusLowDb
@@ -273,6 +274,7 @@ pub enum FxParamId {
     EqMid
     EqHigh
     EqLpfHz
+    DynamicMudTamer
     DelayMix
     DelayFeedback
     ReverbMix
@@ -378,6 +380,7 @@ pub enum Msg {
     ImportFlp
     ImportMidi
     ExportMidi
+    ExportVgm
     ExportWav
     ExportStems
     OpenExportModal
@@ -431,7 +434,14 @@ pub enum Msg {
     CycleTrackBusIdx { idx: u64 }
     ToggleGuitarTab
     CycleGuitarTuning
+    StepTabFret { delta: i32 }
     TabClickNote { beat: f64, pitch: u8 }
+    TabEraseNote { beat: f64, string_idx: u64 }
+    CycleSelectedArticulation
+    CyclePropsArticulation
+    StampEuclidean { preset: requiem_core.EuclideanPreset }
+    ToggleShortcutsModal
+    ResetTruePeakHold
 
     // Homemade FX Rack & Master Bus editing
     ToggleFx { which: FxToggleId }
@@ -616,6 +626,7 @@ pub struct DawState {
     pub argent_chaos_seed: u32 = 0xD0041993u32
     pub show_export_modal: bool = false
     pub show_packs_modal: bool = false
+    pub show_shortcuts_modal: bool = false
     pub pack_dl_id: str = ""
     pub pack_dl_status: i32 = 0
     pub pack_dl_pct: i32 = 0
@@ -679,6 +690,7 @@ pub struct DawState {
     pub show_vel: bool = true
     pub show_guitar_tab: bool = false
     pub guitar_tuning: requiem_core.GuitarTuning = requiem_core.GuitarTuning.DropC6
+    pub tab_fret_cursor: u8 = 0u8
     pub scale_root: u8 = 4u8        // E (classic Metal / VGM root!)
     pub scale_kind: requiem_core.ScaleKind = requiem_core.ScaleKind.NaturalMinor
     pub pr_zoom_x: f32 = 64.0
@@ -1089,7 +1101,7 @@ pub fn DawState.push_undo(mut s: DawState) {
 }
 
 pub fn DawState.any_modal_open(s: DawState) -> bool {
-    s.pending_song_action.is_some() || s.show_synth_rack || s.show_export_modal || s.show_packs_modal || s.props_note_id.is_some()
+    s.pending_song_action.is_some() || s.show_synth_rack || s.show_export_modal || s.show_packs_modal || s.show_shortcuts_modal || s.props_note_id.is_some()
 }
 
 /// Keep `track_states`, `selected_track`, `active_track_ix`, `selected_pattern_id`, and drag/props IDs
@@ -1749,6 +1761,7 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
         }
         .CycleMonoCheck => {
             s.core.mono_check_mode = (s.core.mono_check_mode + 1u8) % 3u8
+            s.core.master_true_peak_db = -60.0
             let lbl = match s.core.mono_check_mode {
                 1u8 => "MONO SUM (Phase Check — Export Unaffected)"
                 2u8 => "RETRO / HANDHELD SPEAKER (300Hz-3.5kHz — Export Unaffected)"
@@ -1887,6 +1900,7 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                         slide: cn.slide,
                         pan: cn.pan,
                         fine_pitch: cn.fine_pitch,
+                        articulation: cn.articulation,
                     })
                     let e = cn.start_beat + cn.duration_beats
                     if e > max_end { max_end = e }
@@ -1921,6 +1935,7 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                             slide: n.slide,
                             pan: n.pan,
                             fine_pitch: n.fine_pitch,
+                            articulation: n.articulation,
                         })
                     }
                     s.core.project.patterns[pix].length_beats = len * 2.0
@@ -1952,6 +1967,7 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                                 slide: n.slide,
                                 pan: n.pan,
                                 fine_pitch: n.fine_pitch,
+                                articulation: n.articulation,
                             })
                             added.push(nid)
                         }
@@ -2219,21 +2235,33 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 s.status_msg = if ok { "Exported MIDI to ${requiem_core.file_basename(path)}" } else { "Failed to export MIDI file" }
             }
         }
+        .ExportVgm => {
+            s.open_menu = .None
+            if requiem_native.save_file_dialog(16) is .Some(path) {
+                let bytes = requiem_core.export_vgm_bytes(s.core.project)
+                let wrote = try { std.sys.Fs.write(path, bytes)?; true } catch { _ => false }
+                s.status_msg = if wrote {
+                    "Exported Sega Genesis VGM v1.70 (YM2612 + SN76489): ${requiem_core.file_basename(path)}"
+                } else {
+                    "Failed to write VGM file"
+                }
+            }
+        }
         .ExportWav => {
             s.open_menu = .None
-            s.show_packs_modal = false; s.show_synth_rack = false; s.props_note_id = .None
+            s.show_packs_modal = false; s.show_synth_rack = false; s.show_shortcuts_modal = false; s.props_note_id = .None
             s.show_export_modal = true
             s.export_stems_mode = false
         }
         .ExportStems => {
             s.open_menu = .None
-            s.show_packs_modal = false; s.show_synth_rack = false; s.props_note_id = .None
+            s.show_packs_modal = false; s.show_synth_rack = false; s.show_shortcuts_modal = false; s.props_note_id = .None
             s.show_export_modal = true
             s.export_stems_mode = true
         }
         .OpenExportModal => {
             s.open_menu = .None
-            s.show_packs_modal = false; s.show_synth_rack = false; s.props_note_id = .None
+            s.show_packs_modal = false; s.show_synth_rack = false; s.show_shortcuts_modal = false; s.props_note_id = .None
             s.show_export_modal = true
         }
         .CloseExportModal => s.show_export_modal = false
@@ -2468,6 +2496,102 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             s.guitar_tuning = s.guitar_tuning.next()
             s.status_msg = "Guitar Tab Tuning: ${s.guitar_tuning.label()}"
         }
+        .StepTabFret { delta } => {
+            let nf = std.num.clamp(s.tab_fret_cursor.to_i32() + delta, 0, 24).to_u8()
+            s.tab_fret_cursor = nf
+            s.status_msg = "Guitar Tab Fret Cursor: Fret ${nf}"
+        }
+        .TabEraseNote { beat, string_idx } => {
+            if s.active_pattern_index() is .Some(pix) {
+                let target_idx: Option<u64> = .None
+                let best_dist: f64 = 999999.0
+                for ni in 0..s.core.project.patterns[pix].notes.len() {
+                    let n = s.core.project.patterns[pix].notes[ni]
+                    if beat >= n.start_beat - 0.15 && beat <= n.start_beat + std.f64.max(n.duration_beats, 0.35) {
+                        if requiem_core.assign_guitar_fret(n.pitch, s.guitar_tuning) is .Some(pos) && pos.0 == string_idx {
+                            let d = std.f64.abs(beat - n.start_beat)
+                            if d < best_dist {
+                                best_dist = d
+                                target_idx = .Some(ni)
+                            }
+                        }
+                    }
+                }
+                if target_idx is .Some(ti) {
+                    s.push_undo()
+                    let del_id = s.core.project.patterns[pix].notes[ti].id
+                    let keep: Vec<requiem_core.Note> = []
+                    for ni in 0..s.core.project.patterns[pix].notes.len() {
+                        if ni != ti { keep.push(s.core.project.patterns[pix].notes[ni]) }
+                    }
+                    s.core.project.patterns[pix].notes = move keep
+                    let keep_sel: Vec<u64> = []
+                    for sid in s.selected_notes { if sid != del_id { keep_sel.push(sid) } }
+                    s.selected_notes = move keep_sel
+                    if s.props_note_id is .Some(pid) && pid == del_id { s.props_note_id = .None }
+                    s.status_msg = "Erased note from Guitar Tab string"
+                }
+            }
+        }
+        .CycleSelectedArticulation => {
+            if s.active_pattern_index() is .Some(pix) && !s.selected_notes.is_empty() {
+                s.push_undo()
+                let next_art: u8 = 0u8
+                for ni in 0..s.core.project.patterns[pix].notes.len() {
+                    if s.selected_notes.contains(s.core.project.patterns[pix].notes[ni].id) {
+                        let na = (s.core.project.patterns[pix].notes[ni].articulation + 1u8) % 4u8
+                        s.core.project.patterns[pix].notes[ni].articulation = na
+                        next_art = na
+                    }
+                }
+                s.status_msg = "Articulation -> ${requiem_core.note_articulation_label(next_art)}"
+            } else {
+                s.status_msg = "Select one or more notes first to cycle Articulation (Normal / Palm Mute / Dead / Harmonic)"
+            }
+        }
+        .CyclePropsArticulation => {
+            if s.props_note_id is .Some(nid) && s.active_pattern_index() is .Some(pix) {
+                for ni in 0..s.core.project.patterns[pix].notes.len() {
+                    if s.core.project.patterns[pix].notes[ni].id == nid {
+                        s.push_undo()
+                        let na = (s.core.project.patterns[pix].notes[ni].articulation + 1u8) % 4u8
+                        s.core.project.patterns[pix].notes[ni].articulation = na
+                        s.status_msg = "Note articulation: ${requiem_core.note_articulation_label(na)}"
+                        break
+                    }
+                }
+            }
+        }
+        .StampEuclidean { preset } => {
+            if s.active_pattern_index() is .Some(pix) && s.selected_track < s.core.project.tracks.len() {
+                s.push_undo()
+                let is_drum = match s.core.project.tracks[s.selected_track].instrument {
+                    .Sampler { params } => params.drum_map_mode
+                    .Vst { params } => params.is_drum_kit
+                    _ => false
+                }
+                let root_p: u8 = 36u8 + (s.scale_root % 12u8)
+                let bi = s.core.project.bar_info_at(s.core.playhead_beat)
+                let cnt = requiem_core.stamp_euclidean_pattern(
+                    mut s.core.project, pix, is_drum, root_p, s.scale_root, s.scale_kind, preset, bi.1, 2u64,
+                )
+                let plen = s.core.project.patterns[pix].length_beats
+                if s.core.project.tracks[s.selected_track].clips.len() > 0u64 {
+                    if s.core.project.tracks[s.selected_track].clips[0u64].length_beats < plen {
+                        s.core.project.tracks[s.selected_track].clips[0u64].length_beats = plen
+                    }
+                }
+                s.status_msg = "Stamped Euclidean ${preset.label()} (${cnt} notes @ Bar ${bi.0})!"
+            }
+        }
+        .ToggleShortcutsModal => {
+            s.open_menu = .None
+            s.show_shortcuts_modal = !s.show_shortcuts_modal
+        }
+        .ResetTruePeakHold => {
+            s.core.master_true_peak_db = -60.0
+            s.status_msg = "Reset True-Peak Hold (dBTP)"
+        }
         .TabClickNote { beat, pitch } => {
             if s.active_pattern_index() is .Some(pix) && s.selected_track < s.core.project.tracks.len() {
                 s.push_undo()
@@ -2487,7 +2611,8 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 }
                 s.audition_pitch = .Some(pitch)
                 s.core.preview_note_on(tid, pitch, 0.88)
-                s.status_msg = "Placed open string ${requiem_core.note_name(pitch)} on Tab @ beat ${fmt_f1(sb.to_f32())}"
+                let f_lbl = if s.tab_fret_cursor == 0u8 { "open string" } else { "fret ${s.tab_fret_cursor}" }
+                s.status_msg = "Placed ${f_lbl} ${requiem_core.note_name(pitch)} on Tab @ beat ${fmt_f1(sb.to_f32())}"
             }
         }
         .CycleTrackBusIdx { idx } => {
@@ -3231,6 +3356,7 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                     .EqMid => s.core.project.tracks[s.selected_track].fx.eq_mid_db = v * 24.0 - 12.0
                     .EqHigh => s.core.project.tracks[s.selected_track].fx.eq_high_db = v * 24.0 - 12.0
                     .EqLpfHz => s.core.project.tracks[s.selected_track].fx.eq_lpf_hz = 2500.0 + v * 17500.0
+                    .DynamicMudTamer => s.core.project.tracks[s.selected_track].fx.dynamic_mud_tamer = v
                     .DelayMix => s.core.project.tracks[s.selected_track].fx.delay_mix = v
                     .DelayFeedback => s.core.project.tracks[s.selected_track].fx.delay_feedback = v * 0.84
                     .ReverbMix => s.core.project.tracks[s.selected_track].fx.reverb_mix = v
@@ -3314,6 +3440,7 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                 .GuitarBusLowDb => s.core.project.master_fx.guitar_bus_low_db = v * 12.0 - 6.0
                 .GuitarBusHighDb => s.core.project.master_fx.guitar_bus_high_db = v * 12.0 - 6.0
                 .GuitarBusSat => s.core.project.master_fx.guitar_bus_sat = v
+                .GuitarBusMudTamer => s.core.project.master_fx.guitar_bus_mud_tamer = v
                 .SynthBusGlue => s.core.project.master_fx.synth_bus_glue = v
                 .SynthBusVol => s.core.project.master_fx.synth_bus_vol = v * 1.5
                 .SynthBusLowDb => s.core.project.master_fx.synth_bus_low_db = v * 12.0 - 6.0
@@ -3381,6 +3508,7 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
         .ToggleRefAB => {
             if s.core.has_reference_track() {
                 s.core.project.master_fx.ref_active = !s.core.project.master_fx.ref_active
+                s.core.master_true_peak_db = -60.0
                 s.status_msg = if s.core.project.master_fx.ref_active {
                     "A/B Reference: Listening to REF (${s.core.ref_name})"
                 } else {
@@ -3409,6 +3537,8 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
         .CloseTopModal => {
             if s.pending_song_action.is_some() {
                 s.pending_song_action = .None
+            } else if s.show_shortcuts_modal {
+                s.show_shortcuts_modal = false
             } else if s.show_packs_modal {
                 s.show_packs_modal = false
                 if s.pack_dl_status != 1 && s.pack_dl_status != 2 && s.pack_dl_status != 3 {
@@ -4528,6 +4658,7 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                             s.core.project.patterns[pix].notes[ni].pan = 0.0
                             s.core.project.patterns[pix].notes[ni].fine_pitch = 0.0
                             s.core.project.patterns[pix].notes[ni].slide = false
+                            s.core.project.patterns[pix].notes[ni].articulation = 0u8
                             break
                         }
                     }
@@ -4603,6 +4734,7 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                         slide: n.slide,
                         pan: n.pan,
                         fine_pitch: n.fine_pitch,
+                        articulation: n.articulation,
                     })
                 }
                 s.core.project.patterns[pix].length_beats = len * 2.0
@@ -4801,6 +4933,7 @@ pub fn DawState.handle(mut s: DawState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
                                 slide: n.slide,
                                 pan: n.pan,
                                 fine_pitch: n.fine_pitch,
+                                articulation: n.articulation,
                             })
                         }
                     }

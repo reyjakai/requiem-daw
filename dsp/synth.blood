@@ -209,6 +209,7 @@ priv enum EnvStage {
 priv struct AdditiveVoice {
     active: bool = false
     pitch: u8 = 60u8
+    articulation: u8 = 0u8
     cur_midi: f32 = 60.0
     slide_target_midi: f32 = 60.0
     slide_rate: f32 = 0.0
@@ -294,6 +295,7 @@ priv fn AdditiveVoice.trigger(
 ) {
     v.active = true
     v.pitch = pitch
+    v.articulation = 0u8
     v.cur_midi = pitch.to_f32() + std.f32.clamp(fine_pitch, -24.0, 24.0)
     v.slide_target_midi = v.cur_midi
     v.slide_rate = 0.0
@@ -728,6 +730,23 @@ pub fn RequiemSynth.note_on_ex(
     note_pan: f32,
     params: requiem_core.SynthParams,
 ) {
+    s.note_on_art(pitch, velocity, fine_pitch, note_pan, 0u8, params)
+}
+
+/// Guitar & VGM Articulation-aware Note-On (`0=Normal, 1=PalmMute, 2=Dead/Ghost, 3=PinchHarmonic`)!
+/// Stores articulation directly on the voice so polyphonic mixes of normal, palm-muted, dead, and
+/// harmonic notes render accurately AND `note_off(orig_pitch)` always releases PinchHarmonic cleanly!
+pub fn RequiemSynth.note_on_art(
+    mut s: RequiemSynth,
+    pitch: u8,
+    velocity: f32,
+    fine_pitch: f32,
+    note_pan: f32,
+    articulation: u8,
+    params: requiem_core.SynthParams,
+) {
+    let art = articulation % 4u8
+    let eff_v = if art == 2u8 { std.f32.clamp(velocity * 0.72, 0.10, 0.85) } else { velocity }
     let tgt_m = pitch.to_f32() + std.f32.clamp(fine_pitch, -24.0, 24.0)
     // Mono Legato / Acid 303 Mode: glide voice 0 seamlessly without click when already held!
     if params.mono_mode {
@@ -735,12 +754,25 @@ pub fn RequiemSynth.note_on_ex(
             if s.voices[i].active { s.voices[i].release() }
         }
         if s.voices[0u64].active && s.voices[0u64].env_stage != .Release {
+            if art == 2u8 {
+                // Dead / Ghost scratch re-triggers cleanly even in Mono mode so it never sustains open noise!
+                let seed = s.rng_seed
+                s.voices[0u64].trigger(pitch, eff_v, fine_pitch, note_pan, params, mut seed)
+                s.voices[0u64].articulation = art
+                s.rng_seed = seed
+                s.last_midi = tgt_m
+                return
+            }
             let g_sec = std.f32.max(params.glide_secs, 0.008)
             s.voices[0u64].pitch = pitch
+            s.voices[0u64].articulation = art
+            if art == 1u8 && s.voices[0u64].env_stage == .Sustain {
+                s.voices[0u64].env_stage = .Decay
+            }
             s.voices[0u64].sustained = false
             s.voices[0u64].slide_target_midi = tgt_m
             s.voices[0u64].slide_rate = (tgt_m - s.voices[0u64].cur_midi) / g_sec
-            s.voices[0u64].vel_target = std.f32.clamp(velocity, 0.05, 1.0)
+            s.voices[0u64].vel_target = std.f32.clamp(eff_v, 0.05, 1.0)
             s.voices[0u64].vel_rate = (s.voices[0u64].vel_target - s.voices[0u64].velocity) / g_sec
             s.voices[0u64].sliding = true
             s.voices[0u64].filter_env = std.f32.max(s.voices[0u64].filter_env, 0.72)
@@ -750,7 +782,8 @@ pub fn RequiemSynth.note_on_ex(
             return
         }
         let seed = s.rng_seed
-        s.voices[0u64].trigger(pitch, velocity, fine_pitch, note_pan, params, mut seed)
+        s.voices[0u64].trigger(pitch, eff_v, fine_pitch, note_pan, params, mut seed)
+        s.voices[0u64].articulation = art
         s.rng_seed = seed
         if params.glide_secs > 0.003 && s.last_midi > 0.0 && std.f32.abs(s.last_midi - tgt_m) > 0.05 {
             s.voices[0u64].cur_midi = s.last_midi
@@ -793,7 +826,8 @@ pub fn RequiemSynth.note_on_ex(
         }
     }
     let seed = s.rng_seed
-    s.voices[slot].trigger(pitch, velocity, fine_pitch, note_pan, params, mut seed)
+    s.voices[slot].trigger(pitch, eff_v, fine_pitch, note_pan, params, mut seed)
+    s.voices[slot].articulation = art
     s.rng_seed = seed
     // Polyphonic CS-80 / Blade Runner Portamento Glide when glide_secs > 0!
     if params.glide_secs > 0.003 && s.last_midi > 0.0 && std.f32.abs(s.last_midi - tgt_m) > 0.05 {
@@ -1029,6 +1063,12 @@ pub fn RequiemSynth.render_block_at_bpm(
     let dec_mul = std.f32.exp(-4.605 / (std.f32.max(params.decay, 0.008) * sr))
     let sus = std.f32.clamp(params.sustain, 0.0, 1.0)
     let rel_mul = std.f32.exp(-6.907755 / (std.f32.max(params.release, 0.010) * sr))
+    // Per-voice Guitar Articulation decay/release presets (hoisted outside sample loop!)
+    let pm_dec_mul = std.f32.exp(-4.605 / (std.f32.clamp(params.decay * 0.28, 0.035, 0.14) * sr))
+    let pm_rel_mul = std.f32.exp(-6.907755 / (std.f32.clamp(params.release * 0.35, 0.015, 0.06) * sr))
+    let pm_sus = std.f32.clamp(sus * 0.16, 0.03, 0.18)
+    let dead_dec_mul = std.f32.exp(-4.605 / (0.036 * sr))
+    let dead_rel_mul = std.f32.exp(-6.907755 / (0.022 * sr))
     let fdec_mul = std.f32.exp(-inv_sr / std.f32.max(params.filter_decay, 0.01))
     let pdec_mul = std.f32.exp(-inv_sr / std.f32.max(params.pitch_env_decay, 0.006))
     let phaser_inc = params.phaser_rate * std.f32.TAU * inv_sr
@@ -1206,26 +1246,38 @@ pub fn RequiemSynth.render_block_at_bpm(
             let has_bend_mod = std.f32.abs(pb_tgt) > 0.002 || std.f32.abs(s.pitch_bend_cur) > 0.002 || eff_mw > 0.01
             let fast_ctrl = s.voices[vi].sliding || has_pitch_env || has_lfo1_mod || has_bend_mod
             if s.voices[vi].control_counter == 0u64 {
+                let art = s.voices[vi].articulation
                 let blk_dt = (if fast_ctrl { SLIDE_CONTROL_BLOCK } else { CONTROL_BLOCK }).to_f32() * inv_sr
                 s.voices[vi].drift_phase = std.f32.rem_euclid(s.voices[vi].drift_phase + s.voices[vi].drift_rate * std.f32.TAU * blk_dt, std.f32.TAU)
                 let drift_st: f32 = if arp_mode > 0u8 { 0.0 } else { std.f32.sin(s.voices[vi].drift_phase) * 0.015 }
                 let penv_st = if has_pitch_env { params.pitch_env_st * s.voices[vi].pitch_env } else { 0.0 }
                 let lfo_p_st = lfo1_val * params.lfo1_to_pitch + vib_val * eff_mw * 0.42
-                s.voices[vi].f0 = midi_f_to_hz(std.f32.clamp(s.voices[vi].cur_midi + s.voices[vi].arp_offset_st + s.pitch_bend_cur + drift_st + penv_st + lfo_p_st, 10.0, 126.0))
+                let art_st: f32 = if art == 3u8 { if s.voices[vi].pitch < 60u8 { 19.0 } else { 12.0 } } else { 0.0 }
+                s.voices[vi].f0 = midi_f_to_hz(std.f32.clamp(s.voices[vi].cur_midi + art_st + s.voices[vi].arp_offset_st + s.pitch_bend_cur + drift_st + penv_st + lfo_p_st, 10.0, 126.0))
 
-                // Cytomic ZDF Analog SVF cutoff with +45% keyboard tracking + velocity + LFO1 + Mod-Wheel + CC74!
+                // Cytomic ZDF Analog SVF cutoff with +45% keyboard tracking + velocity + LFO1 + Mod-Wheel + CC74 + Articulation!
                 let key_oct = (s.voices[vi].cur_midi - 60.0) * 0.0375
                 let vel_oct = (s.voices[vi].velocity - 0.70) * 0.85
                 let lfo_c_oct = lfo1_val * params.lfo1_to_cutoff + eff_mw * 0.85 + s.cc_cutoff_oct
+                let raw_fc = params.filter_cutoff * std.f32.exp2(params.filter_env_amt * s.voices[vi].filter_env + key_oct + vel_oct + lfo_c_oct)
+                let art_fc: f32 = if art == 1u8 {
+                    std.f32.clamp(raw_fc * 0.36, 260.0, 2100.0)
+                } else if art == 2u8 {
+                    std.f32.clamp(raw_fc * 0.25, 220.0, 1300.0)
+                } else if art == 3u8 {
+                    std.f32.max(raw_fc, 6800.0)
+                } else {
+                    raw_fc
+                }
                 let svf_fc = std.f32.clamp(
-                    params.filter_cutoff * std.f32.exp2(params.filter_env_amt * s.voices[vi].filter_env + key_oct + vel_oct + lfo_c_oct),
+                    art_fc,
                     55.0,
                     std.f32.min(nyq_f * 0.90, 18500.0),
                 )
                 let g_tgt = std.f32.tan(std.f32.PI * svf_fc * inv_sr)
                 s.voices[vi].svf_g_tgt = g_tgt
                 if s.voices[vi].age < 0.0005 { s.voices[vi].svf_g_cur = g_tgt }
-                s.voices[vi].svf_k = svf_k
+                s.voices[vi].svf_k = if art == 3u8 { std.f32.min(svf_k, 0.78) } else { svf_k }
 
                 shape_spectrum(
                     s.scratch_base.view_of(),
@@ -1260,9 +1312,13 @@ pub fn RequiemSynth.render_block_at_bpm(
             }
             s.voices[vi].control_counter -= 1u64
 
-            // Advance smooth analog exponential ADSR + Filter + Pitch-Drop envelopes
+            // Advance smooth analog exponential ADSR + Filter + Pitch-Drop envelopes (per-voice Articulation aware!)
+            let v_art = s.voices[vi].articulation
+            let v_sus: f32 = if v_art == 1u8 { pm_sus } else if v_art == 2u8 { 0.0 } else { sus }
+            let v_dec_mul: f32 = if v_art == 1u8 { pm_dec_mul } else if v_art == 2u8 { dead_dec_mul } else { dec_mul }
+            let v_rel_mul: f32 = if v_art == 1u8 { pm_rel_mul } else if v_art == 2u8 { dead_rel_mul } else { rel_mul }
             s.voices[vi].age += inv_sr
-            s.voices[vi].filter_env *= fdec_mul
+            s.voices[vi].filter_env *= if v_art == 1u8 { fdec_mul * fdec_mul } else { fdec_mul }
             s.voices[vi].pitch_env *= pdec_mul
             match s.voices[vi].env_stage {
                 .Idle => {
@@ -1277,15 +1333,21 @@ pub fn RequiemSynth.render_block_at_bpm(
                     }
                 }
                 .Decay => {
-                    s.voices[vi].env_val = sus + (s.voices[vi].env_val - sus) * dec_mul
-                    if s.voices[vi].env_val <= sus + 0.001 {
-                        s.voices[vi].env_val = sus
-                        s.voices[vi].env_stage = .Sustain
+                    s.voices[vi].env_val = v_sus + (s.voices[vi].env_val - v_sus) * v_dec_mul
+                    if s.voices[vi].env_val <= v_sus + 0.001 {
+                        s.voices[vi].env_val = v_sus
+                        if v_art == 2u8 && v_sus <= 0.0005 {
+                            s.voices[vi].env_stage = .Idle
+                            s.voices[vi].active = false
+                            continue
+                        } else {
+                            s.voices[vi].env_stage = .Sustain
+                        }
                     }
                 }
                 .Sustain => {}
                 .Release => {
-                    s.voices[vi].env_val *= rel_mul
+                    s.voices[vi].env_val *= v_rel_mul
                     if s.voices[vi].env_val <= 0.0005 {
                         s.voices[vi].env_val = 0.0
                         s.voices[vi].env_stage = .Idle
@@ -1361,8 +1423,8 @@ pub fn RequiemSynth.render_block_at_bpm(
                 v_r += s.voices[vi].sync_lp * sw
             }
 
-            // Industrial / Breathy / 8-Bit Metallic LFSR Noise Generator
-            if has_noise {
+            // Industrial / Breathy / 8-Bit Metallic LFSR Noise Generator (plus muted pick-scratch burst on Dead notes!)
+            if has_noise || v_art == 2u8 {
                 s.rng_seed = lcg_next(s.rng_seed)
                 let white = (((s.rng_seed >> 8u32) & 0xFFFFu32).to_f32() / 32767.5) - 1.0
                 let nc = std.f32.clamp(params.noise_color, 0.0, 1.0)
@@ -1386,7 +1448,8 @@ pub fn RequiemSynth.render_block_at_bpm(
                     let lfsr_v: f32 = if (s.voices[vi].lfsr_reg & 1u16) != 0u16 { 0.85 } else { -0.85 }
                     n_sig = white * (1.0 - m_blend) + lfsr_v * m_blend
                 }
-                let ng = std.f32.clamp(params.noise_mix, 0.0, 1.0) * 0.65
+                let eff_nmix = if v_art == 2u8 { std.f32.max(params.noise_mix, 0.52) } else { params.noise_mix }
+                let ng = std.f32.clamp(eff_nmix, 0.0, 1.0) * 0.65
                 v_l += n_sig * ng
                 v_r += n_sig * ng
             }

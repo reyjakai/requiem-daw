@@ -127,6 +127,7 @@ pub fn draw_header(s: DawState, mut v: ui.View<Msg>) {
             draw_pill(mut v, "tog_pl", "Playlist", s.show_playlist, c_crimson(), .TogglePlaylist)
             draw_pill(mut v, "tog_br", "Browser", s.show_browser, c_crimson(), .ToggleBrowser)
             draw_pill(mut v, "tog_insp", "Inspector", s.show_inspector, c_crimson(), .ToggleInspector)
+            draw_pill(mut v, "tog_help", "?", s.show_shortcuts_modal, c_amber(), .ToggleShortcutsModal)
         }
     }
 }
@@ -154,6 +155,7 @@ pub fn draw_open_menu(s: DawState, mut v: ui.View<Msg>) {
                     draw_pill(mut v, "f_rec", "Recover Autosave", true, c_amber(), .RecoverAutosave)
                 }
                 draw_pill(mut v, "f_mid", "Export MIDI...", false, c_crimson(), .ExportMidi)
+                draw_pill(mut v, "f_vgm", "Export VGM...", false, c_amber(), .ExportVgm)
                 draw_pill(mut v, "f_wav", "Export Audio...", true, c_crimson(), .OpenExportModal)
                 draw_pill(mut v, "f_stems", "Export Stems...", false, c_amber(), .ExportStems)
                 draw_pill(mut v, "f_packs", "Verified Free Packs...", false, c_emerald(), .OpenPacksModal)
@@ -607,12 +609,20 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                     v.text("mfx_fft_h", "LIVE MASTER FFT SPECTRUM (30Hz - 18kHz)", sec_st)
                     draw_fft_eq_graph(mut v, "mst_fft", 244.0, 62.0, s.core.master_fft_bands.view_of(), requiem_core.TrackFxParams {}, false) { _fx, _fy => .Noop }
 
-                    // Stereo Phase Correlation Meter (-1..+1) + LUFS + Live Limiter GR + Stereo Vectorscope!
+                    // Stereo Phase Correlation Meter (-1..+1) + ITU-R BS.1770-4 K-Weighted LUFS + True-Peak Hold + Vectorscope!
                     v.row("mf_corr_r", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
                         v.text("cl", "PHASE CORR (-1 / +1)", sec_st)
-                        v.text("cv", "${fmt_f2(s.core.master_corr)} | ${fmt_f1(s.core.master_lufs)} LUFS", dim_st)
+                        v.text("cv", "${fmt_f2(s.core.master_corr)} | M:${fmt_f1(s.core.master_lufs)}", dim_st)
                     }
                     draw_phase_corr_meter(mut v, "mst_corr", 244.0, 12.0, s.core.master_corr)
+
+                    v.row("mf_lufs_r", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.text("ll", "K-LUFS / dBTP", sec_st)
+                        v.row("lvr", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                            v.text("lv", "${fmt_f1(s.core.master_lufs_short)} | ${fmt_f1(s.core.master_true_peak_db)}", dim_st)
+                            draw_pill(mut v, "tp_rst", "Rst", false, c_amber(), .ResetTruePeakHold)
+                        }
+                    }
 
                     v.row("mf_gr_r", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
                         v.text("gl", "TRUE-PEAK LIMITER GR", sec_st)
@@ -691,6 +701,11 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                         draw_h_slider(mut v, "s", 118.0, mfx.guitar_bus_glue, c_crimson_hi()) { vn => .SetMasterParam { param: .GuitarBusGlue, norm: vn } }
                         v.text("v", "${(mfx.guitar_bus_glue * 100.0).to_u64()}%", dim_st)
                     }
+                    v.row("mb_gm", ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
+                        v.text("l", "Gtr Mud190", dim_st)
+                        draw_h_slider(mut v, "s", 118.0, mfx.guitar_bus_mud_tamer, c_amber()) { vn => .SetMasterParam { param: .GuitarBusMudTamer, norm: vn } }
+                        v.text("v", "${(mfx.guitar_bus_mud_tamer * 100.0).to_u64()}%", dim_st)
+                    }
                     v.row("mb_vg", ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
                         v.text("l", "VGM Glue", dim_st)
                         draw_h_slider(mut v, "s", 118.0, mfx.synth_bus_glue, c_amber()) { vn => .SetMasterParam { param: .SynthBusGlue, norm: vn } }
@@ -746,6 +761,7 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                     draw_fx_row(mut v, "fx_em", "Mid dB", fmt_f1(fx.eq_mid_db), (fx.eq_mid_db + 12.0) / 24.0, c_amber(), .EqMid)
                     draw_fx_row(mut v, "fx_eh", "High dB", fmt_f1(fx.eq_high_db), (fx.eq_high_db + 12.0) / 24.0, c_text_pri(), .EqHigh)
                     draw_fx_row(mut v, "fx_lp", "Hi-Cut Hz", "${fx.eq_lpf_hz.to_u64()}", (fx.eq_lpf_hz - 2500.0) / 17500.0, c_emerald(), .EqLpfHz)
+                    draw_fx_row(mut v, "fx_mt", "190Hz Mud", "${(fx.dynamic_mud_tamer * 100.0).to_u64()}%", fx.dynamic_mud_tamer, c_amber(), .DynamicMudTamer)
 
                     // 0b. Channel Strip Utility + Bus Routing + Aux Sends
                     v.text("ut_h", "ROUTING, AUX SENDS & CHANNEL UTILITY", sec_st)
@@ -1339,12 +1355,14 @@ pub fn draw_mixer(s: DawState, mut v: ui.View<Msg>) {
                         v.row("mid", ui.Box { align: .Center, justify: .Center, gap: 5.0 }) { mut v =>
                             draw_v_fader(mut v, "f", 18.0, 62.0, mf.guitar_bus_vol / 1.5, c_amber()) { vn => .SetMasterParam { param: .GuitarBusVol, norm: vn } }
                             draw_vu_meter(mut v, "vu", 12.0, 62.0, b_pl1, b_pr1)
-                            v.col("eq", ui.Box { w: .Fixed { pt: 40.0 }, gap: 3.0 }) { mut v =>
+                            v.col("eq", ui.Box { w: .Fixed { pt: 40.0 }, gap: 2.0 }) { mut v =>
                                 v.text("l1", "Sat", dim_st)
                                 draw_h_slider(mut v, "s1", 38.0, mf.guitar_bus_sat, c_crimson_hi()) { vn => .SetMasterParam { param: .GuitarBusSat, norm: vn } }
-                                v.text("l2", "Lo", dim_st)
+                                v.text("l2", "Mud", dim_st)
+                                draw_h_slider(mut v, "s2m", 38.0, mf.guitar_bus_mud_tamer, c_crimson()) { vn => .SetMasterParam { param: .GuitarBusMudTamer, norm: vn } }
+                                v.text("l3", "Lo", dim_st)
                                 draw_h_slider(mut v, "s2", 38.0, (mf.guitar_bus_low_db + 6.0) / 12.0, c_amber()) { vn => .SetMasterParam { param: .GuitarBusLowDb, norm: vn } }
-                                v.text("l3", "Hi", dim_st)
+                                v.text("l4", "Hi", dim_st)
                                 draw_h_slider(mut v, "s3", 38.0, (mf.guitar_bus_high_db + 6.0) / 12.0, c_emerald()) { vn => .SetMasterParam { param: .GuitarBusHighDb, norm: vn } }
                             }
                         }
@@ -1984,6 +2002,11 @@ pub fn draw_note_props_overlay(s: DawState, mut v: ui.View<Msg>) {
                 }
             }
 
+            v.row("np_art_r", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("l", "Articulation", lbl_st)
+                draw_pill(mut v, "np_art", requiem_core.note_articulation_label(note.articulation), note.articulation > 0u8, c_amber(), .CyclePropsArticulation)
+            }
+
             v.row("np_foot", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
                 draw_pill(mut v, "np_rst", "Reset", false, c_crimson(), .ResetPropsNote)
                 draw_pill(mut v, "np_acc", "Accept", true, c_emerald(), .CloseNoteProps)
@@ -2156,6 +2179,91 @@ pub fn draw_packs_modal_overlay(s: DawState, mut v: ui.View<Msg>) {
             v.row("pk_foot", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
                 draw_pill(mut v, "pk_add_local", "+ Add Custom Local Folder (.sfz / .nam / .wav)...", false, c_crimson_hi(), .AddBrowserFolder)
                 draw_pill(mut v, "pk_done", "Done", false, c_crimson(), .ClosePacksModal)
+            }
+        }
+    }
+}
+
+/// Studio Keyboard Shortcuts & Quick-Command Cheat Sheet Overlay (`?`, `Ctrl+/`, or Header `?` button).
+pub fn draw_shortcuts_modal_overlay(s: DawState, mut v: ui.View<Msg>) {
+    if !s.show_shortcuts_modal { return }
+    let bg_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(6u8, 7u8, 10u8, 0.72)) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(c_panel()),
+        border: .Some(c_amber()),
+        border_w: 1.5,
+        radius: 8.0,
+        pad: ui.Insets { left: 16.0, top: 14.0, right: 16.0, bottom: 14.0 },
+    })
+    let ttl_st = v.style(ui.Style { color: .Some(c_text_pri()), font: f_heading() })
+    let sec_st = v.style(ui.Style { color: .Some(c_crimson_hi()), font: f_micro() })
+    let key_st = v.style(ui.Style { color: .Some(c_amber()), font: f_micro_mono() })
+    let dsc_st = v.style(ui.Style { color: .Some(c_text_sec()), font: f_micro() })
+
+    let left_items: [(str, str)] = [
+        ("Space", "Play / Pause transport"),
+        ("Ctrl+Z / Ctrl+Y", "Undo / Redo (24 steps)"),
+        ("Ctrl+Q", "Quantize selected notes (+Swing)"),
+        ("Ctrl+A / C / V / D", "Select All / Copy / Paste / Dup"),
+        ("Up / Down", "Transpose +/-1 st (Scale Lock!)"),
+        ("Shift+Up / Down", "Transpose +/-1 Octave"),
+        ("Left / Right", "Nudge selected notes by snap"),
+        ("Enter / Dbl-Click", "Open Note Properties (Slide/PM)"),
+        ("S (with notes)", "Toggle FL Pitch-Slide on selection"),
+        ("Alt+Drag Vel Lane", "Linear Velocity Ramp / Crescendo"),
+    ]
+    let right_items: [(str, str)] = [
+        ("Ctrl+Drag Grid", "Marquee select notes (any tool)"),
+        ("Ctrl+Wheel", "Zoom centered at mouse cursor"),
+        ("Mid-Mouse Drag", "Pan Playlist or Piano Roll"),
+        ("Shift / Alt + Ruler", "Set Loop In / Loop Out points"),
+        ("Ctrl+Shift+A / S", "Arpeggiate / Strum selection"),
+        ("Ctrl+Shift+R / P", "Humanize / Power-Chord stamp"),
+        ("Tab Strip L/R Click", "Place fretted note / Erase note"),
+        ("AudioClip Inspector", "Warp, Slice->Kit, Audio->MIDI, Trig"),
+        ("File -> Export VGM", "Export Sega Genesis YM2612 .vgm"),
+        ("? / Ctrl+/ / Esc", "Toggle Shortcuts / Close Modal"),
+    ]
+
+    v.col("sc_bg", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: bg_st }) { mut v =>
+        v.col("sc_card", ui.Box { w: .Fixed { pt: 680.0 }, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+            v.on_input { move ev =>
+                match ev.kind {
+                    .Down { .. } => .Send(.Noop)
+                    _ => .Pass
+                }
+            }
+            v.row("sc_hdr", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("sc_t", "REQUIEM DAW — STUDIO SHORTCUTS & WORKFLOW CHEAT SHEET", ttl_st)
+                draw_pill(mut v, "sc_x", "x", false, c_crimson(), .ToggleShortcutsModal)
+            }
+            v.row("sc_cols", ui.Box { w: .Fill, gap: 18.0 }) { mut v =>
+                v.col("sc_l", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+                    v.text("sc_lh", "TRANSPORT & PIANO ROLL", sec_st)
+                    for i in 0..left_items.len() {
+                        let it = left_items[i]
+                        v.row("scl_${i}", ui.Box { align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
+                            v.text("k", it.0, key_st)
+                            v.text("d", it.1, dsc_st)
+                        }
+                    }
+                }
+                v.col("sc_r", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+                    v.text("sc_rh", "NAVIGATION, METAL & VGM TOOLS", sec_st)
+                    for i in 0..right_items.len() {
+                        let it = right_items[i]
+                        v.row("scr_${i}", ui.Box { align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
+                            v.text("k", it.0, key_st)
+                            v.text("d", it.1, dsc_st)
+                        }
+                    }
+                }
+            }
+        }
+        v.on_input { move ev =>
+            match ev.kind {
+                .Down { button: .Left, .. } => .Send(.ToggleShortcutsModal)
+                _ => .Pass
             }
         }
     }

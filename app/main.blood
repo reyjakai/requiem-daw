@@ -22,6 +22,10 @@ fn draw_studio(s: DawState, mut v: ui.View<Msg>) {
         v.key(.Escape, ui.Mods {}, .CancelTrackRename)
     } else {
         v.key(.Escape, ui.Mods {}, .CloseTopModal)
+        v.key(.Char { ch: 47u32 }, ctrl, .ToggleShortcutsModal)  // Ctrl+/
+        v.key(.Char { ch: 63u32 }, shift, .ToggleShortcutsModal) // Shift+? (US layout)
+        v.key(.Char { ch: 63u32 }, ui.Mods {}, .ToggleShortcutsModal) // Unshifted ? (Intl)
+        v.key(.Char { ch: 47u32 }, shift, .ToggleShortcutsModal) // Shift+/ fallback
         if no_modal {
             v.key(.Space, ui.Mods {}, .TogglePlay)
         }
@@ -102,6 +106,7 @@ fn draw_studio(s: DawState, mut v: ui.View<Msg>) {
         draw_note_props_overlay(s, mut v)
         draw_export_modal_overlay(s, mut v)
         draw_packs_modal_overlay(s, mut v)
+        draw_shortcuts_modal_overlay(s, mut v)
         draw_unsaved_modal_overlay(s, mut v)
     }
 }

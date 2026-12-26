@@ -84,6 +84,57 @@ priv fn Biquad.highpass(sr_in: f32, freq: f32, q_val: f32) -> Biquad {
     }
 }
 
+/// Constant-0 dB-peak Bandpass Biquad (used by Dynamic 190 Hz Guitar Palm-Mute Mud-Tamer!).
+priv fn Biquad.bandpass(sr_in: f32, freq: f32, q_val: f32) -> Biquad {
+    let sr = std.f32.max(sr_in, 8000.0)
+    let w0 = std.f32.TAU * std.f32.clamp(freq, 30.0, sr * 0.45) / sr
+    let cw = std.f32.cos(w0)
+    let sw = std.f32.sin(w0)
+    let alpha = sw / (2.0 * std.f32.max(q_val, 0.3))
+    let a0 = 1.0 + alpha
+    Biquad {
+        b0: alpha / a0,
+        b1: 0.0,
+        b2: -alpha / a0,
+        a1: (-2.0 * cw) / a0,
+        a2: (1.0 - alpha) / a0,
+    }
+}
+
+/// Exact ITU-R BS.1770-4 Stage 1 Pre-Filter (De Man Bilinear Transform: +4.0 dB Acoustic Head-Model Shelf).
+/// Matches official ITU-R BS.1770-4 coefficients to 0.000 dB across 44.1 / 48 / 96 / 192 kHz!
+pub fn make_kweight_shelf(sr_in: f32) -> (f32, f32, f32, f32, f32) {
+    let sr = std.f64.max(sr_in.to_f64(), 8000.0)
+    let f0: f64 = 1681.974450955533
+    let q: f64 = 0.7071752369554196
+    let vh: f64 = 1.584864701130855
+    let vb: f64 = 1.258720930232562
+    let k = std.f64.tan(std.f64.PI * std.f64.clamp(f0, 200.0, sr * 0.45) / sr)
+    let kk = k * k
+    let kq = k / q
+    let a0 = 1.0 + kq + kk
+    let b0 = ((vh + vb * kq + kk) / a0).to_f32()
+    let b1 = ((2.0 * (kk - vh)) / a0).to_f32()
+    let b2 = ((vh - vb * kq + kk) / a0).to_f32()
+    let a1 = ((2.0 * (kk - 1.0)) / a0).to_f32()
+    let a2 = ((1.0 - kq + kk) / a0).to_f32()
+    (b0, b1, b2, a1, a2)
+}
+
+/// Exact ITU-R BS.1770-4 Stage 2 RLB High-Pass Filter (38.135 Hz, Q = 0.500327, unity HF gain `b = [1, -2, 1]`).
+pub fn make_kweight_hpf(sr_in: f32) -> (f32, f32, f32, f32, f32) {
+    let sr = std.f64.max(sr_in.to_f64(), 8000.0)
+    let f0: f64 = 38.13547087602444
+    let q: f64 = 0.5003270373238773
+    let k = std.f64.tan(std.f64.PI * f0 / sr)
+    let kk = k * k
+    let kq = k / q
+    let a0 = 1.0 + kq + kk
+    let a1 = ((2.0 * (kk - 1.0)) / a0).to_f32()
+    let a2 = ((1.0 - kq + kk) / a0).to_f32()
+    (1.0, -2.0, 1.0, a1, a2)
+}
+
 /// Synthesize a studio-calibrated minimum-phase 256-tap 4x12 Cabinet Impulse Response!
 /// mode 0 = Mesa Boogie OS 4x12 Vintage 30 (SM57 + R121 blend — modern death/djent metal standard!)
 /// mode 1 = Marshall 1960B 4x12 Greenback (bright upper-mid crunch — classic power metal & shred!)
@@ -247,6 +298,10 @@ pub struct TrackFxProcessor {
     eq_hi_l: OnePole = OnePole {}
     eq_lo_r: OnePole = OnePole {}
     eq_hi_r: OnePole = OnePole {}
+    // Dynamic 190 Hz Guitar Palm-Mute Mud-Tamer (bandpass sidechain detector + dynamic cut!)
+    mud_bp_l: Biquad = Biquad {}
+    mud_bp_r: Biquad = Biquad {}
+    mud_env: f32 = 0.0
     // Tempo-Synced Ping-Pong Delay
     dly_l: Vec<f32>
     dly_r: Vec<f32>
@@ -336,6 +391,7 @@ pub fn TrackFxProcessor.reset(mut p: TrackFxProcessor) {
     p.eq_mid_l.z1 = 0.0; p.eq_mid_l.z2 = 0.0; p.eq_mid_r.z1 = 0.0; p.eq_mid_r.z2 = 0.0
     p.eq_lpf_l.z1 = 0.0; p.eq_lpf_l.z2 = 0.0; p.eq_lpf_r.z1 = 0.0; p.eq_lpf_r.z2 = 0.0
     p.eq_lo_l.z = 0.0; p.eq_hi_l.z = 0.0; p.eq_lo_r.z = 0.0; p.eq_hi_r.z = 0.0
+    p.mud_bp_l.z1 = 0.0; p.mud_bp_l.z2 = 0.0; p.mud_bp_r.z1 = 0.0; p.mud_bp_r.z2 = 0.0; p.mud_env = 0.0
     p.crush_cnt = 0.0; p.crush_hold_l = 0.0; p.crush_hold_r = 0.0
     p.rev_hp.z = 0.0
     p.rev_lp0 = 0.0; p.rev_lp1 = 0.0; p.rev_lp2 = 0.0; p.rev_lp3 = 0.0
@@ -484,6 +540,14 @@ pub fn TrackFxProcessor.process_block(
     }
     let g_lo = db_to_lin(std.f32.clamp(fx.eq_low_db, -12.0, 12.0))
     let g_hi = db_to_lin(std.f32.clamp(fx.eq_high_db, -12.0, 12.0))
+    let mud_amt = std.f32.clamp(fx.dynamic_mud_tamer, 0.0, 1.0)
+    let mud_atk = std.f32.clamp(1.0 - std.f32.exp(-1.0 / (0.005 * sr)), 0.0005, 0.25)
+    let mud_rel = std.f32.clamp(1.0 - std.f32.exp(-1.0 / (0.065 * sr)), 0.0001, 0.04)
+    if mud_amt > 0.01 {
+        let bp = Biquad.bandpass(sr, 190.0, 1.15)
+        p.mud_bp_l.b0 = bp.b0; p.mud_bp_l.b1 = bp.b1; p.mud_bp_l.b2 = bp.b2; p.mud_bp_l.a1 = bp.a1; p.mud_bp_l.a2 = bp.a2
+        p.mud_bp_r.b0 = bp.b0; p.mud_bp_r.b1 = bp.b1; p.mud_bp_r.b2 = bp.b2; p.mud_bp_r.a1 = bp.a1; p.mud_bp_r.a2 = bp.a2
+    }
 
     let crush_steps = std.f32.exp2(std.f32.clamp(fx.crush_bits, 3.0, 16.0) - 1.0)
     let crush_ds = std.f32.clamp(fx.crush_downsample, 1.0, 24.0)
@@ -672,6 +736,20 @@ pub fn TrackFxProcessor.process_block(
         if has_lpf {
             l = p.eq_lpf_l.tick(l)
             r = p.eq_lpf_r.tick(r)
+        }
+        // 4b. Dynamic 190 Hz Metal Guitar Palm-Mute Chug Mud-Tamer!
+        if mud_amt > 0.01 {
+            let bpl = p.mud_bp_l.tick(l)
+            let bpr = p.mud_bp_r.tick(r)
+            let mpk = std.f32.max(std.f32.abs(bpl), std.f32.abs(bpr))
+            let mc = if mpk > p.mud_env { mud_atk } else { mud_rel }
+            p.mud_env = flush_denorm_fx(p.mud_env + (mpk - p.mud_env) * mc)
+            let thresh = 0.16 - mud_amt * 0.10
+            if p.mud_env > thresh {
+                let cut = std.f32.clamp((p.mud_env - thresh) * mud_amt * 3.2, 0.0, 0.62)
+                l -= bpl * cut
+                r -= bpr * cut
+            }
         }
 
         // 5. Tempo-Synced Stereo Ping-Pong Delay
@@ -917,6 +995,9 @@ pub struct BusGlueState {
     pub hi_r: f32 = 0.0
     pub dc_l: f32 = 0.0
     pub dc_r: f32 = 0.0
+    pub mud_bp_l: Biquad = Biquad {}
+    pub mud_bp_r: Biquad = Biquad {}
+    pub mud_env: f32 = 0.0
 }
 
 pub fn BusGlueState.reset(mut g: BusGlueState) {
@@ -924,10 +1005,13 @@ pub fn BusGlueState.reset(mut g: BusGlueState) {
     g.lo_l = 0.0; g.lo_r = 0.0
     g.hi_l = 0.0; g.hi_r = 0.0
     g.dc_l = 0.0; g.dc_r = 0.0
+    g.mud_bp_l.z1 = 0.0; g.mud_bp_l.z2 = 0.0
+    g.mud_bp_r.z1 = 0.0; g.mud_bp_r.z2 = 0.0
+    g.mud_env = 0.0
 }
 
 pub fn BusGlueState.process_block(mut g: BusGlueState, glue: f32, vol: f32, mut l: [f32], mut r: [f32]) {
-    let _ = g.process_block_full(44100.0, glue, vol, 0.0, 0.0, 0.0, mut l, mut r)
+    let _ = g.process_block_full(44100.0, glue, vol, 0.0, 0.0, 0.0, 0.0, mut l, mut r)
 }
 
 pub fn BusGlueState.process_block_full(
@@ -938,6 +1022,7 @@ pub fn BusGlueState.process_block_full(
     low_db: f32,
     high_db: f32,
     sat: f32,
+    mud_tamer: f32,
     mut l: [f32],
     mut r: [f32],
 ) -> (f32, f32) {
@@ -945,12 +1030,20 @@ pub fn BusGlueState.process_block_full(
     let gl = std.f32.clamp(glue, 0.0, 1.0)
     let v = std.f32.clamp(vol, 0.0, 1.6)
     let drv = std.f32.clamp(sat, 0.0, 1.0)
+    let mt = std.f32.clamp(mud_tamer, 0.0, 1.0)
     let has_eq = std.f32.abs(low_db) > 0.08 || std.f32.abs(high_db) > 0.08
     let lo_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 150.0 / sr), 0.004, 0.35)
     let hi_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 3800.0 / sr), 0.03, 0.72)
     let dc_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 10.0 / sr), 0.0002, 0.02)
     let glue_atk = std.f32.clamp(1.0 - std.f32.exp(-1.0 / (0.00025 * sr)), 0.01, 0.35)
     let glue_rel = std.f32.clamp(1.0 - std.f32.exp(-1.0 / (0.006 * sr)), 0.0005, 0.05)
+    let mud_atk = std.f32.clamp(1.0 - std.f32.exp(-1.0 / (0.005 * sr)), 0.0005, 0.25)
+    let mud_rel = std.f32.clamp(1.0 - std.f32.exp(-1.0 / (0.065 * sr)), 0.0001, 0.04)
+    if mt > 0.01 {
+        let bp = Biquad.bandpass(sr, 190.0, 1.15)
+        g.mud_bp_l.b0 = bp.b0; g.mud_bp_l.b1 = bp.b1; g.mud_bp_l.b2 = bp.b2; g.mud_bp_l.a1 = bp.a1; g.mud_bp_l.a2 = bp.a2
+        g.mud_bp_r.b0 = bp.b0; g.mud_bp_r.b1 = bp.b1; g.mud_bp_r.b2 = bp.b2; g.mud_bp_r.a1 = bp.a1; g.mud_bp_r.a2 = bp.a2
+    }
     let lo_g = std.f32.exp2(std.f32.clamp(low_db, -9.0, 9.0) * 0.1660964)
     let hi_g = std.f32.exp2(std.f32.clamp(high_db, -9.0, 9.0) * 0.1660964)
     let sat_pre = 1.0 + drv * 3.5
@@ -961,6 +1054,20 @@ pub fn BusGlueState.process_block_full(
     for i in 0..n {
         let sl = l[i]
         let sr_v = r[i]
+        if mt > 0.01 {
+            // Dynamic 190 Hz Palm-Mute Chug Mud-Tamer: ducks ONLY surging 120-280 Hz boom up to -8 dB!
+            let bpl = g.mud_bp_l.tick(sl)
+            let bpr = g.mud_bp_r.tick(sr_v)
+            let mpk = std.f32.max(std.f32.abs(bpl), std.f32.abs(bpr))
+            let mc = if mpk > g.mud_env { mud_atk } else { mud_rel }
+            g.mud_env = flush_denorm_fx(g.mud_env + (mpk - g.mud_env) * mc)
+            let thresh = 0.16 - mt * 0.10
+            if g.mud_env > thresh {
+                let cut = std.f32.clamp((g.mud_env - thresh) * mt * 3.2, 0.0, 0.62)
+                sl -= bpl * cut
+                sr_v -= bpr * cut
+            }
+        }
         if has_eq {
             g.lo_l = flush_denorm_fx(g.lo_l + lo_c * (sl - g.lo_l))
             g.lo_r = flush_denorm_fx(g.lo_r + lo_c * (sr_v - g.lo_r))

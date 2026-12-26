@@ -67,10 +67,27 @@ pub struct RenderCore {
     chk_lp: f32 = 0.0
     pub master_peak_l: f32 = 0.0
     pub master_peak_r: f32 = 0.0
-    pub master_lufs: f32 = -60.0
+    pub master_lufs: f32 = -60.0       // ITU-R BS.1770-4 K-Weighted Momentary LUFS (400 ms)
+    pub master_lufs_short: f32 = -60.0 // ITU-R BS.1770-4 K-Weighted Short-Term LUFS (3.0 s)
+    pub master_true_peak_db: f32 = -60.0 // Live 12-Tap Kaiser-Sinc True-Peak Max Hold (dBTP)
     pub master_corr: f32 = 1.0
     pub master_lim_gr_db: f32 = 0.0
     pub lufs_energy_sq: f32 = 0.0
+    pub lufs_short_sq: f32 = 0.0
+    // ITU-R BS.1770-4 2-Stage K-Weighting Filter states (L & R)
+    kw_s1_z1_l: f32 = 0.0
+    kw_s1_z2_l: f32 = 0.0
+    kw_s1_z1_r: f32 = 0.0
+    kw_s1_z2_r: f32 = 0.0
+    kw_s2_z1_l: f32 = 0.0
+    kw_s2_z2_l: f32 = 0.0
+    kw_s2_z1_r: f32 = 0.0
+    kw_s2_z2_r: f32 = 0.0
+    kw1: (f32, f32, f32, f32, f32)
+    kw2: (f32, f32, f32, f32, f32)
+    tp_ring_l: Vec<f32>
+    tp_ring_r: Vec<f32>
+    tp_ring_idx: u64 = 0u64
     pub scope_samples: Vec<f32>
     pub scope_l: Vec<f32>
     pub scope_r: Vec<f32>
@@ -160,6 +177,10 @@ pub fn RenderCore.new(sr_in: f32, move project: requiem_core.Project) -> RenderC
         track_peaks_r: Vec.filled(MAX_METER_TRACKS, 0.0f32),
         bus_peaks_l: Vec.filled(3u64, 0.0f32),
         bus_peaks_r: Vec.filled(3u64, 0.0f32),
+        kw1: make_kweight_shelf(sample_rate),
+        kw2: make_kweight_hpf(sample_rate),
+        tp_ring_l: Vec.filled(16u64, 0.0f32),
+        tp_ring_r: Vec.filled(16u64, 0.0f32),
         tuner_ring: Vec.filled(2048u64, 0.0f32),
         fft_ring: Vec.filled(256u64, 0.0f32),
         lim_buf_l: Vec.filled(buf_len, 0.0f32),
@@ -287,7 +308,13 @@ pub fn RenderCore.clear_slots_for_project(mut c: RenderCore) needs { requiem_cor
     c.lim_buf_idx = 0u64; c.lim_idx = 0u64; c.lim_gain = 1.0; c.lim_g_sum = c.lim_ma.len().to_f32()
     c.bus_drum_glue.reset(); c.bus_gtr_glue.reset(); c.bus_vgm_glue.reset()
     for bi in 0..c.bus_peaks_l.len() { c.bus_peaks_l[bi] = 0.0; c.bus_peaks_r[bi] = 0.0 }
-    c.lufs_energy_sq = 0.0
+    c.lufs_energy_sq = 0.0; c.lufs_short_sq = 0.0
+    c.master_lufs = -60.0; c.master_lufs_short = -60.0; c.master_true_peak_db = -60.0
+    c.kw_s1_z1_l = 0.0; c.kw_s1_z2_l = 0.0; c.kw_s1_z1_r = 0.0; c.kw_s1_z2_r = 0.0
+    c.kw_s2_z1_l = 0.0; c.kw_s2_z2_l = 0.0; c.kw_s2_z1_r = 0.0; c.kw_s2_z2_r = 0.0
+    for x in mut c.tp_ring_l { x = 0.0 }
+    for x in mut c.tp_ring_r { x = 0.0 }
+    c.tp_ring_idx = 0u64
     c.sync_slots()
 }
 
@@ -1126,7 +1153,13 @@ pub fn RenderCore.panic(mut c: RenderCore) needs { requiem_core.VstHost, requiem
     c.lim_buf_idx = 0u64; c.lim_idx = 0u64; c.lim_gain = 1.0; c.lim_g_sum = c.lim_ma.len().to_f32()
     c.bus_drum_glue.reset(); c.bus_gtr_glue.reset(); c.bus_vgm_glue.reset()
     for bi in 0..c.bus_peaks_l.len() { c.bus_peaks_l[bi] = 0.0; c.bus_peaks_r[bi] = 0.0 }
-    c.lufs_energy_sq = 0.0
+    c.lufs_energy_sq = 0.0; c.lufs_short_sq = 0.0
+    c.master_lufs = -60.0; c.master_lufs_short = -60.0; c.master_true_peak_db = -60.0
+    c.kw_s1_z1_l = 0.0; c.kw_s1_z2_l = 0.0; c.kw_s1_z1_r = 0.0; c.kw_s1_z2_r = 0.0
+    c.kw_s2_z1_l = 0.0; c.kw_s2_z2_l = 0.0; c.kw_s2_z1_r = 0.0; c.kw_s2_z2_r = 0.0
+    for x in mut c.tp_ring_l { x = 0.0 }
+    for x in mut c.tp_ring_r { x = 0.0 }
+    c.tp_ring_idx = 0u64
 }
 
 pub fn RenderCore.seek_beat(mut c: RenderCore, beat: f64) needs { requiem_core.VstHost } {
@@ -1394,7 +1427,7 @@ priv fn RenderCore.render_subblock(
                             let dur = std.f64.min(note.duration_beats, pat_len - abs_s)
                             let abs_e = abs_s + std.f64.max(dur, 0.03)
                             match c.project.tracks[ti].instrument {
-                                .Synth { params } => c.slots[si].synth.note_on_ex(note.pitch, note.velocity, note.fine_pitch, note.pan, params)
+                                .Synth { params } => c.slots[si].synth.note_on_art(note.pitch, note.velocity, note.fine_pitch, note.pan, note.articulation, params)
                                 .Sampler { params } => c.slots[si].sampler.note_on(note.pitch, note.velocity, params)
                                 .Vst { .. } => {
                                     let vh = c.slots[si].vst_handle
@@ -1403,7 +1436,7 @@ priv fn RenderCore.render_subblock(
                                     } else if vh > 0 && requiem_core.VstHost.vst_status(vh) == 2 {
                                         requiem_core.VstHost.vst_note_on(vh, note.pitch, note.velocity)
                                     } else {
-                                        c.slots[si].synth.note_on_ex(note.pitch, note.velocity, note.fine_pitch, note.pan, requiem_core.SynthParams.preset_cyber_lead())
+                                        c.slots[si].synth.note_on_art(note.pitch, note.velocity, note.fine_pitch, note.pan, note.articulation, requiem_core.SynthParams.preset_cyber_lead())
                                     }
                                 }
                                 .AudioTrack { .. } => {}
@@ -1452,7 +1485,7 @@ priv fn RenderCore.render_subblock(
                                 let dur = std.f64.min(note.duration_beats, cl.length_beats - rel)
                                 let abs_e = abs_s + std.f64.max(dur, 0.03)
                                 match c.project.tracks[ti].instrument {
-                                    .Synth { params } => c.slots[si].synth.note_on_ex(note.pitch, note.velocity, note.fine_pitch, note.pan, params)
+                                    .Synth { params } => c.slots[si].synth.note_on_art(note.pitch, note.velocity, note.fine_pitch, note.pan, note.articulation, params)
                                     .Sampler { params } => c.slots[si].sampler.note_on(note.pitch, note.velocity, params)
                                     .Vst { .. } => {
                                         let vh = c.slots[si].vst_handle
@@ -1461,7 +1494,7 @@ priv fn RenderCore.render_subblock(
                                         } else if vh > 0 && requiem_core.VstHost.vst_status(vh) == 2 {
                                             requiem_core.VstHost.vst_note_on(vh, note.pitch, note.velocity)
                                         } else {
-                                            c.slots[si].synth.note_on_ex(note.pitch, note.velocity, note.fine_pitch, note.pan, requiem_core.SynthParams.preset_cyber_lead())
+                                            c.slots[si].synth.note_on_art(note.pitch, note.velocity, note.fine_pitch, note.pan, note.articulation, requiem_core.SynthParams.preset_cyber_lead())
                                         }
                                     }
                                     .AudioTrack { .. } => {}
@@ -2005,7 +2038,7 @@ priv fn RenderCore.render_subblock(
     let gtr_on = any_bus_gtr && !mfx.guitar_bus_mute && (!any_bus_solo || mfx.guitar_bus_solo)
     let vgm_on = any_bus_vgm && !mfx.synth_bus_mute && (!any_bus_solo || mfx.synth_bus_solo)
     if drm_on {
-        let bp = c.bus_drum_glue.process_block_full(c.sample_rate, mfx.drum_bus_glue, mfx.drum_bus_vol, mfx.drum_bus_low_db, mfx.drum_bus_high_db, mfx.drum_bus_sat, mut c.bus_drum_l.items.slice_mut(0u64, frames), mut c.bus_drum_r.items.slice_mut(0u64, frames))
+        let bp = c.bus_drum_glue.process_block_full(c.sample_rate, mfx.drum_bus_glue, mfx.drum_bus_vol, mfx.drum_bus_low_db, mfx.drum_bus_high_db, mfx.drum_bus_sat, 0.0, mut c.bus_drum_l.items.slice_mut(0u64, frames), mut c.bus_drum_r.items.slice_mut(0u64, frames))
         c.bus_peaks_l[0u64] = std.f32.max(bp.0, c.bus_peaks_l[0u64] * peak_decay)
         c.bus_peaks_r[0u64] = std.f32.max(bp.1, c.bus_peaks_r[0u64] * peak_decay)
         for fi in 0..frames { out_l[fi] += c.bus_drum_l[fi]; out_r[fi] += c.bus_drum_r[fi] }
@@ -2013,7 +2046,7 @@ priv fn RenderCore.render_subblock(
         c.bus_peaks_l[0u64] *= peak_decay; c.bus_peaks_r[0u64] *= peak_decay
     }
     if gtr_on {
-        let bp = c.bus_gtr_glue.process_block_full(c.sample_rate, mfx.guitar_bus_glue, mfx.guitar_bus_vol, mfx.guitar_bus_low_db, mfx.guitar_bus_high_db, mfx.guitar_bus_sat, mut c.bus_gtr_l.items.slice_mut(0u64, frames), mut c.bus_gtr_r.items.slice_mut(0u64, frames))
+        let bp = c.bus_gtr_glue.process_block_full(c.sample_rate, mfx.guitar_bus_glue, mfx.guitar_bus_vol, mfx.guitar_bus_low_db, mfx.guitar_bus_high_db, mfx.guitar_bus_sat, mfx.guitar_bus_mud_tamer, mut c.bus_gtr_l.items.slice_mut(0u64, frames), mut c.bus_gtr_r.items.slice_mut(0u64, frames))
         c.bus_peaks_l[1u64] = std.f32.max(bp.0, c.bus_peaks_l[1u64] * peak_decay)
         c.bus_peaks_r[1u64] = std.f32.max(bp.1, c.bus_peaks_r[1u64] * peak_decay)
         for fi in 0..frames { out_l[fi] += c.bus_gtr_l[fi]; out_r[fi] += c.bus_gtr_r[fi] }
@@ -2021,7 +2054,7 @@ priv fn RenderCore.render_subblock(
         c.bus_peaks_l[1u64] *= peak_decay; c.bus_peaks_r[1u64] *= peak_decay
     }
     if vgm_on {
-        let bp = c.bus_vgm_glue.process_block_full(c.sample_rate, mfx.synth_bus_glue, mfx.synth_bus_vol, mfx.synth_bus_low_db, mfx.synth_bus_high_db, mfx.synth_bus_sat, mut c.bus_vgm_l.items.slice_mut(0u64, frames), mut c.bus_vgm_r.items.slice_mut(0u64, frames))
+        let bp = c.bus_vgm_glue.process_block_full(c.sample_rate, mfx.synth_bus_glue, mfx.synth_bus_vol, mfx.synth_bus_low_db, mfx.synth_bus_high_db, mfx.synth_bus_sat, 0.0, mut c.bus_vgm_l.items.slice_mut(0u64, frames), mut c.bus_vgm_r.items.slice_mut(0u64, frames))
         c.bus_peaks_l[2u64] = std.f32.max(bp.0, c.bus_peaks_l[2u64] * peak_decay)
         c.bus_peaks_r[2u64] = std.f32.max(bp.1, c.bus_peaks_r[2u64] * peak_decay)
         for fi in 0..frames { out_l[fi] += c.bus_vgm_l[fi]; out_r[fi] += c.bus_vgm_r[fi] }
@@ -2077,10 +2110,13 @@ priv fn RenderCore.render_subblock(
 
     let mpk_l: f32 = 0.0
     let mpk_r: f32 = 0.0
+    let block_tp_post: f32 = 0.0
     let sq_sum: f32 = 0.0
     let corr_lr: f32 = 0.0
     let corr_ll: f32 = 0.0
     let corr_rr: f32 = 0.0
+    let kw1 = c.kw1
+    let kw2 = c.kw2
     let use_ref = !c.offline_exporting && mfx.ref_active && c.ref_sample.is_some()
     let ref_gain = std.f32.exp2(std.f32.clamp(mfx.ref_gain_db, -18.0, 6.0) * 0.1660964)
 
@@ -2234,7 +2270,23 @@ priv fn RenderCore.render_subblock(
         }
         out_l[fi] = l
         out_r[fi] = r
-        sq_sum += l * l + r * r
+        // Genuine 2-stage ITU-R BS.1770-4 K-Weighting Filter for real Broadcast/Metal LUFS telemetry!
+        let k1l = kw1.0 * l + c.kw_s1_z1_l
+        c.kw_s1_z1_l = flush_denorm_eng(kw1.1 * l - kw1.3 * k1l + c.kw_s1_z2_l)
+        c.kw_s1_z2_l = flush_denorm_eng(kw1.2 * l - kw1.4 * k1l)
+        let k2l = kw2.0 * k1l + c.kw_s2_z1_l
+        c.kw_s2_z1_l = flush_denorm_eng(kw2.1 * k1l - kw2.3 * k2l + c.kw_s2_z2_l)
+        c.kw_s2_z2_l = flush_denorm_eng(kw2.2 * k1l - kw2.4 * k2l)
+
+        let k1r = kw1.0 * r + c.kw_s1_z1_r
+        c.kw_s1_z1_r = flush_denorm_eng(kw1.1 * r - kw1.3 * k1r + c.kw_s1_z2_r)
+        c.kw_s1_z2_r = flush_denorm_eng(kw1.2 * r - kw1.4 * k1r)
+        let k2r = kw2.0 * k1r + c.kw_s2_z1_r
+        c.kw_s2_z1_r = flush_denorm_eng(kw2.1 * k1r - kw2.3 * k2r + c.kw_s2_z2_r)
+        c.kw_s2_z2_r = flush_denorm_eng(kw2.2 * k1r - kw2.4 * k2r)
+
+        // Stereo sum of channel mean-square energies (ITU-R BS.1770-4: G_L = G_R = 1.0, sum = z_L + z_R!)
+        sq_sum += k2l * k2l + k2r * k2r
         corr_lr += l * r
         corr_ll += l * l
         corr_rr += r * r
@@ -2244,6 +2296,15 @@ priv fn RenderCore.render_subblock(
         let ar = std.f32.abs(r)
         if al > mpk_l { mpk_l = al }
         if ar > mpk_r { mpk_r = ar }
+        // True 4x 12-Tap Kaiser-Sinc inter-sample peak measurement (real dBTP, NOT raw sample peak!)
+        let tpi = c.tp_ring_idx & 15u64
+        c.tp_ring_l[tpi] = l
+        c.tp_ring_r[tpi] = r
+        let tp_l = true_peak_sinc12(c.tp_ring_l.view_of(), tpi)
+        let tp_r = true_peak_sinc12(c.tp_ring_r.view_of(), tpi)
+        c.tp_ring_idx = (c.tp_ring_idx + 1u64) & 15u64
+        let p_max = std.f32.max(tp_l, tp_r)
+        if p_max > block_tp_post { block_tp_post = p_max }
     }
     // Update live 32-band FFT spectrum (every ~4 subblocks -> ~30-60 Hz smooth display with <0.02% CPU!)
     c.fft_tick += 1u64
@@ -2284,11 +2345,24 @@ priv fn RenderCore.render_subblock(
     c.master_lim_gr_db = if inst_gr_db < c.master_lim_gr_db { inst_gr_db } else { c.master_lim_gr_db * peak_decay }
     c.master_peak_l = std.f32.max(mpk_l, c.master_peak_l * peak_decay)
     c.master_peak_r = std.f32.max(mpk_r, c.master_peak_r * peak_decay)
-    let mean_sq = sq_sum / std.f32.max((frames * 2u64).to_f32(), 1.0)
-    let lufs_alpha = std.f32.clamp(frames.to_f32() * 0.00023, 0.008, 0.25)
-    c.lufs_energy_sq = c.lufs_energy_sq * (1.0 - lufs_alpha) + mean_sq * lufs_alpha
+    if block_tp_post > 0.0001 {
+        let cur_tp_db = std.f32.clamp(20.0 * std.f32.log10(block_tp_post), -60.0, 6.0)
+        if cur_tp_db > c.master_true_peak_db { c.master_true_peak_db = cur_tp_db }
+    }
+    // ITU-R BS.1770-4 stereo energy: sum of per-channel mean-square (NOT divided by 2!)
+    let mean_sq = sq_sum / std.f32.max(frames.to_f32(), 1.0)
+    let sr_lufs = std.f32.max(c.sample_rate, 8000.0)
+    let mom_alpha = std.f32.clamp(1.0 - std.f32.exp(-frames.to_f32() / (0.40 * sr_lufs)), 0.0, 0.35)
+    let sht_alpha = std.f32.clamp(1.0 - std.f32.exp(-frames.to_f32() / (3.00 * sr_lufs)), 0.0, 0.12)
+    c.lufs_energy_sq = c.lufs_energy_sq * (1.0 - mom_alpha) + mean_sq * mom_alpha
+    c.lufs_short_sq = c.lufs_short_sq * (1.0 - sht_alpha) + mean_sq * sht_alpha
     c.master_lufs = if c.lufs_energy_sq > 0.000001 {
-        std.f32.clamp(10.0 * std.f32.log10(c.lufs_energy_sq) - 0.691, -60.0, 0.0)
+        std.f32.clamp(10.0 * std.f32.log10(c.lufs_energy_sq) - 0.691, -60.0, 6.0)
+    } else {
+        -60.0
+    }
+    c.master_lufs_short = if c.lufs_short_sq > 0.000001 {
+        std.f32.clamp(10.0 * std.f32.log10(c.lufs_short_sq) - 0.691, -60.0, 6.0)
     } else {
         -60.0
     }
