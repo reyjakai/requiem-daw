@@ -160,6 +160,8 @@ pub struct ArgentFxRack {
     dist_hp_r: f32 = 0.0
     dist_lp_l: f32 = 0.0
     dist_lp_r: f32 = 0.0
+    dist_lp2_l: f32 = 0.0
+    dist_lp2_r: f32 = 0.0
     dist_dc_l: f32 = 0.0
     dist_dc_r: f32 = 0.0
     os_prev_l: f32 = 0.0
@@ -223,6 +225,7 @@ pub fn ArgentFxRack.reset(mut a: ArgentFxRack) {
     a.fb_l = 0.0; a.fb_r = 0.0; a.fb_env = 0.0
     a.fb_svf.reset(); a.hm2_svf.reset()
     a.dist_hp_l = 0.0; a.dist_hp_r = 0.0; a.dist_lp_l = 0.0; a.dist_lp_r = 0.0
+    a.dist_lp2_l = 0.0; a.dist_lp2_r = 0.0
     a.dist_dc_l = 0.0; a.dist_dc_r = 0.0; a.os_prev_l = 0.0; a.os_prev_r = 0.0
     a.hilb_l.reset(); a.hilb_r.reset(); a.fs_phase = 0.0
     for x in mut a.comb_buf_l { x = 0.0 }
@@ -253,43 +256,43 @@ priv fn shape_nonlin(x: f32, mode: u8, drv: f32, fold: f32) -> f32 {
                 y = (std.f32.tanh(s) - std.f32.tanh(0.16 * drv)) * 0.92
             }
             2u8 => {
-                // Swedish HM-2 / DOOM Chainsaw Hard Asymmetric Diode Grind!
-                let g = 1.5 + drv * 9.5
+                // Swedish HM-2 / DOOM Chainsaw Tight Asymmetric Diode Grind (musical teeth, zero sputter!)
+                let g = 1.4 + drv * 5.8
                 let s = y * g
-                let d1 = if s > 0.0 { std.f32.tanh(s * 1.35) } else { std.f32.tanh(s * 0.85) * 0.90 }
-                y = std.f32.tanh(d1 * (1.4 + drv * 2.2)) * 0.88
+                let d1 = if s > 0.0 { std.f32.tanh(s * 1.25) } else { std.f32.tanh(s * 0.90) * 0.94 }
+                y = std.f32.tanh(d1 * (1.25 + drv * 1.45)) * 0.88
             }
             3u8 => {
                 // West-Coast Serge / Buchla Sine Wavefolder!
-                let fg = 1.2 + drv * 3.8 + fold * 4.5
-                y = std.f32.sin(std.f32.clamp(y * fg, -9.0, 9.0)) * 0.85 + std.f32.tanh(y * 1.2) * 0.18
+                let fg = 1.2 + drv * 3.2 + fold * 4.0
+                y = std.f32.sin(std.f32.clamp(y * fg, -8.5, 8.5)) * 0.82 + std.f32.tanh(y * 1.2) * 0.22
             }
             4u8 => {
-                // Rectifier Octave-Up Fuzz (|x| full-wave harmonic explosion!)
-                let g = 1.2 + drv * 6.0
+                // Rectifier Octave-Up Fuzz (|x| full-wave harmonic lift, smooth & punchy!)
+                let g = 1.2 + drv * 4.2
                 let s = y * g
-                let rect = std.f32.abs(s) * 0.72 + s * 0.35
-                y = std.f32.tanh(rect * 1.45) * 0.88
+                let rect = std.f32.abs(s) * 0.55 + s * 0.55
+                y = std.f32.tanh(rect * 1.30) * 0.88
             }
             5u8 => {
-                // Atari / Data Corrupter Stairstep Fuzz
-                let g = 1.4 + drv * 7.5
+                // Atari / Data Corrupter Stairstep Fuzz (musical crispness)
+                let g = 1.3 + drv * 4.8
                 let s = std.f32.tanh(y * g)
-                let steps: f32 = 12.0 - drv * 7.0
-                y = std.f32.round(s * steps) / std.f32.max(steps, 3.0)
+                let steps: f32 = 16.0 - drv * 9.0
+                y = std.f32.round(s * steps) / std.f32.max(steps, 4.0)
             }
             6u8 => {
-                // Soviet Polivoks Acid Overdrive (gritty resonant bite)
-                let g = 1.3 + drv * 6.8
+                // Soviet Polivoks Acid Overdrive (warm gritty resonant bite)
+                let g = 1.2 + drv * 4.8
                 let s = y * g
-                y = std.f32.tanh(s + 0.28 * s * s * s / (1.0 + s * s)) * 0.90
+                y = std.f32.tanh(s + 0.22 * s * s * s / (1.0 + s * s)) * 0.90
             }
             _ => {
-                // Argent 9-String Djent Dual-Stage High-Gain Smash!
-                let g = 1.8 + drv * 11.0
-                let s1 = std.f32.tanh(y * g + 0.12)
-                let s2 = std.f32.tanh(s1 * (1.8 + drv * 2.0) - 0.08)
-                y = s2 * 0.86
+                // Argent 9-String Djent Dual-Stage Tight Tube Metal Gain!
+                let g = 1.5 + drv * 6.5
+                let s1 = std.f32.tanh(y * g + 0.08)
+                let s2 = std.f32.tanh(s1 * (1.45 + drv * 1.35) - 0.05)
+                y = s2 * 0.88
             }
         }
     }
@@ -348,18 +351,19 @@ pub fn ArgentFxRack.process_pre_space(
         let am = std.f32.abs(mono)
         let ec: f32 = if am > a.sub_env { 0.04 } else { 0.0018 }
         a.sub_env = afx_flush(a.sub_env + (am - a.sub_env) * ec)
-        let raw_sub = a.sub_flip * std.f32.min(a.sub_env * 1.85, 0.95)
-        let sm_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 1400.0 / sr), 0.02, 0.65)
+        let raw_sub = a.sub_flip * std.f32.min(a.sub_env * 1.65, 0.92)
+        // Warm 460 Hz analog Boss OC-2 lowpass so sub-octave growls smoothly instead of raspy square static!
+        let sm_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 460.0 / sr), 0.015, 0.45)
         a.sub_smooth = afx_flush(a.sub_smooth + (raw_sub - a.sub_smooth) * sm_c)
         let dc_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 24.0 / sr), 0.001, 0.04)
         a.sub_dc = afx_flush(a.sub_dc + (a.sub_smooth - a.sub_dc) * dc_c)
-        let sub_out = (a.sub_smooth - a.sub_dc) * sf * 0.72
+        let sub_out = (a.sub_smooth - a.sub_dc) * sf * 0.62
         l += sub_out
         r += sub_out
     }
 
-    // 3. MICK GORDON ARGENT FEEDBACK MATRIX (Input-Envelope Gated so staccato djent rests slam shut!)
-    //    + 8-Mode 2x-Oversampled Distortion & Serge Wavefolder!
+    // 3. MICK GORDON ARGENT FEEDBACK MATRIX (Input-Envelope Gated!)
+    //    + PARALLEL 150 Hz CLEAN-SUB SPLIT + 8-Mode 2x-Oversampled Distortion & 2-Pole 4x12 Cabinet Shaper!
     let drv = std.f32.clamp(params.drive, 0.0, 1.0)
     let eff_fold = std.f32.clamp(params.wavefold + lfo2_val * params.lfo2_to_fold * 0.55, 0.0, 1.0)
     let fb_amt = std.f32.clamp(params.doom_feedback, 0.0, 1.0)
@@ -367,8 +371,6 @@ pub fn ArgentFxRack.process_pre_space(
 
     let fb_gate: f32 = 0.0
     if fb_amt > 0.001 {
-        // Razor-tight ISP-Decimator input-envelope gate (~2.5ms attack, ~18ms release) on PRE-feedback dry signal!
-        // Lets held chainsaw notes roar with chaotic feedback while slamming dead-shut on 16th-note palm-mute rests!
         let in_pk = std.f32.max(std.f32.abs(l_in), std.f32.abs(r_in))
         let att_c = std.f32.clamp(1.0 - std.f32.exp(-1.0 / (0.0025 * sr)), 0.003, 0.22)
         let rel_c = std.f32.clamp(1.0 - std.f32.exp(-1.0 / (0.018 * sr)), 0.0005, 0.08)
@@ -379,15 +381,14 @@ pub fn ArgentFxRack.process_pre_space(
         let fb_fc = std.f32.clamp(params.doom_fb_freq, 120.0, 3600.0)
         let fb_g = std.f32.tan(std.f32.PI * fb_fc * inv_sr)
         let chaos = std.f32.clamp(params.doom_fb_chaos, 0.0, 1.0)
-        let fb_k = std.f32.clamp(0.65 - chaos * 0.34, 0.25, 0.85)
+        let fb_k = std.f32.clamp(0.65 - chaos * 0.30, 0.30, 0.85)
         let fbp = a.fb_svf.tick_bp(a.fb_l, a.fb_r, fb_g, fb_k)
-        // Normalize bandpass to 0 dB unity peak (* fb_k) + gate cleanly so held notes roar & rests snap dead-silent!
         let bp_l = fbp.0 * fb_k
         let bp_r = fbp.1 * fb_k
-        let inj_l = std.f32.tanh((bp_l * (1.0 - chaos * 0.35) - bp_r * chaos * 0.45) * (1.1 + fb_amt * 1.6))
-        let inj_r = std.f32.tanh((bp_r * (1.0 - chaos * 0.35) + bp_l * chaos * 0.45) * (1.1 + fb_amt * 1.6))
-        l += inj_l * fb_amt * fb_gate * 0.56
-        r += inj_r * fb_amt * fb_gate * 0.56
+        let inj_l = std.f32.tanh((bp_l * (1.0 - chaos * 0.25) - bp_r * chaos * 0.30) * (1.0 + fb_amt * 1.35))
+        let inj_r = std.f32.tanh((bp_r * (1.0 - chaos * 0.25) + bp_l * chaos * 0.30) * (1.0 + fb_amt * 1.35))
+        l += inj_l * fb_amt * fb_gate * 0.42
+        r += inj_r * fb_amt * fb_gate * 0.42
     }
 
     if drv > 0.005 || eff_fold > 0.005 || dmode >= 2u8 {
@@ -398,18 +399,24 @@ pub fn ArgentFxRack.process_pre_space(
             l = std.f32.tanh(l * g) * norm
             r = std.f32.tanh(r * g) * norm
         } else {
-            // Pre-shape tight HPF & HM-2 1.25 kHz chainsaw snarl for high-gain metal modes
-            if dmode == 2u8 || dmode == 7u8 {
-                let hp_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 108.0 / sr), 0.004, 0.15)
+            // Mick Gordon Parallel Sub-Preservation Split (150 Hz):
+            // Keeps <150 Hz sub-bass 100% pure & earth-shaking while >150 Hz gets brutal chainsaw/djent grind with ZERO sputter!
+            let use_sub_split = dmode == 2u8 || dmode == 4u8 || dmode == 7u8
+            let clean_sub_l: f32 = 0.0
+            let clean_sub_r: f32 = 0.0
+            if use_sub_split {
+                let hp_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 150.0 / sr), 0.005, 0.18)
                 a.dist_hp_l = afx_flush(a.dist_hp_l + (l - a.dist_hp_l) * hp_c)
                 a.dist_hp_r = afx_flush(a.dist_hp_r + (r - a.dist_hp_r) * hp_c)
-                l = l - a.dist_hp_l * 0.68
-                r = r - a.dist_hp_r * 0.68
+                clean_sub_l = std.f32.tanh(a.dist_hp_l * 1.25) * 0.92
+                clean_sub_r = std.f32.tanh(a.dist_hp_r * 1.25) * 0.92
+                l -= a.dist_hp_l
+                r -= a.dist_hp_r
                 if dmode == 2u8 {
-                    let hg = std.f32.tan(std.f32.PI * 1250.0 * inv_sr)
-                    let snarl = a.hm2_svf.tick_bp(l, r, hg, 0.62)
-                    l += snarl.0 * 0.72
-                    r += snarl.1 * 0.72
+                    let hg = std.f32.tan(std.f32.PI * 1180.0 * inv_sr)
+                    let snarl = a.hm2_svf.tick_bp(l, r, hg, 0.72)
+                    l += snarl.0 * 0.52
+                    r += snarl.1 * 0.52
                 }
             }
             // 2x Oversampled nonlinear wave-shaping (midpoint interpolation + 2-tap averaging LP!)
@@ -423,19 +430,21 @@ pub fn ArgentFxRack.process_pre_space(
             l = (y1_l + y2_l) * 0.5
             r = (y1_r + y2_r) * 0.5
 
-            // Post-distortion DC blocker (essential for Rectifier & Asymmetric Tube!) + metal cab presence shaping
+            // Post-distortion DC blocker + 2-Pole (12 dB/oct) Studio 4x12 Cabinet Shaper (kills rough fizz!)
             let dc_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 22.0 / sr), 0.001, 0.04)
             a.dist_dc_l = afx_flush(a.dist_dc_l + (l - a.dist_dc_l) * dc_c)
             a.dist_dc_r = afx_flush(a.dist_dc_r + (r - a.dist_dc_r) * dc_c)
             l -= a.dist_dc_l
             r -= a.dist_dc_r
 
-            let cab_fc: f32 = if dmode == 2u8 || dmode == 7u8 { 7400.0 } else if dmode == 5u8 { 8800.0 } else { 13500.0 }
-            let cab_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * cab_fc / sr), 0.05, 0.92)
+            let cab_fc: f32 = if dmode == 2u8 || dmode == 7u8 { 5800.0 } else if dmode == 4u8 || dmode == 5u8 { 6800.0 } else { 11500.0 }
+            let cab_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * cab_fc / sr), 0.05, 0.90)
             a.dist_lp_l = afx_flush(a.dist_lp_l + (l - a.dist_lp_l) * cab_c)
             a.dist_lp_r = afx_flush(a.dist_lp_r + (r - a.dist_lp_r) * cab_c)
-            l = a.dist_lp_l
-            r = a.dist_lp_r
+            a.dist_lp2_l = afx_flush(a.dist_lp2_l + (a.dist_lp_l - a.dist_lp2_l) * cab_c)
+            a.dist_lp2_r = afx_flush(a.dist_lp2_r + (a.dist_lp_r - a.dist_lp2_r) * cab_c)
+            l = a.dist_lp2_l + clean_sub_l
+            r = a.dist_lp2_r + clean_sub_r
         }
     }
     if fb_amt > 0.001 {
