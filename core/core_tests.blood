@@ -361,3 +361,48 @@ test "all 34 synth presets and Argent chaos generator round-trip JSON cleanly" {
     assert(dec_c.preset_name == chaos.preset_name)
     assert(std.f32.abs(dec_c.doom_feedback - chaos.doom_feedback) < 0.001)
 }
+
+test "automation lane, mono_bass_hz, and multi-tempo GM drum MIDI import round-trip cleanly" {
+    let p = Project.new_empty()
+    p.master_fx.mono_bass_hz = 160.0
+    p.tracks[0u64].auto_lane.enabled = true
+    p.tracks[0u64].auto_lane.target = .Drive
+    p.tracks[0u64].auto_lane.set_point(0.0, 0.25)
+    p.tracks[0u64].auto_lane.set_point(8.0, 0.90)
+
+    let dec = decode_project_json(encode_project_json(p)) catch { _ => Project.new_empty() }
+    assert(std.f32.abs(dec.master_fx.mono_bass_hz - 160.0) < 0.01)
+    assert(dec.tracks[0u64].auto_lane.enabled)
+    assert(dec.tracks[0u64].auto_lane.target == .Drive)
+    assert(dec.tracks[0u64].auto_lane.points.len() == 2u64)
+    assert(dec.tracks[0u64].auto_lane.eval(4.0) is .Some(v) && std.f32.abs(v - 0.575) < 0.02)
+
+    // Craft minimal Type-1 MIDI with 2 tempo events (120 BPM @ beat 0 -> 180 BPM @ beat 4) and a ch 9 GM drum track!
+    let m = std.bytes.Bytes.with_capacity(128u64)
+    // Header: MThd len=6 fmt=1 ntrks=1 tpq=480
+    m.push_str("MThd"); m.push_u32_be(6u32); m.push_u16_be(1u16); m.push_u16_be(1u16); m.push_u16_be(480u16)
+    let trk = std.bytes.Bytes.with_capacity(64u64)
+    // t=0: Tempo 120 BPM (500000 us = 0x07A120)
+    trk.push_byte(0u8); trk.push_byte(0xFFu8); trk.push_byte(0x51u8); trk.push_byte(3u8)
+    trk.push_byte(0x07u8); trk.push_byte(0xA1u8); trk.push_byte(0x20u8)
+    // t=0: Ch 9 Kick (36) on, t=240: off
+    trk.push_byte(0u8); trk.push_byte(0x99u8); trk.push_byte(36u8); trk.push_byte(110u8)
+    trk.push_byte(0x81u8); trk.push_byte(0x70u8); trk.push_byte(0x89u8); trk.push_byte(36u8); trk.push_byte(0u8)
+    // t=1920 (delta=1680 = 0x8D 0x10): Tempo 180 BPM (333333 us = 0x051615)
+    trk.push_byte(0x8Du8); trk.push_byte(0x10u8); trk.push_byte(0xFFu8); trk.push_byte(0x51u8); trk.push_byte(3u8)
+    trk.push_byte(0x05u8); trk.push_byte(0x16u8); trk.push_byte(0x15u8)
+    // t=1920: Ch 9 Snare (38) on, t=2160: off
+    trk.push_byte(0u8); trk.push_byte(0x99u8); trk.push_byte(38u8); trk.push_byte(120u8)
+    trk.push_byte(0x81u8); trk.push_byte(0x70u8); trk.push_byte(0x89u8); trk.push_byte(38u8); trk.push_byte(0u8)
+    // End of track
+    trk.push_byte(0u8); trk.push_byte(0xFFu8); trk.push_byte(0x2Fu8); trk.push_byte(0u8)
+    let trk_vec = std.bytes.Bytes.into_vec(move trk)
+    m.push_str("MTrk"); m.push_u32_be(trk_vec.len().to_u32())
+    for b in trk_vec { m.push_byte(b) }
+    let midi_vec = std.bytes.Bytes.into_vec(move m)
+    let imp = import_midi_bytes(midi_vec.view_of(), "metal_tempo") catch { _ => Project.new_empty() }
+    assert(std.f64.abs(imp.bpm - 120.0) < 0.5)
+    assert(imp.tempo_markers.len() == 2u64)
+    assert(std.f64.abs(imp.bpm_at(4.0) - 180.0) < 0.5)
+    assert(imp.tracks[0u64].instrument is .Sampler { params } && params.drum_map_mode)
+}

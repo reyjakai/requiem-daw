@@ -251,19 +251,36 @@ pub struct TrackFxProcessor {
     dly_l: Vec<f32>
     dly_r: Vec<f32>
     dly_idx: u64 = 0u64
-    // Gothic Hall Reverb
+    // Gothic Hall Modulated 4-Line Householder FDN Reverb + Input Allpass Diffusers & 150 Hz HPF
+    rev_ap1: Vec<f32>
+    rev_ap2: Vec<f32>
+    rev_api1: u64 = 0u64
+    rev_api2: u64 = 0u64
     rev_l0: Vec<f32>
     rev_l1: Vec<f32>
     rev_r0: Vec<f32>
     rev_r1: Vec<f32>
     rev_i0: u64 = 0u64
     rev_i1: u64 = 0u64
-    rev_lp_l: f32 = 0.0
-    rev_lp_r: f32 = 0.0
-    // Stereo Metal Double-Tracker (14 ms Haas wall-of-sound delay + subtle cab variance)
-    dt_buf: Vec<f32>
+    rev_i2: u64 = 0u64
+    rev_i3: u64 = 0u64
+    rev_hp: OnePole = OnePole {}
+    rev_lp0: f32 = 0.0
+    rev_lp1: f32 = 0.0
+    rev_lp2: f32 = 0.0
+    rev_lp3: f32 = 0.0
+    rev_lfo_ph0: f32 = 0.0
+    rev_lfo_ph1: f32 = 1.5707963
+    rev_lfo_ph2: f32 = 3.1415926
+    rev_lfo_ph3: f32 = 4.7123889
+    // True Stereo Micro-Pitch ADT Double-Tracker (symmetric 7ms/13ms split + opposing ±8c modulated pitch)
+    dt_buf_l: Vec<f32>
+    dt_buf_r: Vec<f32>
     dt_idx: u64 = 0u64
-    dt_lp: OnePole = OnePole {}
+    dt_lfo_ph_l: f32 = 0.0
+    dt_lfo_ph_r: f32 = 1.5707963
+    dt_lp_l: OnePole = OnePole {}
+    dt_lp_r: OnePole = OnePole {}
     // Sidechain Ducking Envelope
     pub sc_env: f32 = 0.0
 }
@@ -283,11 +300,14 @@ pub fn TrackFxProcessor.new(sr_in: f32) -> TrackFxProcessor {
         room_buf_r: Vec.filled(std.num.max((911.0 * sc).to_u64(), 128u64), 0.0f32),
         dly_l: Vec.filled(dly_len, 0.0f32),
         dly_r: Vec.filled(dly_len, 0.0f32),
-        rev_l0: Vec.filled(std.num.max((1557.0 * sc).to_u64(), 256u64), 0.0f32),
-        rev_l1: Vec.filled(std.num.max((1933.0 * sc).to_u64(), 256u64), 0.0f32),
-        rev_r0: Vec.filled(std.num.max((1617.0 * sc).to_u64(), 256u64), 0.0f32),
-        rev_r1: Vec.filled(std.num.max((2011.0 * sc).to_u64(), 256u64), 0.0f32),
-        dt_buf: Vec.filled(std.num.max((620.0 * sc).to_u64(), 128u64), 0.0f32),
+        rev_ap1: Vec.filled(std.num.max((197.0 * sc).to_u64(), 64u64), 0.0f32),
+        rev_ap2: Vec.filled(std.num.max((331.0 * sc).to_u64(), 96u64), 0.0f32),
+        rev_l0: Vec.filled(std.num.max((1153.0 * sc).to_u64(), 256u64), 0.0f32),
+        rev_l1: Vec.filled(std.num.max((1459.0 * sc).to_u64(), 256u64), 0.0f32),
+        rev_r0: Vec.filled(std.num.max((1787.0 * sc).to_u64(), 256u64), 0.0f32),
+        rev_r1: Vec.filled(std.num.max((2141.0 * sc).to_u64(), 256u64), 0.0f32),
+        dt_buf_l: Vec.filled(std.num.max((1024.0 * sc).to_u64(), 256u64), 0.0f32),
+        dt_buf_r: Vec.filled(std.num.max((1024.0 * sc).to_u64(), 256u64), 0.0f32),
     }
 }
 
@@ -317,7 +337,11 @@ pub fn TrackFxProcessor.reset(mut p: TrackFxProcessor) {
     p.eq_lpf_l.z1 = 0.0; p.eq_lpf_l.z2 = 0.0; p.eq_lpf_r.z1 = 0.0; p.eq_lpf_r.z2 = 0.0
     p.eq_lo_l.z = 0.0; p.eq_hi_l.z = 0.0; p.eq_lo_r.z = 0.0; p.eq_hi_r.z = 0.0
     p.crush_cnt = 0.0; p.crush_hold_l = 0.0; p.crush_hold_r = 0.0
-    p.rev_lp_l = 0.0; p.rev_lp_r = 0.0; p.dt_lp.z = 0.0; p.sc_env = 0.0
+    p.rev_hp.z = 0.0
+    p.rev_lp0 = 0.0; p.rev_lp1 = 0.0; p.rev_lp2 = 0.0; p.rev_lp3 = 0.0
+    p.rev_lfo_ph0 = 0.0; p.rev_lfo_ph1 = 1.5707963; p.rev_lfo_ph2 = 3.1415926; p.rev_lfo_ph3 = 4.7123889
+    p.dt_lfo_ph_l = 0.0; p.dt_lfo_ph_r = 1.5707963
+    p.dt_lp_l.z = 0.0; p.dt_lp_r.z = 0.0; p.sc_env = 0.0
     p.env_fast = 0.0
     p.env_slow = 0.0
     for x in mut p.conv_hist_l { x = 0.0 }
@@ -326,11 +350,14 @@ pub fn TrackFxProcessor.reset(mut p: TrackFxProcessor) {
     for x in mut p.room_buf_r { x = 0.0 }
     for x in mut p.dly_l { x = 0.0 }
     for x in mut p.dly_r { x = 0.0 }
+    for x in mut p.rev_ap1 { x = 0.0 }
+    for x in mut p.rev_ap2 { x = 0.0 }
     for x in mut p.rev_l0 { x = 0.0 }
     for x in mut p.rev_l1 { x = 0.0 }
     for x in mut p.rev_r0 { x = 0.0 }
     for x in mut p.rev_r1 { x = 0.0 }
-    for x in mut p.dt_buf { x = 0.0 }
+    for x in mut p.dt_buf_l { x = 0.0 }
+    for x in mut p.dt_buf_r { x = 0.0 }
 }
 
 priv fn db_to_lin(db: f32) -> f32 {
@@ -365,6 +392,21 @@ priv fn tube_stage_4x(
     let v2c = dc2.hp(v2, dc_c)
     // Stage 3: 6L6 push-pull power-amp sag & compression
     std.f32.tanh(v2c * 1.35) * 0.86
+}
+
+priv fn flush_denorm_fx(x: f32) -> f32 {
+    if std.f32.abs(x) < 0.00000000000000000001 { 0.0 } else { x }
+}
+
+priv fn read_mod_delay(buf: [f32], write_idx: u64, delay_samps: f32) -> f32 {
+    let blen = buf.len()
+    if blen < 4u64 { return 0.0 }
+    let d = std.f32.clamp(delay_samps, 1.0, (blen - 2u64).to_f32())
+    let di = d.to_u64()
+    let frac = d - di.to_f32()
+    let i0 = (write_idx + blen - di) % blen
+    let i1 = (write_idx + blen - di - 1u64) % blen
+    buf[i0] + (buf[i1] - buf[i0]) * frac
 }
 
 priv fn convolve_fir(hist: [f32], ir: [f32], write_idx: u64) -> f32 {
@@ -459,10 +501,16 @@ pub fn TrackFxProcessor.process_block(
     let dly_fb = std.f32.clamp(fx.delay_feedback, 0.0, 0.84)
     let dly_mix = std.f32.clamp(fx.delay_mix, 0.0, 1.0)
 
-    let rev_fb = 0.55 + std.f32.clamp(fx.reverb_size, 0.1, 1.0) * 0.34
+    let rev_fb = 0.56 + std.f32.clamp(fx.reverb_size, 0.1, 1.0) * 0.34
     let rev_mix = std.f32.clamp(fx.reverb_mix, 0.0, 1.0)
+    let rev_hp_c = std.f32.clamp(std.f32.TAU * 150.0 / sr, 0.005, 0.15)
+    let rev_lfo_inc = std.f32.TAU * 0.63 / sr
     let dt_amt = std.f32.clamp(fx.double_track, 0.0, 1.0)
-    let dt_lp_c = std.f32.clamp(2.0 * std.f32.PI * 3600.0 / sr, 0.05, 0.75)
+    let dt_lp_c = std.f32.clamp(2.0 * std.f32.PI * 4200.0 / sr, 0.05, 0.78)
+    let dt_lfo_inc = std.f32.TAU * 0.92 / sr
+    let dt_base_l = std.f32.clamp(0.0072 * sr, 32.0, (p.dt_buf_l.len() - 48u64).to_f32())
+    let dt_base_r = std.f32.clamp(0.0128 * sr, 48.0, (p.dt_buf_r.len() - 48u64).to_f32())
+    let dt_mod_depth = std.f32.clamp(0.00075 * sr, 4.0, 36.0)
 
     let active_cab_mode: u8 = if fx.cab_model == 2u8 && p.has_custom_ir { 2u8 }
         else if fx.cab_model == 1u8 { 1u8 }
@@ -638,37 +686,96 @@ pub fn TrackFxProcessor.process_block(
             r += dr * dly_mix * 0.78
         }
 
-        // 6. Gothic Hall Reverb
+        // 6. Gothic Hall Modulated 4-Line Householder FDN Reverb + 150 Hz HPF + 2-Stage Input Diffuser
         if rev_mix > 0.005 {
-            let mono = (l + r) * 0.35
+            let clean_in = p.rev_hp.hp((l + r) * 0.35, rev_hp_c)
+            // 2-stage allpass diffusion smears transients before the FDN tank
+            let ap1_len = p.rev_ap1.len()
+            let ap1_d = p.rev_ap1[p.rev_api1]
+            let ap1_o = -0.58 * clean_in + ap1_d
+            p.rev_ap1[p.rev_api1] = clean_in + 0.58 * ap1_o
+            p.rev_api1 = (p.rev_api1 + 1u64) % ap1_len
+
+            let ap2_len = p.rev_ap2.len()
+            let ap2_d = p.rev_ap2[p.rev_api2]
+            let diff_in = -0.55 * ap1_o + ap2_d
+            p.rev_ap2[p.rev_api2] = ap1_o + 0.55 * diff_in
+            p.rev_api2 = (p.rev_api2 + 1u64) % ap2_len
+
+            // Independent wrapped quadrature LFOs per FDN line (zero phase-wrap clicks!)
+            p.rev_lfo_ph0 += rev_lfo_inc
+            if p.rev_lfo_ph0 >= std.f32.TAU { p.rev_lfo_ph0 -= std.f32.TAU }
+            p.rev_lfo_ph1 += rev_lfo_inc * 1.13
+            if p.rev_lfo_ph1 >= std.f32.TAU { p.rev_lfo_ph1 -= std.f32.TAU }
+            p.rev_lfo_ph2 += rev_lfo_inc * 0.83
+            if p.rev_lfo_ph2 >= std.f32.TAU { p.rev_lfo_ph2 -= std.f32.TAU }
+            p.rev_lfo_ph3 += rev_lfo_inc * 1.29
+            if p.rev_lfo_ph3 >= std.f32.TAU { p.rev_lfo_ph3 -= std.f32.TAU }
+            let ms0 = 4.5 * std.f32.sin(p.rev_lfo_ph0)
+            let ms1 = 4.5 * std.f32.sin(p.rev_lfo_ph1)
+            let ms2 = 4.5 * std.f32.sin(p.rev_lfo_ph2)
+            let ms3 = 4.5 * std.f32.sin(p.rev_lfo_ph3)
+
             let l0_len = p.rev_l0.len()
             let l1_len = p.rev_l1.len()
             let r0_len = p.rev_r0.len()
             let r1_len = p.rev_r1.len()
-            let o_l = (p.rev_l0[p.rev_i0 % l0_len] + p.rev_l1[p.rev_i1 % l1_len]) * 0.5
-            let o_r = (p.rev_r0[p.rev_i0 % r0_len] + p.rev_r1[p.rev_i1 % r1_len]) * 0.5
-            p.rev_lp_l = o_l * 0.72 + p.rev_lp_l * 0.28
-            p.rev_lp_r = o_r * 0.72 + p.rev_lp_r * 0.28
-            p.rev_l0[p.rev_i0 % l0_len] = mono + p.rev_lp_l * rev_fb
-            p.rev_l1[p.rev_i1 % l1_len] = mono - p.rev_lp_r * (rev_fb * 0.94)
-            p.rev_r0[p.rev_i0 % r0_len] = mono + p.rev_lp_r * rev_fb
-            p.rev_r1[p.rev_i1 % r1_len] = mono - p.rev_lp_l * (rev_fb * 0.94)
-            p.rev_i0 += 1u64
-            p.rev_i1 += 1u64
-            l = l * (1.0 - rev_mix * 0.28) + o_l * rev_mix * 0.85
-            r = r * (1.0 - rev_mix * 0.28) + o_r * rev_mix * 0.85
+
+            let o0 = read_mod_delay(p.rev_l0.view_of(), p.rev_i0, (l0_len - 10u64).to_f32() + ms0)
+            let o1 = read_mod_delay(p.rev_l1.view_of(), p.rev_i1, (l1_len - 10u64).to_f32() + ms1)
+            let o2 = read_mod_delay(p.rev_r0.view_of(), p.rev_i2, (r0_len - 10u64).to_f32() + ms2)
+            let o3 = read_mod_delay(p.rev_r1.view_of(), p.rev_i3, (r1_len - 10u64).to_f32() + ms3)
+
+            // Air absorption lowpass damping inside feedback loop (denormal-safe)
+            p.rev_lp0 = flush_denorm_fx(o0 * 0.62 + p.rev_lp0 * 0.38)
+            p.rev_lp1 = flush_denorm_fx(o1 * 0.58 + p.rev_lp1 * 0.42)
+            p.rev_lp2 = flush_denorm_fx(o2 * 0.60 + p.rev_lp2 * 0.40)
+            p.rev_lp3 = flush_denorm_fx(o3 * 0.56 + p.rev_lp3 * 0.44)
+
+            // Orthogonal 4x4 Householder feedback matrix (H = I - 0.5 * 1*1^T -> exact energy conservation!)
+            let h_sum = (p.rev_lp0 + p.rev_lp1 + p.rev_lp2 + p.rev_lp3) * 0.5
+            p.rev_l0[p.rev_i0] = diff_in + (p.rev_lp0 - h_sum) * rev_fb
+            p.rev_l1[p.rev_i1] = diff_in + (p.rev_lp1 - h_sum) * rev_fb
+            p.rev_r0[p.rev_i2] = -diff_in + (p.rev_lp2 - h_sum) * rev_fb
+            p.rev_r1[p.rev_i3] = -diff_in + (p.rev_lp3 - h_sum) * rev_fb
+
+            p.rev_i0 = (p.rev_i0 + 1u64) % l0_len
+            p.rev_i1 = (p.rev_i1 + 1u64) % l1_len
+            p.rev_i2 = (p.rev_i2 + 1u64) % r0_len
+            p.rev_i3 = (p.rev_i3 + 1u64) % r1_len
+
+            let wet_l = (o0 - o1 + o2 * 0.7 - o3 * 0.7) * 0.42
+            let wet_r = (o2 - o3 + o0 * 0.7 - o1 * 0.7) * 0.42
+            l = l * (1.0 - rev_mix * 0.28) + wet_l * rev_mix * 0.92
+            r = r * (1.0 - rev_mix * 0.28) + wet_r * rev_mix * 0.92
         }
 
-        // 7. Stereo Metal Double-Tracker (14 ms Haas wall-of-sound guitar/lead widener!)
+        // 7. True Stereo Micro-Pitch ADT Double-Tracker (symmetric 7ms/13ms split + opposing ±8c modulated pitch!)
         if dt_amt > 0.005 {
-            let dt_len = p.dt_buf.len()
+            let dt_len = p.dt_buf_l.len()
             let mono_in = (l + r) * 0.5
-            let delayed = p.dt_buf[p.dt_idx]
-            p.dt_buf[p.dt_idx] = mono_in
+            p.dt_buf_l[p.dt_idx] = l
+            p.dt_buf_r[p.dt_idx] = r
+
+            // Independent wrapped LFO phases on L and R ADT channels (zero wrap discontinuity!)
+            p.dt_lfo_ph_l += dt_lfo_inc
+            if p.dt_lfo_ph_l >= std.f32.TAU { p.dt_lfo_ph_l -= std.f32.TAU }
+            p.dt_lfo_ph_r += dt_lfo_inc * 0.87
+            if p.dt_lfo_ph_r >= std.f32.TAU { p.dt_lfo_ph_r -= std.f32.TAU }
+            let dly_l = dt_base_l + std.f32.sin(p.dt_lfo_ph_l) * dt_mod_depth
+            let dly_r = dt_base_r - std.f32.cos(p.dt_lfo_ph_r) * dt_mod_depth
+
+            let tap_l = read_mod_delay(p.dt_buf_l.view_of(), p.dt_idx, dly_l)
+            let tap_r = read_mod_delay(p.dt_buf_r.view_of(), p.dt_idx, dly_r)
             p.dt_idx = (p.dt_idx + 1u64) % dt_len
-            let tone_r = p.dt_lp.lp(delayed, dt_lp_c) * 1.06
-            l = l * (1.0 - dt_amt * 0.22) + mono_in * (dt_amt * 0.22)
-            r = r * (1.0 - dt_amt) + tone_r * dt_amt
+
+            // Subtle opposing cabinet tilt on L vs R doubles keeps stereo balance centered while sounding massive!
+            let tone_l = p.dt_lp_l.lp(tap_l, dt_lp_c) * 0.55 + tap_l * 0.50
+            let tone_r = p.dt_lp_r.lp(tap_r, dt_lp_c * 0.86) * 0.65 + tap_r * 0.42
+            let dbl_l = mono_in * 0.38 + tone_l * 0.68
+            let dbl_r = mono_in * 0.38 + tone_r * 0.68
+            l = l * (1.0 - dt_amt * 0.78) + dbl_l * (dt_amt * 0.82)
+            r = r * (1.0 - dt_amt * 0.78) + dbl_r * (dt_amt * 0.82)
         }
 
         // 8. Channel Strip Stereo Width & Mono-Bass (<120 Hz Dead-Center Mono!)

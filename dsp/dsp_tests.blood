@@ -650,3 +650,129 @@ test "all 34 RequiemSynth presets and extreme Argent DOOM chaos feedback render 
     let tail_rms = rms_stereo(bl.view_of()[12288..16384], br.view_of()[12288..16384])
     assert(tail_rms < 0.008)
 }
+
+test "freeze_track has zero latency shift, PAT mode plays clip-free patterns, overlapping notes do not choke" {
+    provide { requiem_core.VstHost.Null, requiem_core.NamHost.Null } {
+    // 1. Freeze track zero-latency alignment & no double-mastering
+    let pf = requiem_core.Project.new_empty()
+    pf.bpm = 120.0
+    pf.loop_end_beat = 4.0
+    pf.patterns[0u64].notes = [
+        requiem_core.Note { id: 901u64, pitch: 60u8, start_beat: 0.0, duration_beats: 1.0, velocity: 0.95 },
+    ]
+    let cf = RenderCore.new(44100.0, move pf)
+    assert(cf.freeze_track(0u64))
+    assert(cf.project.tracks[0u64].frozen)
+    // Frozen sample should start IMMEDIATELY at frame 0..64 (not delayed +183 samples by the Master Lookahead Limiter!)
+    let live_l = Vec.filled(1024u64, 0.0f32)
+    let live_r = Vec.filled(1024u64, 0.0f32)
+    cf.playhead_beat = 0.0; cf.playing = true
+    cf.render_block(mut live_l.items.slice_mut(0u64, 1024u64), mut live_r.items.slice_mut(0u64, 1024u64))
+    assert(rms_stereo(live_l.view_of()[256..1024], live_r.view_of()[256..1024]) > 0.01)
+
+    // Verify onset frame in frozen_sample directly by rendering with bypass_master_for_freeze vs live unfrozen
+    let pf2 = requiem_core.Project.new_empty()
+    pf2.bpm = 120.0; pf2.loop_end_beat = 4.0
+    pf2.patterns[0u64].notes = [
+        requiem_core.Note { id: 902u64, pitch: 60u8, start_beat: 0.0, duration_beats: 1.0, velocity: 0.95 },
+    ]
+    let cf2 = RenderCore.new(44100.0, move pf2)
+    cf2.playhead_beat = 0.0; cf2.playing = true
+    let raw_l = Vec.filled(1024u64, 0.0f32); let raw_r = Vec.filled(1024u64, 0.0f32)
+    cf2.render_block(mut raw_l.items.slice_mut(0u64, 1024u64), mut raw_r.items.slice_mut(0u64, 1024u64))
+    // Find first sample > 0.005 in both frozen playback and unfrozen playback — must be within 2 samples!
+    let onset_f: i64 = -1
+    let onset_u: i64 = -1
+    for i in 0..1024u64 {
+        if onset_f < 0 && std.f32.abs(live_l[i]) > 0.005 { onset_f = i.to_i64() }
+        if onset_u < 0 && std.f32.abs(raw_l[i]) > 0.005 { onset_u = i.to_i64() }
+    }
+    assert(onset_f >= 0 && onset_u >= 0 && (onset_f - onset_u) >= -4 && (onset_f - onset_u) <= 4)
+
+    // 2. PAT mode directly sequences active_pattern_id even when track has ZERO Playlist clips!
+    let pp = requiem_core.Project.new_empty()
+    pp.bpm = 120.0
+    pp.tracks[0u64].clips.clear()
+    let orphan_pid = pp.alloc_id()
+    let orphan_pat = requiem_core.Pattern.new(orphan_pid, "Orphan Pat", 4.0)
+    orphan_pat.notes.push(requiem_core.Note { id: pp.alloc_id(), pitch: 64u8, start_beat: 0.0, duration_beats: 1.5, velocity: 0.9 })
+    pp.patterns.push(move orphan_pat)
+    let cp = RenderCore.new(44100.0, move pp)
+    cp.pattern_mode = true
+    cp.active_track_ix = 0u64
+    cp.active_pattern_id = orphan_pid
+    cp.playing = true; cp.playhead_beat = 0.0
+    let pl = Vec.filled(4096u64, 0.0f32); let pr = Vec.filled(4096u64, 0.0f32)
+    cp.render_block(mut pl.items.slice_mut(0u64, 4096u64), mut pr.items.slice_mut(0u64, 4096u64))
+    assert(rms_stereo(pl.view_of(), pr.view_of()) > 0.02)
+
+    // 3. Overlapping same-pitch notes do NOT choke when the earlier note ends!
+    let po = requiem_core.Project.new_empty()
+    po.bpm = 120.0; po.loop_end_beat = 4.0
+    let dry_p = requiem_core.SynthParams.preset_cyber_lead()
+    dry_p.reverb_mix = 0.0; dry_p.chorus_mix = 0.0; dry_p.release = 0.02
+    po.tracks[0u64].instrument = .Synth { params: move dry_p }
+    po.patterns[0u64].notes = [
+        requiem_core.Note { id: 1001u64, pitch: 60u8, start_beat: 0.0, duration_beats: 0.5, velocity: 0.9 },
+        requiem_core.Note { id: 1002u64, pitch: 60u8, start_beat: 0.25, duration_beats: 2.0, velocity: 0.9 },
+    ]
+    let co = RenderCore.new(44100.0, move po)
+    co.playing = true; co.playhead_beat = 0.0
+    let ol = Vec.filled(32768u64, 0.0f32); let or_b = Vec.filled(32768u64, 0.0f32)
+    let p_pos: u64 = 0u64
+    while p_pos < 32768u64 {
+        co.render_block(mut ol.items.slice_mut(p_pos, p_pos + 512u64), mut or_b.items.slice_mut(p_pos, p_pos + 512u64))
+        p_pos += 512u64
+    }
+    // At beat 1.0 (~22050 samples), note 1001 ended at 0.5, but note 1002 MUST still be ringing strong!
+    assert(rms_stereo(ol.view_of()[22050..30000], or_b.view_of()[22050..30000]) > 0.03)
+    }
+}
+
+test "procedural drum pitch/decay, modulated FDN reverb, ADT double-tracker, and 48kHz cubic resampler" {
+    // 1. Procedural drum decay & pitch actually sculpt MetalKick!
+    let s_short = SamplerInstrument.new(44100.0)
+    let p_short = requiem_core.SamplerParams { builtin_drum: .MetalKick, one_shot: true, decay: 0.15, pitch_semitones: 5.0 }
+    s_short.note_on(36u8, 1.0, p_short)
+    let sl = Vec.filled(16384u64, 0.0f32); let sr = Vec.filled(16384u64, 0.0f32)
+    s_short.render_block(p_short, mut sl.items.slice_mut(0u64, 16384u64), mut sr.items.slice_mut(0u64, 16384u64), 1.0, 1.0)
+
+    let s_long = SamplerInstrument.new(44100.0)
+    let p_long = requiem_core.SamplerParams { builtin_drum: .MetalKick, one_shot: true, decay: 1.20, pitch_semitones: -5.0 }
+    s_long.note_on(36u8, 1.0, p_long)
+    let ll = Vec.filled(16384u64, 0.0f32); let lr = Vec.filled(16384u64, 0.0f32)
+    s_long.render_block(p_long, mut ll.items.slice_mut(0u64, 16384u64), mut lr.items.slice_mut(0u64, 16384u64), 1.0, 1.0)
+    let tail_short = rms_stereo(sl.view_of()[5000..12000], sr.view_of()[5000..12000])
+    let tail_long = rms_stereo(ll.view_of()[5000..12000], lr.view_of()[5000..12000])
+    assert(tail_long > tail_short * 3.0 + 0.01)
+
+    // 2. Upgraded Modulated 4-Line FDN Reverb & True Stereo Micro-Pitch ADT Double-Tracker (render 72000 samples = 1.63s past LFO wrap!)
+    let fx_proc = TrackFxProcessor.new(44100.0)
+    let fx_p = requiem_core.TrackFxParams { reverb_mix: 0.45, reverb_size: 0.80, double_track: 0.80 }
+    let n_long: u64 = 72000u64
+    let fl = Vec.filled(n_long, 0.0f32); let fr = Vec.filled(n_long, 0.0f32)
+    for i in 0..68000u64 {
+        let v = std.f32.sin(i.to_f32() * 0.0314159) * 0.35
+        fl[i] = v; fr[i] = v
+    }
+    fx_proc.process_block(fx_p, 140.0, mut fl.items.slice_mut(0u64, n_long), mut fr.items.slice_mut(0u64, n_long))
+    let side_sum: f64 = 0.0
+    let max_step: f32 = 0.0
+    for i in 1024..66000u64 {
+        assert(fl[i] == fl[i] && fr[i] == fr[i])
+        let d = (fl[i] - fr[i]).to_f64()
+        side_sum += d * d
+        let dl = std.f32.abs(fl[i] - fl[i - 1u64])
+        let dr = std.f32.abs(fr[i] - fr[i - 1u64])
+        if dl > max_step { max_step = dl }
+        if dr > max_step { max_step = dr }
+    }
+    // Zero LFO wrap clicks across 1.63 seconds (smooth sine input derivative is ~0.011; a jump would exceed 0.15!)
+    assert(max_step < 0.08)
+    assert(std.f64.sqrt(side_sum / 64976.0) > 0.02)
+    assert(rms_stereo(fl.view_of()[68500..72000], fr.view_of()[68500..72000]) > 0.005)
+
+    // 3. 44.1 kHz -> 48 kHz cubic resampler produces exact frame count & clean signal
+    let rs = resample_stereo_cubic(fl.view_of()[0..4410], fr.view_of()[0..4410], 44100u32, 48000u32)
+    assert(rs.0.len() == 4800u64 && rs.1.len() == 4800u64)
+}

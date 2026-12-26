@@ -516,12 +516,25 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                     v.text("mfx_fft_h", "LIVE MASTER FFT SPECTRUM (30Hz - 18kHz)", sec_st)
                     draw_fft_eq_graph(mut v, "mst_fft", 244.0, 62.0, s.core.master_fft_bands.view_of(), requiem_core.TrackFxParams {}, false) { _fx, _fy => .Noop }
 
-                    // Stereo Phase Correlation Meter (-1..+1) + LUFS
+                    // Stereo Phase Correlation Meter (-1..+1) + LUFS + Live Limiter GR + Stereo Vectorscope!
                     v.row("mf_corr_r", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
                         v.text("cl", "PHASE CORR (-1 / +1)", sec_st)
                         v.text("cv", "${fmt_f2(s.core.master_corr)} | ${fmt_f1(s.core.master_lufs)} LUFS", dim_st)
                     }
                     draw_phase_corr_meter(mut v, "mst_corr", 244.0, 12.0, s.core.master_corr)
+
+                    v.row("mf_gr_r", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.text("gl", "TRUE-PEAK LIMITER GR", sec_st)
+                        v.text("gv", "${fmt_f1(s.core.master_lim_gr_db)} dB", dim_st)
+                    }
+                    draw_limiter_gr_meter(mut v, "mst_gr", 244.0, 10.0, s.core.master_lim_gr_db)
+
+                    v.row("mf_gon_r", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.text("gnl", "STEREO VECTORSCOPE (M/S)", sec_st)
+                        let mb_lbl = if mfx.mono_bass_hz < 10.0 { "MonoBass: OFF" } else { "Mono<${mfx.mono_bass_hz.to_u64()}Hz" }
+                        draw_pill(mut v, "mb_hz", mb_lbl, mfx.mono_bass_hz >= 10.0, c_emerald(), .CycleMasterMonoBass)
+                    }
+                    draw_goniometer(mut v, "mst_gon", 244.0, 56.0, s.core.scope_l.view_of(), s.core.scope_r.view_of())
 
                     // Reference Track A/B Comparator
                     v.text("ref_h", "REFERENCE TRACK A/B COMPARATOR", sec_st)

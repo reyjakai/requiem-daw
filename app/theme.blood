@@ -611,3 +611,81 @@ pub fn draw_phase_corr_meter<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, widt
         }
     }
 }
+
+/// Real-Time Master True-Peak Limiter Gain Reduction Meter (0 dB right -> -12 dB left crimson bar).
+pub fn draw_limiter_gr_meter<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, width: f32, height: f32, gr_db: f32) {
+    let st = v.style(ui.Style {
+        bg: .Some(c_well()),
+        border: .Some(c_border()),
+        border_w: 1.0,
+        radius: 3.0,
+        clip_children: true,
+    })
+    v.row(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: height }, style: st }) { mut v =>
+        let red_frac = std.f32.clamp((-gr_db) / 12.0, 0.0, 1.0)
+        // Subtle 3 dB / 6 dB / 9 dB scale ticks
+        let ticks: [f32] = [0.25, 0.50, 0.75]
+        for tf in ticks {
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: width * (1.0 - tf), y: 1.0, w: 1.0, h: height - 2.0 },
+                fill: ui.Color.srgb(42u8, 48u8, 62u8, 0.75),
+            })
+        }
+        if red_frac > 0.005 {
+            let bw = std.f32.max(red_frac * (width - 4.0), 2.0)
+            let col = if red_frac > 0.50 { c_crimson_hi() } else if red_frac > 0.20 { c_amber() } else { c_emerald() }
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: (width - 2.0) - bw, y: 2.0, w: bw, h: height - 4.0 },
+                fill: col,
+                radius: 1.5,
+            })
+        }
+    }
+}
+
+/// Live Master Bus Stereo Vectorscope / Goniometer (plots Mid vertical vs Side horizontal Lissajous cloud!).
+pub fn draw_goniometer<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    width: f32,
+    height: f32,
+    scope_l: [f32],
+    scope_r: [f32],
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(9u8, 11u8, 16u8, 1.0)),
+        border: .Some(c_border()),
+        border_w: 1.0,
+        radius: 4.0,
+        clip_children: true,
+    })
+    v.row(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: height }, style: st }) { mut v =>
+        let cx = width * 0.5
+        let cy = height * 0.5
+        // Crosshairs: Vertical = Mono (M), Horizontal = Pure Side (S)
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: cx - 0.5, y: 2.0, w: 1.0, h: height - 4.0 }, fill: ui.Color.srgb(36u8, 44u8, 58u8, 0.75) })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 2.0, y: cy - 0.5, w: width - 4.0, h: 1.0 }, fill: ui.Color.srgb(36u8, 44u8, 58u8, 0.75) })
+
+        let n = std.num.min(scope_l.len(), scope_r.len())
+        let rad_x = width * 0.44
+        let rad_y = height * 0.44
+        for i in 0..n {
+            let l = std.f32.clamp(scope_l[i], -1.0, 1.0)
+            let r = std.f32.clamp(scope_r[i], -1.0, 1.0)
+            // Classic 45-degree rotated Goniometer coordinates: X = (R - L) * 0.707, Y = (L + R) * 0.707
+            let side = (r - l) * 0.7071068
+            let mid = (l + r) * 0.7071068
+            let px = std.f32.clamp(cx + side * rad_x, 2.0, width - 5.0)
+            let py = std.f32.clamp(cy - mid * rad_y, 2.0, height - 5.0)
+            let energy = std.f32.max(std.f32.abs(l), std.f32.abs(r))
+            let col = if energy > 0.78 {
+                ui.Color.srgb(245u8, 72u8, 86u8, 0.88)
+            } else if std.f32.abs(side) > std.f32.abs(mid) * 0.85 {
+                ui.Color.srgb(245u8, 172u8, 62u8, 0.80)
+            } else {
+                ui.Color.srgb(52u8, 224u8, 162u8, 0.82)
+            }
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: px, y: py, w: 3.0, h: 3.0 }, fill: col, radius: 1.5 })
+        }
+    }
+}

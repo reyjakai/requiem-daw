@@ -21,6 +21,9 @@ priv struct TrackSlot {
     fx: TrackFxProcessor
     active_notes: Vec<ActiveSeqNote>
     last_sc_peak: f32 = 0.0
+    cur_gl: f32 = 0.0
+    cur_gr: f32 = 0.0
+    gain_inited: bool = false
 }
 
 priv fn TrackSlot.new(track_id: u64, sample_rate: f32) -> TrackSlot {
@@ -48,8 +51,11 @@ pub struct RenderCore {
     pub master_peak_r: f32 = 0.0
     pub master_lufs: f32 = -60.0
     pub master_corr: f32 = 1.0
+    pub master_lim_gr_db: f32 = 0.0
     pub lufs_energy_sq: f32 = 0.0
     pub scope_samples: Vec<f32>
+    pub scope_l: Vec<f32>
+    pub scope_r: Vec<f32>
     pub master_fft_bands: Vec<f32>
     pub track_peaks_l: Vec<f32>
     pub track_peaks_r: Vec<f32>
@@ -101,6 +107,7 @@ pub struct RenderCore {
     ref_sample: Option<LoadedSample> = Option.None
     ref_pos: f64 = 0.0
     offline_exporting: bool = false
+    bypass_master_for_freeze: bool = false
     slots: Vec<TrackSlot>
     preview_sampler: SamplerInstrument
     preview_params: requiem_core.SamplerParams
@@ -120,6 +127,8 @@ pub fn RenderCore.new(sr_in: f32, move project: requiem_core.Project) -> RenderC
         sample_rate,
         project: move project,
         scope_samples: Vec.filled(64u64, 0.0f32),
+        scope_l: Vec.filled(64u64, 0.0f32),
+        scope_r: Vec.filled(64u64, 0.0f32),
         master_fft_bands: Vec.filled(32u64, 0.0f32),
         track_peaks_l: Vec.filled(MAX_METER_TRACKS, 0.0f32),
         track_peaks_r: Vec.filled(MAX_METER_TRACKS, 0.0f32),
@@ -338,6 +347,8 @@ pub fn RenderCore.freeze_track(mut c: RenderCore, track_idx: u64) -> bool needs 
     let saved_dly_sends: Vec<f32> = []
     let saved_vol = c.project.tracks[track_idx].volume
     let saved_pan = c.project.tracks[track_idx].pan
+    let saved_auto_en = c.project.tracks[track_idx].auto_lane.enabled
+    let auto_is_vol_pan = c.project.tracks[track_idx].auto_lane.target == .Volume || c.project.tracks[track_idx].auto_lane.target == .Pan
     for ti in 0..c.project.tracks.len() {
         saved_mutes.push(c.project.tracks[ti].mute)
         saved_solos.push(c.project.tracks[ti].solo)
@@ -354,14 +365,21 @@ pub fn RenderCore.freeze_track(mut c: RenderCore, track_idx: u64) -> bool needs 
     c.slots[si].frozen_sample = .None
     c.project.tracks[track_idx].volume = 1.0
     c.project.tracks[track_idx].pan = 0.0
+    if auto_is_vol_pan {
+        c.project.tracks[track_idx].auto_lane.enabled = false
+    }
     c.project.master_volume = 1.0
     c.project.loop_enabled = false
     c.pattern_mode = false
     c.offline_exporting = true
+    c.bypass_master_for_freeze = true
 
     let end_beat = std.f64.max(c.project.loop_end_beat, 4.0)
     for cl in c.project.tracks[track_idx].clips {
         if cl.start_beat + cl.length_beats > end_beat { end_beat = cl.start_beat + cl.length_beats }
+    }
+    for ac in c.project.tracks[track_idx].audio_clips {
+        if ac.start_beat + ac.length_beats > end_beat { end_beat = ac.start_beat + ac.length_beats }
     }
     let dur_sec = std.f64.min(c.project.beat_to_seconds(end_beat) + 1.5, 180.0)
     let total_frames = std.num.max((dur_sec * c.sample_rate.to_f64()).to_u64(), 512u64)
@@ -389,11 +407,13 @@ pub fn RenderCore.freeze_track(mut c: RenderCore, track_idx: u64) -> bool needs 
     }
     c.project.tracks[track_idx].volume = saved_vol
     c.project.tracks[track_idx].pan = saved_pan
+    c.project.tracks[track_idx].auto_lane.enabled = saved_auto_en
     c.project.master_volume = saved_master_vol
     c.project.loop_enabled = saved_loop
     c.pattern_mode = saved_pat_mode
     c.playhead_beat = saved_beat
     c.playing = was_playing
+    c.bypass_master_for_freeze = false
     c.offline_exporting = false
 
     c.slots[si].frozen_sample = .Some(LoadedSample {
@@ -683,6 +703,7 @@ pub fn RenderCore.panic(mut c: RenderCore) needs { requiem_core.VstHost } {
     for sl in mut c.slots {
         sl.active_notes.clear()
         sl.last_sc_peak = 0.0
+        sl.gain_inited = false
         if sl.vst_handle > 0 { requiem_core.VstHost.vst_all_notes_off(sl.vst_handle) }
         sl.synth.panic()
         sl.sampler.panic()
@@ -694,6 +715,7 @@ pub fn RenderCore.panic(mut c: RenderCore) needs { requiem_core.VstHost } {
     c.aux_tail_blocks = 0u64
     c.m_comp_env = 0.0; c.m_lo_l = 0.0; c.m_lo_r = 0.0; c.m_hi_l = 0.0; c.m_hi_r = 0.0
     c.m_side_lp1 = 0.0; c.m_side_lp2 = 0.0
+    c.master_lim_gr_db = 0.0
     for x in mut c.lim_buf_l { x = 0.0 }
     for x in mut c.lim_buf_r { x = 0.0 }
     for x in mut c.lim_pk { x = 0.0 }
@@ -822,29 +844,98 @@ priv fn RenderCore.render_subblock(
             let .Some(si) = c.slot_index(tid) else { continue }
 
             let keep: Vec<ActiveSeqNote> = []
+            let ended_pitches: Vec<u8> = []
             for an in c.slots[si].active_notes {
                 if an.end_beat <= b1 {
-                    match c.project.tracks[ti].instrument {
-                        .Synth { .. } => c.slots[si].synth.note_off(an.pitch)
-                        .Sampler { params } => c.slots[si].sampler.note_off(an.pitch, params)
-                        .Vst { .. } => {
-                            let vh = c.slots[si].vst_handle
-                            if c.slots[si].kit.has_kit() {
-                                c.slots[si].kit.note_off(an.pitch)
-                            } else if vh > 0 && requiem_core.VstHost.vst_status(vh) == 2 {
-                                requiem_core.VstHost.vst_note_off(vh, an.pitch)
-                            } else {
-                                c.slots[si].synth.note_off(an.pitch)
-                            }
-                        }
-                        .AudioTrack { .. } => {}
-                    }
+                    ended_pitches.push(an.pitch)
                 } else {
                     keep.push(an)
                 }
             }
+            // Only release a pitch when NO overlapping note of the same pitch remains active in `keep`!
+            for ep in ended_pitches {
+                let still_held = false
+                for kn in keep {
+                    if kn.pitch == ep { still_held = true; break }
+                }
+                if !still_held {
+                    match c.project.tracks[ti].instrument {
+                        .Synth { .. } => c.slots[si].synth.note_off(ep)
+                        .Sampler { params } => c.slots[si].sampler.note_off(ep, params)
+                        .Vst { .. } => {
+                            let vh = c.slots[si].vst_handle
+                            if c.slots[si].kit.has_kit() {
+                                c.slots[si].kit.note_off(ep)
+                            } else if vh > 0 && requiem_core.VstHost.vst_status(vh) == 2 {
+                                requiem_core.VstHost.vst_note_off(vh, ep)
+                            } else {
+                                c.slots[si].synth.note_off(ep)
+                            }
+                        }
+                        .AudioTrack { .. } => {}
+                    }
+                }
+            }
             c.slots[si].active_notes = move keep
 
+            if c.pattern_mode {
+                // PAT mode: directly sequence the active pattern from beat 0.0 even if it has no Playlist clips!
+                let pat_opt: Option<u64> = if c.active_pattern_id > 0u64 {
+                    c.project.pattern_index(c.active_pattern_id)
+                } else if c.project.first_pattern_for_track(ti) is .Some(pid) {
+                    c.project.pattern_index(pid)
+                } else { Option.None }
+                if pat_opt is .Some(pix) {
+                    let pat_len = std.f64.max(c.project.patterns[pix].length_beats, 0.25)
+                    for ni in 0..c.project.patterns[pix].notes.len() {
+                        let note = c.project.patterns[pix].notes[ni]
+                        if note.slide { continue }
+                        let abs_s = note.start_beat
+                        if abs_s >= b0 && abs_s < b1 && abs_s < pat_len - 0.000001 {
+                            let dur = std.f64.min(note.duration_beats, pat_len - abs_s)
+                            let abs_e = abs_s + std.f64.max(dur, 0.03)
+                            match c.project.tracks[ti].instrument {
+                                .Synth { params } => c.slots[si].synth.note_on_ex(note.pitch, note.velocity, note.fine_pitch, note.pan, params)
+                                .Sampler { params } => c.slots[si].sampler.note_on(note.pitch, note.velocity, params)
+                                .Vst { .. } => {
+                                    let vh = c.slots[si].vst_handle
+                                    if c.slots[si].kit.has_kit() {
+                                        c.slots[si].kit.note_on(note.pitch, note.velocity)
+                                    } else if vh > 0 && requiem_core.VstHost.vst_status(vh) == 2 {
+                                        requiem_core.VstHost.vst_note_on(vh, note.pitch, note.velocity)
+                                    } else {
+                                        c.slots[si].synth.note_on_ex(note.pitch, note.velocity, note.fine_pitch, note.pan, requiem_core.SynthParams.preset_cyber_lead())
+                                    }
+                                }
+                                .AudioTrack { .. } => {}
+                            }
+                            c.slots[si].active_notes.push(ActiveSeqNote { pitch: note.pitch, end_beat: abs_e })
+                        }
+                    }
+                    for ni in 0..c.project.patterns[pix].notes.len() {
+                        let note = c.project.patterns[pix].notes[ni]
+                        if !note.slide { continue }
+                        let abs_s = note.start_beat
+                        if abs_s >= b0 && abs_s < b1 && abs_s < pat_len - 0.000001 {
+                            let dur = std.f64.min(note.duration_beats, pat_len - abs_s)
+                            let slide_bpm = std.f64.max(c.project.bpm_at(abs_s), 20.0)
+                            let dur_sec = (std.f64.max(dur, 0.02) * 60.0 / slide_bpm).to_f32()
+                            match c.project.tracks[ti].instrument {
+                                .Synth { .. } => c.slots[si].synth.slide_to(note.pitch, note.fine_pitch, note.velocity, dur_sec)
+                                .Sampler { .. } => c.slots[si].sampler.slide_to(note.pitch, note.fine_pitch, note.velocity, dur_sec)
+                                .Vst { .. } => {
+                                    if c.slots[si].kit.has_kit() {
+                                        c.slots[si].kit.slide_to(note.pitch, note.fine_pitch, note.velocity, dur_sec)
+                                    } else {
+                                        c.slots[si].synth.slide_to(note.pitch, note.fine_pitch, note.velocity, dur_sec)
+                                    }
+                                }
+                                .AudioTrack { .. } => {}
+                            }
+                        }
+                    }
+                }
+            } else {
             for cl in c.project.tracks[ti].clips {
                 if cl.start_beat + cl.length_beats <= b0 || cl.start_beat >= b1 { continue }
                 if c.project.pattern_index(cl.pattern_id) is .Some(pix) {
@@ -908,6 +999,7 @@ priv fn RenderCore.render_subblock(
                     }
                 }
             }
+            }
         }
     }
 
@@ -945,7 +1037,7 @@ priv fn RenderCore.render_subblock(
     for ti in 0..c.project.tracks.len() {
         let is_sc_target = c.project.tracks[ti].fx.sidechain_source_id > 0u64
         if (pass == 0u64 && is_sc_target) || (pass == 1u64 && !is_sc_target) { continue }
-        let tr_mute = c.project.tracks[ti].mute || (any_solo && !c.project.tracks[ti].solo)
+        let tr_mute = c.project.tracks[ti].mute || (any_solo && !c.project.tracks[ti].solo) || (c.pattern_mode && ti != c.active_track_ix)
         let tid = c.project.tracks[ti].id
         let .Some(si) = c.slot_index(tid) else { continue }
 
@@ -987,7 +1079,7 @@ priv fn RenderCore.render_subblock(
                     let flen = std.num.min(fsmp.left.len(), fsmp.right.len())
                     let sr_f = std.f64.max(c.sample_rate.to_f64(), 8000.0)
                     let base_s = c.project.beat_to_seconds(b0)
-                    let base_idx = (base_s * sr_f).to_u64()
+                    let base_idx = std.f64.round(base_s * sr_f).to_u64()
                     for fi in 0..frames {
                         let ix = base_idx + fi
                         if ix < flen {
@@ -1174,9 +1266,19 @@ priv fn RenderCore.render_subblock(
 
         let pk_l: f32 = 0.0
         let pk_r: f32 = 0.0
+        if !c.slots[si].gain_inited {
+            c.slots[si].cur_gl = gl
+            c.slots[si].cur_gr = gr
+            c.slots[si].gain_inited = true
+        }
+        let g_alpha = std.f32.clamp(1.0 - std.f32.exp(-1.0 / (0.005 * std.f32.max(c.sample_rate, 8000.0))), 0.001, 0.05)
+        let cur_gl = c.slots[si].cur_gl
+        let cur_gr = c.slots[si].cur_gr
         for fi in 0..frames {
-            let sl = c.scratch_l[fi] * gl
-            let sr_v = c.scratch_r[fi] * gr
+            cur_gl += (gl - cur_gl) * g_alpha
+            cur_gr += (gr - cur_gr) * g_alpha
+            let sl = c.scratch_l[fi] * cur_gl
+            let sr_v = c.scratch_r[fi] * cur_gr
             if tr_bus == 1u8 {
                 c.bus_drum_l[fi] += sl; c.bus_drum_r[fi] += sr_v
             } else if tr_bus == 2u8 {
@@ -1199,6 +1301,8 @@ priv fn RenderCore.render_subblock(
             if al > pk_l { pk_l = al }
             if ar > pk_r { pk_r = ar }
         }
+        c.slots[si].cur_gl = if gl == 0.0 && cur_gl < 0.000001 { 0.0 } else { cur_gl }
+        c.slots[si].cur_gr = if gr == 0.0 && cur_gr < 0.000001 { 0.0 } else { cur_gr }
         c.slots[si].last_sc_peak = std.f32.max(pk_l, pk_r)
         if ti < MAX_METER_TRACKS {
             c.track_peaks_l[ti] = std.f32.max(pk_l, c.track_peaks_l[ti] * peak_decay)
@@ -1250,6 +1354,11 @@ priv fn RenderCore.render_subblock(
 
     c.preview_sampler.render_block(c.preview_params, mut out_l, mut out_r, 0.90, 0.90)
 
+    // When freezing a single track, bypass the entire Master Bus chain so frozen audio has ZERO double-mastering and ZERO +4.15 ms latency shift!
+    if c.bypass_master_for_freeze {
+        return
+    }
+
     // Master Bus Mastering Chain: Tilt/Low-High EQ -> M/S Stereo Width -> Glue Compressor -> True-Peak Ceiling Limiter + Live Scope
     let mv = std.f32.clamp(c.project.master_volume, 0.0, 1.5)
     let m_lo_c = std.f32.clamp(2.0 * std.f32.PI * 160.0 / c.sample_rate, 0.004, 0.3)
@@ -1263,7 +1372,10 @@ priv fn RenderCore.render_subblock(
     // True-Peak safety ceiling (-0.92 dB below m_ceil) so 4x Kaiser-Sinc & 8x Ideal-Sinc True Peak ALWAYS stay well below ceiling!
     let lim_safe_ceil = m_ceil * 0.90
     let lim_rel_c = std.f32.clamp(1.0 - std.f32.exp(-1.0 / (0.085 * c.sample_rate)), 0.00005, 0.01)
-    let m_mb_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * 195.0 / c.sample_rate), 0.004, 0.25)
+    let mb_hz = mfx.mono_bass_hz
+    let m_use_mb = mb_hz > 10.0
+    let m_mb_c = std.f32.clamp(1.0 - std.f32.exp(-std.f32.TAU * std.f32.clamp(mb_hz, 30.0, 250.0) / c.sample_rate), 0.002, 0.25)
+    let min_smooth_g: f32 = 1.0
 
     let mpk_l: f32 = 0.0
     let mpk_r: f32 = 0.0
@@ -1309,15 +1421,19 @@ priv fn RenderCore.render_subblock(
             r = r + c.m_lo_r * (m_lo_g - 1.0) + hi_r * (m_hi_g - 1.0)
         }
 
-        // 2. M/S Stereo Width Imager + True Cascaded 2-Pole (12 dB/oct, (1-LP)^2) 195 Hz Master Mono-Bass Lock!
+        // 2. M/S Stereo Width Imager + Configurable Cascaded 2-Pole (12 dB/oct, (1-LP)^2) Master Mono-Bass Lock!
         let mid_s = (l + r) * 0.5
         let side_s = (l - r) * 0.5 * m_width
-        c.m_side_lp1 = flush_denorm_eng(c.m_side_lp1 + (side_s - c.m_side_lp1) * m_mb_c)
-        let side_h1 = side_s - c.m_side_lp1
-        c.m_side_lp2 = flush_denorm_eng(c.m_side_lp2 + (side_h1 - c.m_side_lp2) * m_mb_c)
-        let side_hi = side_h1 - c.m_side_lp2
-        l = mid_s + side_hi
-        r = mid_s - side_hi
+        let side_out = if m_use_mb {
+            c.m_side_lp1 = flush_denorm_eng(c.m_side_lp1 + (side_s - c.m_side_lp1) * m_mb_c)
+            let side_h1 = side_s - c.m_side_lp1
+            c.m_side_lp2 = flush_denorm_eng(c.m_side_lp2 + (side_h1 - c.m_side_lp2) * m_mb_c)
+            side_h1 - c.m_side_lp2
+        } else {
+            side_s
+        }
+        l = mid_s + side_out
+        r = mid_s - side_out
 
         // 3. SSL-style Master Bus Glue Compressor
         if m_glue > 0.01 {
@@ -1374,6 +1490,7 @@ priv fn RenderCore.render_subblock(
             c.lim_g_sum += c.lim_gain - old_ma
         }
         let smooth_g = std.f32.clamp(c.lim_g_sum / lim_len.to_f32(), 0.0, 1.0)
+        if smooth_g < min_smooth_g { min_smooth_g = smooth_g }
 
         c.lim_pk[idx] = cur_tp
         c.lim_idx = (idx + 1u64) % lim_len
@@ -1414,15 +1531,23 @@ priv fn RenderCore.render_subblock(
         let inst_corr = std.f32.clamp(corr_lr / denom, -1.0, 1.0)
         c.master_corr = c.master_corr * 0.80 + inst_corr * 0.20
     }
-    // Capture 64-point oscilloscope snapshot for live Header scope
+    // Capture 64-point oscilloscope & stereo goniometer snapshot for live Header & Master Bus display
     let sc_n = c.scope_samples.len()
     if frames >= sc_n {
         let step = frames / sc_n
         for si in 0..sc_n {
             let ix = si * step
+            c.scope_l[si] = out_l[ix]
+            c.scope_r[si] = out_r[ix]
             c.scope_samples[si] = (out_l[ix] + out_r[ix]) * 0.5
         }
     }
+    let inst_gr_db = if min_smooth_g < 0.999 {
+        std.f32.clamp(20.0 * std.f32.log10(std.f32.max(min_smooth_g, 0.01)), -24.0, 0.0)
+    } else {
+        0.0
+    }
+    c.master_lim_gr_db = if inst_gr_db < c.master_lim_gr_db { inst_gr_db } else { c.master_lim_gr_db * peak_decay }
     c.master_peak_l = std.f32.max(mpk_l, c.master_peak_l * peak_decay)
     c.master_peak_r = std.f32.max(mpk_r, c.master_peak_r * peak_decay)
     let mean_sq = sq_sum / std.f32.max((frames * 2u64).to_f32(), 1.0)
@@ -1433,6 +1558,40 @@ priv fn RenderCore.render_subblock(
     } else {
         -60.0
     }
+}
+
+/// High-quality 4-point Catmull-Rom cubic stereo resampler for exact 44.1 kHz <-> 48 kHz master/stem export.
+pub fn resample_stereo_cubic(left: [f32], right: [f32], src_sr: u32, dst_sr: u32) -> (Vec<f32>, Vec<f32>) {
+    let n_in = std.num.min(left.len(), right.len())
+    if n_in == 0u64 || src_sr == 0u32 || dst_sr == 0u32 || src_sr == dst_sr {
+        let ol = Vec.filled(n_in, 0.0f32)
+        let or = Vec.filled(n_in, 0.0f32)
+        for i in 0..n_in { ol[i] = left[i]; or[i] = right[i] }
+        return (move ol, move or)
+    }
+    let ratio = src_sr.to_f64() / dst_sr.to_f64()
+    let n_out = std.num.max(std.f64.round(n_in.to_f64() / ratio).to_u64(), 1u64)
+    let ol = Vec.filled(n_out, 0.0f32)
+    let or = Vec.filled(n_out, 0.0f32)
+    let max_i = n_in - 1u64
+    for i in 0..n_out {
+        let pos = i.to_f64() * ratio
+        let i1 = std.num.min(pos.to_u64(), max_i)
+        let t = std.f32.clamp((pos - i1.to_f64()).to_f32(), 0.0, 1.0)
+        let i0 = if i1 > 0u64 { i1 - 1u64 } else { 0u64 }
+        let i2 = std.num.min(i1 + 1u64, max_i)
+        let i3 = std.num.min(i1 + 2u64, max_i)
+        let t2 = t * t
+        let t3 = t2 * t
+        // Catmull-Rom spline coefficients
+        let c0 = -0.5 * t3 + t2 - 0.5 * t
+        let c1 = 1.5 * t3 - 2.5 * t2 + 1.0
+        let c2 = -1.5 * t3 + 2.0 * t2 + 0.5 * t
+        let c3 = 0.5 * t3 - 0.5 * t2
+        ol[i] = std.f32.clamp(left[i0] * c0 + left[i1] * c1 + left[i2] * c2 + left[i3] * c3, -1.0, 1.0)
+        or[i] = std.f32.clamp(right[i0] * c0 + right[i1] * c1 + right[i2] * c2 + right[i3] * c3, -1.0, 1.0)
+    }
+    (move ol, move or)
 }
 
 priv fn push_smpl_chunk(mut out: std.bytes.Bytes, sample_rate: u32, loop_start: u32, loop_end: u32) {
@@ -1700,7 +1859,7 @@ pub fn render_project_to_wav(
     path: str,
 ) needs { std.sys.Fs, requiem_core.VstHost, requiem_core.NamHost } fails { std.sys.IoError } {
     let total_beats = std.f64.max(project.loop_end_beat, 4.0)
-    let dur_sec = std.f64.min((total_beats / std.f64.max(project.bpm, 20.0)) * 60.0 + 0.75, max_seconds)
+    let dur_sec = std.f64.min(project.beat_to_seconds(total_beats) + 0.75, max_seconds)
     let total_frames = (dur_sec * sample_rate.to_f64()).to_u64()
 
     let proj_copy = project.clone()

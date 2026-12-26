@@ -149,11 +149,23 @@ pub fn import_midi_bytes(data: [u8], song_name: str) -> Project fails { MidiErro
                 pos += 1u64
                 let mlen = read_vlq(data, mut pos, trk_end)
                 let mend = std.num.min(pos + mlen, trk_end)
-                if meta_type == 0x51u8 && mend - pos >= 3u64 && !found_tempo {
+                if meta_type == 0x51u8 && mend - pos >= 3u64 {
                     let us = (data[pos].to_u64() << 16u64) | (data[pos + 1u64].to_u64() << 8u64) | data[pos + 2u64].to_u64()
                     if us > 0u64 {
-                        project.bpm = std.f64.clamp(60000000.0 / us.to_f64(), 30.0, 300.0)
-                        found_tempo = true
+                        let bpm_val = std.f64.clamp(60000000.0 / us.to_f64(), 30.0, 300.0)
+                        let beat_pos = abs_ticks.to_f64() / tpq
+                        if !found_tempo {
+                            project.bpm = bpm_val
+                            found_tempo = true
+                            if abs_ticks > 0u64 {
+                                project.set_tempo_marker(beat_pos, bpm_val, project.time_sig_num, project.time_sig_den)
+                            }
+                        } else {
+                            if project.tempo_markers.is_empty() {
+                                project.set_tempo_marker(0.0, project.bpm, project.time_sig_num, project.time_sig_den)
+                            }
+                            project.set_tempo_marker(beat_pos, bpm_val, project.time_sig_num, project.time_sig_den)
+                        }
                     }
                 } else if meta_type == 0x58u8 && mend - pos >= 2u64 {
                     let num = data[pos]
@@ -279,8 +291,16 @@ pub fn import_midi_bytes(data: [u8], song_name: str) -> Project fails { MidiErro
         let pat = Pattern { id: pat_id, name: "${disp_name} Pat", length_beats: pat_len, notes: move notes }
         project.patterns.push(move pat)
 
-        let inst = if is_perc || ascii_lower_contains(disp_name, "drum") || ascii_lower_contains(disp_name, "kick") {
-            Instrument.Sampler { params: SamplerParams.drum(.DanceKick, .None) }
+        let inst = if is_perc || ascii_lower_contains(disp_name, "drum") || ascii_lower_contains(disp_name, "perc") {
+            Instrument.Sampler {
+                params: SamplerParams {
+                    builtin_drum: .MetalKick,
+                    drum_map_mode: true,
+                    one_shot: true,
+                },
+            }
+        } else if ascii_lower_contains(disp_name, "kick") {
+            Instrument.Sampler { params: SamplerParams.drum(.MetalKick, .None) }
         } else if ascii_lower_contains(disp_name, "bass") || avg_pitch < 48.0 {
             Instrument.Synth { params: SynthParams.preset_cyber_bass() }
         } else if ascii_lower_contains(disp_name, "pad") || ascii_lower_contains(disp_name, "string") {

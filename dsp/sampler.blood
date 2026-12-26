@@ -378,186 +378,191 @@ pub fn SamplerInstrument.render_block(
                 s.voices[vi].age += inv_sr
                 let active_drum = if params.drum_map_mode { s.voices[vi].voice_drum } else { params.builtin_drum }
                 let hi_tom_mult: f32 = if params.drum_map_mode && s.voices[vi].pitch == 45u8 { 1.35 } else { 1.0 }
+                let pm = std.f32.exp2(std.f32.clamp(params.pitch_semitones, -12.0, 12.0) / 12.0)
+                let dm = std.f32.clamp(0.45 / std.f32.max(params.decay, 0.05), 0.25, 3.5)
+                let td = t * dm
                 let sv: f32 = match active_drum {
                     .DanceKick => {
-                        if t > 0.36 { s.voices[vi].active = false; 0.0 } else {
-                            let freq = 50.0 + 160.0 * std.f32.exp(-t * 42.0)
+                        if td > 0.36 { s.voices[vi].active = false; 0.0 } else {
+                            let freq = (50.0 + 160.0 * std.f32.exp(-t * 42.0)) * pm
                             s.voices[vi].drum_phase = std.f32.rem_euclid(s.voices[vi].drum_phase + freq * inv_sr, 1.0)
-                            let click = std.f32.sin(t * 2800.0 * std.f32.TAU) * std.f32.exp(-t * 260.0) * 0.32
-                            let body = std.f32.sin(s.voices[vi].drum_phase * std.f32.TAU) * std.f32.exp(-t * 9.5)
+                            let click = std.f32.sin(t * 2800.0 * pm * std.f32.TAU) * std.f32.exp(-t * 260.0) * 0.32
+                            let body = std.f32.sin(s.voices[vi].drum_phase * std.f32.TAU) * std.f32.exp(-td * 9.5)
                             std.f32.tanh((body + click) * 1.45) * 0.96
                         }
                     }
                     .Sub808Kick => {
-                        if t > 0.72 { s.voices[vi].active = false; 0.0 } else {
-                            let freq = 40.0 + 95.0 * std.f32.exp(-t * 28.0)
+                        if td > 0.72 { s.voices[vi].active = false; 0.0 } else {
+                            let freq = (40.0 + 95.0 * std.f32.exp(-t * 28.0)) * pm
                             s.voices[vi].drum_phase = std.f32.rem_euclid(s.voices[vi].drum_phase + freq * inv_sr, 1.0)
                             let click = std.f32.exp(-t * 320.0) * 0.22
-                            let body = std.f32.sin(s.voices[vi].drum_phase * std.f32.TAU) * std.f32.exp(-t * 3.8)
+                            let body = std.f32.sin(s.voices[vi].drum_phase * std.f32.TAU) * std.f32.exp(-td * 3.8)
                             std.f32.tanh((body + click) * 1.55) * 0.96
                         }
                     }
                     .AcousticKick => {
-                        if t > 0.28 { s.voices[vi].active = false; 0.0 } else {
-                            let freq = 62.0 + 115.0 * std.f32.exp(-t * 48.0)
+                        if td > 0.28 { s.voices[vi].active = false; 0.0 } else {
+                            let freq = (62.0 + 115.0 * std.f32.exp(-t * 48.0)) * pm
                             s.voices[vi].drum_phase = std.f32.rem_euclid(s.voices[vi].drum_phase + freq * inv_sr, 1.0)
                             let beater = s.voices[vi].next_noise() * std.f32.exp(-t * 160.0) * 0.28
-                            let body = std.f32.sin(s.voices[vi].drum_phase * std.f32.TAU) * std.f32.exp(-t * 13.5)
+                            let body = std.f32.sin(s.voices[vi].drum_phase * std.f32.TAU) * std.f32.exp(-td * 13.5)
                             std.f32.tanh((body + beater) * 1.30) * 0.92
                         }
                     }
                     .PunchSnare => {
-                        if t > 0.24 { s.voices[vi].active = false; 0.0 } else {
-                            let freq = 185.0 + 75.0 * std.f32.exp(-t * 46.0)
+                        if td > 0.24 { s.voices[vi].active = false; 0.0 } else {
+                            let freq = (185.0 + 75.0 * std.f32.exp(-t * 46.0)) * pm
                             s.voices[vi].drum_phase = std.f32.rem_euclid(s.voices[vi].drum_phase + freq * inv_sr, 1.0)
-                            let tone = std.f32.sin(s.voices[vi].drum_phase * std.f32.TAU) * std.f32.exp(-t * 24.0) * 0.56
-                            let wires = s.voices[vi].next_crisp_noise() * std.f32.exp(-t * 16.0) * 0.85
+                            let tone = std.f32.sin(s.voices[vi].drum_phase * std.f32.TAU) * std.f32.exp(-td * 24.0) * 0.56
+                            let wires = s.voices[vi].next_crisp_noise() * std.f32.exp(-td * 16.0) * 0.85
                             std.f32.tanh((tone + wires) * 1.15) * 0.88
                         }
                     }
                     .ElectroSnare => {
-                        if t > 0.16 { s.voices[vi].active = false; 0.0 } else {
-                            let freq = 215.0 + 90.0 * std.f32.exp(-t * 60.0)
+                        if td > 0.16 { s.voices[vi].active = false; 0.0 } else {
+                            let freq = (215.0 + 90.0 * std.f32.exp(-t * 60.0)) * pm
                             s.voices[vi].drum_phase = std.f32.rem_euclid(s.voices[vi].drum_phase + freq * inv_sr, 1.0)
-                            let tone = std.f32.sin(s.voices[vi].drum_phase * std.f32.TAU) * std.f32.exp(-t * 34.0) * 0.52
-                            let snap = s.voices[vi].next_crisp_noise() * std.f32.exp(-t * 26.0) * 0.92
+                            let tone = std.f32.sin(s.voices[vi].drum_phase * std.f32.TAU) * std.f32.exp(-td * 34.0) * 0.52
+                            let snap = s.voices[vi].next_crisp_noise() * std.f32.exp(-td * 26.0) * 0.92
                             std.f32.tanh((tone + snap) * 1.20) * 0.86
                         }
                     }
                     .Clap909 => {
-                        if t > 0.22 { s.voices[vi].active = false; 0.0 } else {
+                        if td > 0.22 { s.voices[vi].active = false; 0.0 } else {
                             let b1 = if t < 0.012 { 1.0 } else { 0.0 }
                             let b2 = if t >= 0.012 && t < 0.024 { 0.92 } else { 0.0 }
                             let b3 = if t >= 0.024 && t < 0.036 { 0.85 } else { 0.0 }
-                            let tail = if t >= 0.036 { std.f32.exp(-(t - 0.036) * 22.0) * 0.78 } else { 0.0 }
+                            let tail = if t >= 0.036 { std.f32.exp(-(t - 0.036) * 22.0 * dm) * 0.78 } else { 0.0 }
                             std.f32.tanh(s.voices[vi].next_crisp_noise() * (b1 + b2 + b3 + tail) * 1.35) * 0.84
                         }
                     }
                     .ClosedHat => {
-                        if t > 0.075 { s.voices[vi].active = false; 0.0 } else {
+                        if td > 0.075 { s.voices[vi].active = false; 0.0 } else {
                             let n = s.voices[vi].next_crisp_noise()
-                            let metal = std.f32.sin(t * 7800.0 * std.f32.TAU) * 0.18 + std.f32.sin(t * 10400.0 * std.f32.TAU) * 0.14
-                            (n * 0.82 + metal) * std.f32.exp(-t * 68.0) * 0.62
+                            let metal = std.f32.sin(t * 7800.0 * pm * std.f32.TAU) * 0.18 + std.f32.sin(t * 10400.0 * pm * std.f32.TAU) * 0.14
+                            (n * 0.82 + metal) * std.f32.exp(-td * 68.0) * 0.62
                         }
                     }
                     .OpenHat => {
-                        if t > 0.34 { s.voices[vi].active = false; 0.0 } else {
+                        if td > 0.34 { s.voices[vi].active = false; 0.0 } else {
                             let n = s.voices[vi].next_crisp_noise()
-                            let metal = std.f32.sin(t * 7600.0 * std.f32.TAU) * 0.22 + std.f32.sin(t * 9800.0 * std.f32.TAU) * 0.16
-                            (n * 0.78 + metal) * std.f32.exp(-t * 11.5) * 0.64
+                            let metal = std.f32.sin(t * 7600.0 * pm * std.f32.TAU) * 0.22 + std.f32.sin(t * 9800.0 * pm * std.f32.TAU) * 0.16
+                            (n * 0.78 + metal) * std.f32.exp(-td * 11.5) * 0.64
                         }
                     }
                     // ======================== METAL DRUM KIT ========================
                     .MetalKick => {
                         // Ultra-tight triggered double-bass metal kick: 4.5 kHz plastic beater click + scooped punchy sub!
-                        if t > 0.24 { s.voices[vi].active = false; 0.0 } else {
-                            let freq = 54.0 + 210.0 * std.f32.exp(-t * 72.0)
+                        if td > 0.24 { s.voices[vi].active = false; 0.0 } else {
+                            let freq = (54.0 + 210.0 * std.f32.exp(-t * 72.0)) * pm
                             s.voices[vi].drum_phase = std.f32.rem_euclid(s.voices[vi].drum_phase + freq * inv_sr, 1.0)
-                            let click = (std.f32.sin(t * 4400.0 * std.f32.TAU) * 0.65 + s.voices[vi].next_crisp_noise() * 0.55) * std.f32.exp(-t * 340.0)
-                            let body = std.f32.sin(s.voices[vi].drum_phase * std.f32.TAU) * std.f32.exp(-t * 16.5)
+                            let click = (std.f32.sin(t * 4400.0 * pm * std.f32.TAU) * 0.65 + s.voices[vi].next_crisp_noise() * 0.55) * std.f32.exp(-t * 340.0)
+                            let body = std.f32.sin(s.voices[vi].drum_phase * std.f32.TAU) * std.f32.exp(-td * 16.5)
                             std.f32.tanh((body * 1.35 + click * 0.85) * 1.45) * 0.96
                         }
                     }
                     .MetalSnare => {
                         // Crushing gunshot metal snare: 210 Hz steel-shell ring + bright crisp snare crack!
-                        if t > 0.28 { s.voices[vi].active = false; 0.0 } else {
-                            let freq = 205.0 + 95.0 * std.f32.exp(-t * 68.0)
+                        if td > 0.28 { s.voices[vi].active = false; 0.0 } else {
+                            let freq = (205.0 + 95.0 * std.f32.exp(-t * 68.0)) * pm
                             s.voices[vi].drum_phase = std.f32.rem_euclid(s.voices[vi].drum_phase + freq * inv_sr, 1.0)
-                            let shell = std.f32.sin(s.voices[vi].drum_phase * std.f32.TAU) * std.f32.exp(-t * 19.0) * 0.68
-                            let ring = std.f32.sin(t * 435.0 * std.f32.TAU) * std.f32.exp(-t * 28.0) * 0.22
-                            let wires = s.voices[vi].next_crisp_noise() * std.f32.exp(-t * 14.5) * 1.05
+                            let shell = std.f32.sin(s.voices[vi].drum_phase * std.f32.TAU) * std.f32.exp(-td * 19.0) * 0.68
+                            let ring = std.f32.sin(t * 435.0 * pm * std.f32.TAU) * std.f32.exp(-td * 28.0) * 0.22
+                            let wires = s.voices[vi].next_crisp_noise() * std.f32.exp(-td * 14.5) * 1.05
                             let crack = s.voices[vi].next_noise() * std.f32.exp(-t * 280.0) * 0.60
                             std.f32.tanh((shell + ring + wires + crack) * 1.30) * 0.94
                         }
                     }
                     .RackTom => {
-                        if t > 0.36 { s.voices[vi].active = false; 0.0 } else {
-                            let freq = (108.0 + 78.0 * std.f32.exp(-t * 22.0)) * hi_tom_mult
+                        if td > 0.36 { s.voices[vi].active = false; 0.0 } else {
+                            let freq = (108.0 + 78.0 * std.f32.exp(-t * 22.0)) * hi_tom_mult * pm
                             s.voices[vi].drum_phase = std.f32.rem_euclid(s.voices[vi].drum_phase + freq * inv_sr, 1.0)
                             let stick = s.voices[vi].next_crisp_noise() * std.f32.exp(-t * 180.0) * 0.45
-                            let body = std.f32.sin(s.voices[vi].drum_phase * std.f32.TAU) * std.f32.exp(-t * 10.5)
+                            let body = std.f32.sin(s.voices[vi].drum_phase * std.f32.TAU) * std.f32.exp(-td * 10.5)
                             std.f32.tanh((body + stick) * 1.35) * 0.90
                         }
                     }
                     .FloorTom => {
-                        if t > 0.48 { s.voices[vi].active = false; 0.0 } else {
-                            let freq = 64.0 + 54.0 * std.f32.exp(-t * 18.0)
+                        if td > 0.48 { s.voices[vi].active = false; 0.0 } else {
+                            let freq = (64.0 + 54.0 * std.f32.exp(-t * 18.0)) * pm
                             s.voices[vi].drum_phase = std.f32.rem_euclid(s.voices[vi].drum_phase + freq * inv_sr, 1.0)
                             let stick = s.voices[vi].next_crisp_noise() * std.f32.exp(-t * 140.0) * 0.36
-                            let body = std.f32.sin(s.voices[vi].drum_phase * std.f32.TAU) * std.f32.exp(-t * 7.5)
+                            let body = std.f32.sin(s.voices[vi].drum_phase * std.f32.TAU) * std.f32.exp(-td * 7.5)
                             std.f32.tanh((body + stick) * 1.40) * 0.92
                         }
                     }
                     .CrashCymbal => {
-                        if t > 0.95 { s.voices[vi].active = false; 0.0 } else {
+                        if td > 0.95 { s.voices[vi].active = false; 0.0 } else {
                             let n = s.voices[vi].next_crisp_noise()
-                            let m = std.f32.sin(t * 3420.0 * std.f32.TAU) * 0.16 + std.f32.sin(t * 5180.0 * std.f32.TAU) * 0.14 + std.f32.sin(t * 7910.0 * std.f32.TAU) * 0.12
-                            (n * 0.78 + m) * std.f32.exp(-t * 4.2) * 0.68
+                            let m = std.f32.sin(t * 3420.0 * pm * std.f32.TAU) * 0.16 + std.f32.sin(t * 5180.0 * pm * std.f32.TAU) * 0.14 + std.f32.sin(t * 7910.0 * pm * std.f32.TAU) * 0.12
+                            (n * 0.78 + m) * std.f32.exp(-td * 4.2) * 0.68
                         }
                     }
                     .ChinaCymbal => {
                         // Trashy mid-bite metal breakdown china!
-                        if t > 0.52 { s.voices[vi].active = false; 0.0 } else {
+                        if td > 0.52 { s.voices[vi].active = false; 0.0 } else {
                             let n = s.voices[vi].next_crisp_noise()
-                            let trash = std.f32.sin(t * 1420.0 * std.f32.TAU) * 0.22 + std.f32.sin(t * 2380.0 * std.f32.TAU) * 0.24 + std.f32.sin(t * 4890.0 * std.f32.TAU) * 0.18
-                            std.f32.tanh((n * 0.85 + trash) * 1.55) * std.f32.exp(-t * 7.8) * 0.66
+                            let trash = std.f32.sin(t * 1420.0 * pm * std.f32.TAU) * 0.22 + std.f32.sin(t * 2380.0 * pm * std.f32.TAU) * 0.24 + std.f32.sin(t * 4890.0 * pm * std.f32.TAU) * 0.18
+                            std.f32.tanh((n * 0.85 + trash) * 1.55) * std.f32.exp(-td * 7.8) * 0.66
                         }
                     }
                     .RideBell => {
-                        if t > 0.55 { s.voices[vi].active = false; 0.0 } else {
-                            let ping = std.f32.sin(t * 2680.0 * std.f32.TAU) * 0.45 + std.f32.sin(t * 4120.0 * std.f32.TAU) * 0.30 + std.f32.sin(t * 6290.0 * std.f32.TAU) * 0.18
-                            let wash = s.voices[vi].next_crisp_noise() * std.f32.exp(-t * 12.0) * 0.24
-                            (ping * std.f32.exp(-t * 7.2) + wash) * 0.65
+                        if td > 0.55 { s.voices[vi].active = false; 0.0 } else {
+                            let ping = std.f32.sin(t * 2680.0 * pm * std.f32.TAU) * 0.45 + std.f32.sin(t * 4120.0 * pm * std.f32.TAU) * 0.30 + std.f32.sin(t * 6290.0 * pm * std.f32.TAU) * 0.18
+                            let wash = s.voices[vi].next_crisp_noise() * std.f32.exp(-td * 12.0) * 0.24
+                            (ping * std.f32.exp(-td * 7.2) + wash) * 0.65
                         }
                     }
                     // ======================== 8-BIT VGM & SFX ========================
                     .ChipKick => {
                         // NES triangle-wave pitch-drop kick
-                        if t > 0.18 { s.voices[vi].active = false; 0.0 } else {
-                            let freq = 48.0 + 260.0 * std.f32.exp(-t * 55.0)
+                        if td > 0.18 { s.voices[vi].active = false; 0.0 } else {
+                            let freq = (48.0 + 260.0 * std.f32.exp(-t * 55.0)) * pm
                             s.voices[vi].drum_phase = std.f32.rem_euclid(s.voices[vi].drum_phase + freq * inv_sr, 1.0)
                             let ph = s.voices[vi].drum_phase
                             let tri = if ph < 0.5 { ph * 4.0 - 1.0 } else { 3.0 - ph * 4.0 }
                             let q = std.f32.round(tri * 7.0) / 7.0
-                            q * std.f32.exp(-t * 14.0) * 0.90
+                            q * std.f32.exp(-td * 14.0) * 0.90
                         }
                     }
                     .ChipSnare => {
                         // Quantized stepped 8-bit LFSR noise burst
-                        if t > 0.16 { s.voices[vi].active = false; 0.0 } else {
+                        if td > 0.16 { s.voices[vi].active = false; 0.0 } else {
+                            let step_div = std.num.clamp(std.f32.round(6.0 / pm).to_u32(), 1u32, 16u32)
                             s.voices[vi].chip_cnt += 1u32
-                            if s.voices[vi].chip_cnt >= 6u32 {
+                            if s.voices[vi].chip_cnt >= step_div {
                                 s.voices[vi].chip_cnt = 0u32
                                 s.voices[vi].chip_hold = if s.voices[vi].next_noise() >= 0.0 { 1.0 } else { -1.0 }
                             }
-                            s.voices[vi].chip_hold * std.f32.exp(-t * 22.0) * 0.62
+                            s.voices[vi].chip_hold * std.f32.exp(-td * 22.0) * 0.62
                         }
                     }
                     .ChipHat => {
-                        if t > 0.055 { s.voices[vi].active = false; 0.0 } else {
+                        if td > 0.055 { s.voices[vi].active = false; 0.0 } else {
+                            let step_div = std.num.clamp(std.f32.round(2.0 / pm).to_u32(), 1u32, 8u32)
                             s.voices[vi].chip_cnt += 1u32
-                            if s.voices[vi].chip_cnt >= 2u32 {
+                            if s.voices[vi].chip_cnt >= step_div {
                                 s.voices[vi].chip_cnt = 0u32
                                 s.voices[vi].chip_hold = if s.voices[vi].next_noise() >= 0.0 { 1.0 } else { -1.0 }
                             }
-                            s.voices[vi].chip_hold * std.f32.exp(-t * 78.0) * 0.48
+                            s.voices[vi].chip_hold * std.f32.exp(-td * 78.0) * 0.48
                         }
                     }
                     .LaserZapper => {
-                        if t > 0.26 { s.voices[vi].active = false; 0.0 } else {
-                            let freq = 180.0 + 2200.0 * std.f32.exp(-t * 18.0)
+                        if td > 0.26 { s.voices[vi].active = false; 0.0 } else {
+                            let freq = (180.0 + 2200.0 * std.f32.exp(-t * 18.0)) * pm
                             s.voices[vi].drum_phase = std.f32.rem_euclid(s.voices[vi].drum_phase + freq * inv_sr, 1.0)
                             let sq: f32 = if s.voices[vi].drum_phase < 0.35 { 0.85 } else { -0.85 }
-                            sq * std.f32.exp(-t * 9.0) * 0.62
+                            sq * std.f32.exp(-td * 9.0) * 0.62
                         }
                     }
                     .BossImpact => {
                         // Cinematic sub-boom + distorted brassy hit for boss phase transitions!
-                        if t > 1.10 { s.voices[vi].active = false; 0.0 } else {
-                            let freq = 34.0 + 75.0 * std.f32.exp(-t * 14.0)
+                        if td > 1.10 { s.voices[vi].active = false; 0.0 } else {
+                            let freq = (34.0 + 75.0 * std.f32.exp(-t * 14.0)) * pm
                             s.voices[vi].drum_phase = std.f32.rem_euclid(s.voices[vi].drum_phase + freq * inv_sr, 1.0)
-                            let sub = std.f32.sin(s.voices[vi].drum_phase * std.f32.TAU) * std.f32.exp(-t * 2.6)
-                            let rumble = s.voices[vi].next_noise() * std.f32.exp(-t * 5.2) * 0.55
+                            let sub = std.f32.sin(s.voices[vi].drum_phase * std.f32.TAU) * std.f32.exp(-td * 2.6)
+                            let rumble = s.voices[vi].next_noise() * std.f32.exp(-td * 5.2) * 0.55
                             std.f32.tanh((sub * 1.4 + rumble) * 1.6) * 0.94
                         }
                     }

@@ -959,12 +959,34 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                             })
                         }
                     }
+                    let is_vel_drag = s.vel_dragging
+                    v.on_drag { ev =>
+                        if ev.kind == .End || ev.kind == .Cancel {
+                            .Some(.PrVelocityEnd)
+                        } else {
+                            let beat = std.f64.max(((ev.x + scroll_x) / std.f32.max(zoom_x, 1.0)).to_f64(), 0.0)
+                            let vel = std.f32.clamp(1.0 - (ev.y / std.f32.max(vel_h, 1.0)), 0.08, 1.0)
+                            .Some(.PrVelocitySet { beat, vel })
+                        }
+                    }
                     v.on_input { move ev =>
                         match ev.kind {
                             .Down { button: .Left, .. } => {
                                 let beat = std.f64.max(((ev.x + scroll_x) / std.f32.max(zoom_x, 1.0)).to_f64(), 0.0)
                                 let vel = std.f32.clamp(1.0 - (ev.y / std.f32.max(ev.rect.h, 1.0)), 0.08, 1.0)
-                                .Send(.PrVelocitySet { beat, vel })
+                                .Send(.PrVelocityStart { beat, vel })
+                            }
+                            .Move => {
+                                if is_vel_drag {
+                                    let beat = std.f64.max(((ev.x + scroll_x) / std.f32.max(zoom_x, 1.0)).to_f64(), 0.0)
+                                    let vel = std.f32.clamp(1.0 - (ev.y / std.f32.max(ev.rect.h, 1.0)), 0.08, 1.0)
+                                    .Send(.PrVelocitySet { beat, vel })
+                                } else {
+                                    .Pass
+                                }
+                            }
+                            .Up { .. } => {
+                                if is_vel_drag { .Send(.PrVelocityEnd) } else { .Pass }
                             }
                             _ => .Pass
                         }
