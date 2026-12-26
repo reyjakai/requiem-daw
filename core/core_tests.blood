@@ -735,11 +735,15 @@ test "Cycle 9: Sega Genesis .vgm v1.70 Exporter, Euclidean Polyrhythms, Note Art
     let p = Project.boss_battle_metal()
     let vgm = export_vgm_bytes(p)
     assert(vgm.len() > 300u64)
-    // Check "Vgm " magic, v1.70 (0x70, 0x01, 0x00, 0x00), data_offset 0xCC @ 0x34, and 0x66 EOF opcode!
+    // Check "Vgm " magic, v1.70 (0x70, 0x01, 0x00, 0x00), data_offset 0xCC @ 0x34, and 0x66 EOF right before "Gd3 "!
     assert(vgm[0u64] == 86u8 && vgm[1u64] == 103u8 && vgm[2u64] == 109u8 && vgm[3u64] == 32u8)
     assert(vgm[8u64] == 0x70u8 && vgm[9u64] == 0x01u8)
     assert(vgm[0x34u64] == 0xCCu8 && vgm[0x35u64] == 0x00u8)
-    assert(vgm[vgm.len() - 1u64] == 0x66u8)
+    let gd3_rel = vgm[0x14u64].to_u32() | (vgm[0x15u64].to_u32() << 8u32) | (vgm[0x16u64].to_u32() << 16u32) | (vgm[0x17u64].to_u32() << 24u32)
+    let gd3_abs = (0x14u32 + gd3_rel).to_u64()
+    assert(gd3_rel > 0u32 && gd3_abs + 12u64 < vgm.len())
+    assert(vgm[gd3_abs - 1u64] == 0x66u8)
+    assert(vgm[gd3_abs] == 71u8 && vgm[gd3_abs + 1u64] == 100u8 && vgm[gd3_abs + 2u64] == 51u8 && vgm[gd3_abs + 3u64] == 32u8)
     // Verify YM2612 clock = 7670454 (0x007509B6) at 0x2C + non-looping song has 0 loop offset!
     let ym_clk = vgm[0x2Cu64].to_u32() | (vgm[0x2Du64].to_u32() << 8u32) | (vgm[0x2Eu64].to_u32() << 16u32) | (vgm[0x2Fu64].to_u32() << 24u32)
     assert(ym_clk == 7670454u32)
@@ -785,7 +789,8 @@ test "Cycle 10: YM2612 Ch6 PCM DAC VGM Stream, DefleMask .dmp Importer & Dual-Ca
         if vgm[i] >= 0x80u8 && vgm[i] <= 0x8Fu8 { found_dac_write = true }
     }
     assert(found_e0 && found_dac_write)
-    assert(vgm[vgm.len() - 1u64] == 0x66u8)
+    let gd3_r10 = vgm[0x14u64].to_u32() | (vgm[0x15u64].to_u32() << 8u32) | (vgm[0x16u64].to_u32() << 16u32) | (vgm[0x17u64].to_u32() << 24u32)
+    assert(vgm[(0x14u32 + gd3_r10).to_u64() - 1u64] == 0x66u8)
 
     // 2. DefleMask v11 (.dmp) Genesis 4-Op FM Patch Importer!
     let dmp = Vec.filled(51u64, 0u8)
@@ -887,4 +892,75 @@ test "Cycle 11: DefleMask .dmp v11 Exporter Round-Trip, Custom DAC VGM Bank, Key
     assert(ks_on_cnt == 1u64 && ks_off_cnt == 1u64)
     let dec = decode_project_json(encode_project_json(pm)) catch { _ => Project.new_empty() }
     assert(dec.tracks[0u64].keyswitch_profile == 2u8 && dec.tracks[0u64].fx.cab_model == 3u8 && dec.tracks[0u64].fx.cab_stereo_split)
+}
+
+test "Cycle 12: VGM v1.70 GD3 v1.00 Tag Block & 10-Voice Sega Genesis SN76489 PSG Melodic Overflow" {
+    // Build a 9-track melodic project (6 YM2612 FM channels + all 3 SN76489 PSG Square-Wave Overflow tracks!)
+    // Use non-ASCII UTF-8 metal umlaut ("MotörBoss") to verify full UTF-8 -> UTF-16LE GD3 encoding!
+    let p = Project.new_empty()
+    p.name = "MotörBoss"
+    for ti in 0..9u64 {
+        if ti > 0u64 {
+            let pid = p.alloc_id()
+            let cid = p.alloc_id()
+            let tid = p.alloc_id()
+            let pat = Pattern.new(pid, "P${ti}", 4.0)
+            // Track 6 (PSG Ch0) uses sub-110 Hz pitch 36 (C2) to verify automatic octave-folding up to C3 (48)!
+            let pitch_u8: u8 = if ti == 6u64 { 36u8 } else { (40u64 + ti * 4u64).to_u8() }
+            pat.notes.push(Note { id: p.alloc_id(), pitch: pitch_u8, start_beat: 0.0, duration_beats: 1.0, velocity: 0.90 })
+            p.patterns.push(move pat)
+            p.tracks.push(Track {
+                id: tid,
+                name: "Synth ${ti}",
+                color: track_palette(ti),
+                instrument: .Synth { params: SynthParams.preset_sovereign_16bit_lead() },
+                clips: [PlaylistClip { id: cid, pattern_id: pid, start_beat: 0.0, length_beats: 4.0 }],
+            })
+        } else {
+            p.patterns[0u64].notes.push(Note { id: p.alloc_id(), pitch: 48u8, start_beat: 0.0, duration_beats: 1.0, velocity: 0.90 })
+        }
+    }
+    let vgm = export_vgm_bytes(p)
+    // 1. Verify EoF offset, GD3 v1.00 magic, exact GD3 body length, 11 UTF-16LE NUL terminators & U+00F6 ('ö')!
+    let eof_off = vgm[0x04u64].to_u32() | (vgm[0x05u64].to_u32() << 8u32) | (vgm[0x06u64].to_u32() << 16u32) | (vgm[0x07u64].to_u32() << 24u32)
+    assert(eof_off == (vgm.len().to_u32() - 4u32))
+    let gd3_off = vgm[0x14u64].to_u32() | (vgm[0x15u64].to_u32() << 8u32) | (vgm[0x16u64].to_u32() << 16u32) | (vgm[0x17u64].to_u32() << 24u32)
+    let gd3_abs = (0x14u32 + gd3_off).to_u64()
+    let gd3_len = vgm[gd3_abs + 8u64].to_u32() | (vgm[gd3_abs + 9u64].to_u32() << 8u32) | (vgm[gd3_abs + 10u64].to_u32() << 16u32) | (vgm[gd3_abs + 11u64].to_u32() << 24u32)
+    assert(vgm[gd3_abs] == 71u8 && vgm[gd3_abs + 1u64] == 100u8 && vgm[gd3_abs + 2u64] == 51u8 && vgm[gd3_abs + 3u64] == 32u8)
+    assert(vgm[gd3_abs + 4u64] == 0x00u8 && vgm[gd3_abs + 5u64] == 0x01u8)
+    assert(gd3_len.to_u64() == vgm.len() - (gd3_abs + 12u64))
+    // "MotörBoss" UTF-16LE: index 3 = 'ö' (U+00F6 -> 0xF6, 0x00)
+    assert(vgm[gd3_abs + 12u64] == 77u8 && vgm[gd3_abs + 18u64] == 0xF6u8 && vgm[gd3_abs + 19u64] == 0u8)
+    let nul_cnt: u64 = 0u64
+    let gpos = gd3_abs + 12u64
+    while gpos + 1u64 < vgm.len() {
+        if vgm[gpos] == 0u8 && vgm[gpos + 1u64] == 0u8 { nul_cnt += 1u64 }
+        gpos += 2u64
+    }
+    assert(nul_cnt == 11u64)
+
+    // 2. Opcode-stepped VGM stream verification: SN76489 PSG Tone Ch0 (0x8x), Ch1 (0xAx), Ch2 (0xCx) + NoteOff (0x9F/0xBF/0xDF)!
+    let saw_ch0 = false; let saw_ch1 = false; let saw_ch2 = false; let saw_psg_off = false
+    let pos: u64 = 256u64
+    while pos < gd3_abs {
+        let op = vgm[pos]
+        if op == 0x50u8 && pos + 1u64 < gd3_abs {
+            let b = vgm[pos + 1u64]
+            if (b & 0xF0u8) == 0x80u8 { saw_ch0 = true }
+            if (b & 0xF0u8) == 0xA0u8 { saw_ch1 = true }
+            if (b & 0xF0u8) == 0xC0u8 { saw_ch2 = true }
+            if b == 0xDFu8 && pos > 340u64 { saw_psg_off = true }
+            pos += 2u64
+        } else if op == 0x52u8 || op == 0x53u8 || op == 0x61u8 {
+            pos += 3u64
+        } else if op == 0x62u8 || op == 0x63u8 || (op >= 0x70u8 && op <= 0x8Fu8) || op == 0x66u8 {
+            pos += 1u64
+        } else if op == 0xE0u8 {
+            pos += 5u64
+        } else {
+            pos += 1u64
+        }
+    }
+    assert(saw_ch0 && saw_ch1 && saw_ch2 && saw_psg_off)
 }

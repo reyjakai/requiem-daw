@@ -707,8 +707,19 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                             }
                         } else {
                             let blk = requiem_core.is_black_key(p8)
+                            // Highlight active Guitar Keyswitch rows (Norm / PM / Dead / Harm) on the left keyboard sidebar!
+                            let ks_lbl: Option<(str, ui.Color)> = if s.selected_track < s.core.project.tracks.len() && s.core.project.tracks[s.selected_track].keyswitch_enabled {
+                                let kp = s.core.project.tracks[s.selected_track].keyswitch_profile
+                                if p8 == requiem_core.keyswitch_pitch_for(kp, 0u8) { .Some(("KS:Nm", c_emerald())) }
+                                else if p8 == requiem_core.keyswitch_pitch_for(kp, 1u8) { .Some(("KS:PM", c_amber())) }
+                                else if p8 == requiem_core.keyswitch_pitch_for(kp, 2u8) { .Some(("KS:X", ui.Color.srgb(78u8, 196u8, 212u8, 1.0))) }
+                                else if p8 == requiem_core.keyswitch_pitch_for(kp, 3u8) { .Some(("KS:H", c_crimson_hi())) }
+                                else { .None }
+                            } else { .None }
                             let fill = if is_aud {
                                 c_crimson()
+                            } else if ks_lbl.is_some() {
+                                ui.Color.srgb(34u8, 30u8, 46u8, 1.0)
                             } else if blk {
                                 ui.Color.srgb(22u8, 25u8, 33u8, 1.0)
                             } else {
@@ -720,7 +731,18 @@ pub fn draw_piano_roll(s: DawState, mut v: ui.View<Msg>) {
                                 border_w: 0.5,
                                 border_color: c_well(),
                             })
-                            if (p8 % 12u8) == 0u8 || !blk {
+                            if ks_lbl is .Some(kl) {
+                                let ink = if is_aud { c_text_pri() } else { kl.1 }
+                                let _ = v.paint_rect(ui.PaintRect {
+                                    at: ui.Rect { x: 0.0, y: y + 1.0, w: 3.5, h: row_h - 2.0 },
+                                    fill: ink,
+                                })
+                                let _ = v.paint_text(kl.0, ui.PaintText {
+                                    at: ui.Rect { x: 5.0, y: y + 1.5, w: keys_w - 7.0, h: row_h - 2.0 },
+                                    color: ink,
+                                    font: f_micro_mono(),
+                                })
+                            } else if (p8 % 12u8) == 0u8 || !blk {
                                 let ink = if is_aud || blk { c_text_sec() } else { ui.Color.srgb(30u8, 34u8, 44u8, 1.0) }
                                 let _ = v.paint_text(requiem_core.note_name(p8), ui.PaintText {
                                     at: ui.Rect { x: 4.0, y: y + 1.5, w: keys_w - 8.0, h: row_h - 2.0 },

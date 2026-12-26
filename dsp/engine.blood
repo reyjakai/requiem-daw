@@ -1239,6 +1239,11 @@ pub fn RenderCore.track_mud_gr_db(c: RenderCore, track_id: u64) -> f32 {
     if c.slot_index(track_id) is .Some(si) { c.slots[si].fx.mud_gr_db } else { 0.0 }
 }
 
+/// Live Guitar Sub-Bus 190 Hz Dynamic Mud-Tamer gain-reduction telemetry (dB, `<= 0.0`)!
+pub fn RenderCore.guitar_bus_mud_gr_db(c: RenderCore) -> f32 {
+    c.bus_gtr_glue.mud_gr_db
+}
+
 /// Export Sega Genesis `.vgm` v1.70 using any custom loaded Kick/Snare WAV samples resampled to 11,025 Hz 8-bit PCM DAC!
 pub fn RenderCore.export_vgm_with_live_drums(c: RenderCore) -> Vec<u8> {
     let kick_pcm: Vec<u8> = []
@@ -2168,6 +2173,10 @@ priv fn RenderCore.render_subblock(
         for fi in 0..frames { out_l[fi] += c.bus_gtr_l[fi]; out_r[fi] += c.bus_gtr_r[fi] }
     } else {
         c.bus_peaks_l[1u64] *= peak_decay; c.bus_peaks_r[1u64] *= peak_decay
+        c.bus_gtr_glue.mud_gr_db = 0.0
+        c.bus_gtr_glue.mud_env = 0.0
+        c.bus_gtr_glue.mud_bp_l.z1 = 0.0; c.bus_gtr_glue.mud_bp_l.z2 = 0.0
+        c.bus_gtr_glue.mud_bp_r.z1 = 0.0; c.bus_gtr_glue.mud_bp_r.z2 = 0.0
     }
     if vgm_on {
         let bp = c.bus_vgm_glue.process_block_full(c.sample_rate, mfx.synth_bus_glue, mfx.synth_bus_vol, mfx.synth_bus_low_db, mfx.synth_bus_high_db, mfx.synth_bus_sat, 0.0, mut c.bus_vgm_l.items.slice_mut(0u64, frames), mut c.bus_vgm_r.items.slice_mut(0u64, frames))
@@ -2249,6 +2258,7 @@ priv fn RenderCore.render_subblock(
         }
     } else {
         c.master_dyn.gr_lo_db = 0.0; c.master_dyn.gr_mid_db = 0.0; c.master_dyn.gr_hi_db = 0.0
+        c.bus_gtr_glue.mud_gr_db = 0.0
     }
 
     for fi in 0..frames {

@@ -674,27 +674,27 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                     }
 
                     let dgr = s.core.master_dyn_gr()
+                    let val_m_st = v.style(ui.Style { color: .Some(c_text_dim()), font: f_micro_mono() })
                     v.text("mfx_d3", "3-BAND DYNAMIC SCULPTOR (LO/FIZZ/AIR)", sec_st)
                     v.row("mf_dl", ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
                         v.text("l", "Lo <180Hz", dim_st)
                         draw_h_slider(mut v, "s", 112.0, mfx.dyn_low_tame, c_amber()) { vn => .SetMasterParam { param: .DynLowTame, norm: vn } }
                         let lo_v = if dgr.0 < -0.15 { "${fmt_f1(dgr.0)}dB" } else { "${(mfx.dyn_low_tame * 100.0).to_u64()}%" }
-                        v.text("v", lo_v, dim_st)
+                        v.row("vr", ui.Box { w: .Fixed { pt: 40.0 }, justify: .End }) { mut v => v.text("v", lo_v, val_m_st) }
                     }
                     v.row("mf_dm", ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
                         v.text("l", "Fizz 3.6k", dim_st)
                         draw_h_slider(mut v, "s", 112.0, mfx.dyn_mid_tame, c_crimson_hi()) { vn => .SetMasterParam { param: .DynMidTame, norm: vn } }
                         let mid_v = if dgr.1 < -0.15 { "${fmt_f1(dgr.1)}dB" } else { "${(mfx.dyn_mid_tame * 100.0).to_u64()}%" }
-                        v.text("v", mid_v, dim_st)
+                        v.row("vr", ui.Box { w: .Fixed { pt: 40.0 }, justify: .End }) { mut v => v.text("v", mid_v, val_m_st) }
                     }
                     v.row("mf_dh", ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
                         v.text("l", "Air >8kHz", dim_st)
                         draw_h_slider(mut v, "s", 112.0, mfx.dyn_high_tame, c_emerald()) { vn => .SetMasterParam { param: .DynHighTame, norm: vn } }
                         let hi_v = if dgr.2 < -0.15 { "${fmt_f1(dgr.2)}dB" } else { "${(mfx.dyn_high_tame * 100.0).to_u64()}%" }
-                        v.text("v", hi_v, dim_st)
+                        v.row("vr", ui.Box { w: .Fixed { pt: 40.0 }, justify: .End }) { mut v => v.text("v", hi_v, val_m_st) }
                     }
-                    let worst_gr = std.f32.min(dgr.0, std.f32.min(dgr.1, dgr.2))
-                    draw_limiter_gr_meter(mut v, "mst_dyn_gr", 244.0, 7.0, worst_gr)
+                    draw_3band_dyn_gr_meter(mut v, "mst_dyn_gr", 244.0, dgr.0, dgr.1, dgr.2)
 
                     v.text("mfx_eq", "MASTERING TILT EQ & IMAGER", sec_st)
                     v.row("mf_lo", ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
@@ -726,8 +726,10 @@ pub fn draw_inspector(s: DawState, mut v: ui.View<Msg>) {
                     }
                     v.row("mb_gm", ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
                         v.text("l", "Gtr Mud190", dim_st)
-                        draw_h_slider(mut v, "s", 118.0, mfx.guitar_bus_mud_tamer, c_amber()) { vn => .SetMasterParam { param: .GuitarBusMudTamer, norm: vn } }
-                        v.text("v", "${(mfx.guitar_bus_mud_tamer * 100.0).to_u64()}%", dim_st)
+                        draw_h_slider(mut v, "s", 112.0, mfx.guitar_bus_mud_tamer, c_amber()) { vn => .SetMasterParam { param: .GuitarBusMudTamer, norm: vn } }
+                        let gm_gr = s.core.guitar_bus_mud_gr_db()
+                        let gm_lbl = if gm_gr < -0.15 { "${fmt_f1(gm_gr)}dB" } else { "${(mfx.guitar_bus_mud_tamer * 100.0).to_u64()}%" }
+                        v.row("vr", ui.Box { w: .Fixed { pt: 40.0 }, justify: .End }) { mut v => v.text("v", gm_lbl, val_m_st) }
                     }
                     v.row("mb_vg", ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
                         v.text("l", "VGM Glue", dim_st)

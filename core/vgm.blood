@@ -7,10 +7,89 @@ namespace requiem_core
 @derive(Copy)
 priv struct VgmEvent {
     sample_time: u64
-    kind: u8       // 0 = YM2612 NoteOff, 1 = PSG Drum Off, 2 = YM2612 NoteOn, 3 = PSG Hat On, 4 = YM2612 Ch6 DAC Drum On
-    ch: u8         // 0..5 for YM2612, 3 for PSG, 6 for DAC
+    kind: u8       // 0=YM Off, 1=PSG Noise Off, 2=PSG Tone Off, 3=YM On, 4=PSG Noise On, 5=PSG Tone On, 6=YM DAC On
+    ch: u8         // 0..5 for YM2612, 0..2 for PSG Tone, 3 for PSG Noise, 6 for DAC
     pitch: u8
     vel: u8
+}
+
+/// Decode full UTF-8 (1/2/3/4-byte code points, skipping embedded NULs) into null-terminated UTF-16LE for VGM GD3 v1.00!
+priv fn vgm_push_utf16le_z(mut b: std.bytes.Bytes, s: str) {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = s.byte(i)
+        if b0 == 0u8 {
+            i += 1u64
+            continue
+        }
+        if b0 < 0x80u8 {
+            b.push_u16_le(b0.to_u16())
+            i += 1u64
+        } else if (b0 & 0xE0u8) == 0xC0u8 && i + 1u64 < n {
+            let b1 = s.byte(i + 1u64)
+            let cp = ((b0 & 0x1Fu8).to_u32() << 6u32) | (b1 & 0x3Fu8).to_u32()
+            if cp > 0u32 { b.push_u16_le(cp.to_u16()) }
+            i += 2u64
+        } else if (b0 & 0xF0u8) == 0xE0u8 && i + 2u64 < n {
+            let b1 = s.byte(i + 1u64)
+            let b2 = s.byte(i + 2u64)
+            let cp = ((b0 & 0x0Fu8).to_u32() << 12u32) | ((b1 & 0x3Fu8).to_u32() << 6u32) | (b2 & 0x3Fu8).to_u32()
+            if cp > 0u32 { b.push_u16_le(cp.to_u16()) }
+            i += 3u64
+        } else if (b0 & 0xF8u8) == 0xF0u8 && i + 3u64 < n {
+            let b1 = s.byte(i + 1u64)
+            let b2 = s.byte(i + 2u64)
+            let b3 = s.byte(i + 3u64)
+            let cp = ((b0 & 0x07u8).to_u32() << 18u32) | ((b1 & 0x3Fu8).to_u32() << 12u32) | ((b2 & 0x3Fu8).to_u32() << 6u32) | (b3 & 0x3Fu8).to_u32()
+            if cp >= 0x10000u32 && cp <= 0x10FFFFu32 {
+                let adj = cp - 0x10000u32
+                let hi = (0xD800u32 + (adj >> 10u32)).to_u16()
+                let lo = (0xDC00u32 + (adj & 0x3FFu32)).to_u16()
+                b.push_u16_le(hi)
+                b.push_u16_le(lo)
+            }
+            i += 4u64
+        } else {
+            i += 1u64
+        }
+    }
+    b.push_u16_le(0u16)
+}
+
+/// Build an official VGM v1.70 GD3 v1.00 metadata tag block (11 null-terminated UTF-16LE strings).
+priv fn build_vgm_gd3(track_name: str) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(256u64)
+    let tname = if track_name.is_empty() { "Untitled Requiem" } else { track_name }
+    vgm_push_utf16le_z(mut body, tname)                                          // 1. Track (EN)
+    vgm_push_utf16le_z(mut body, "")                                             // 2. Track (JP)
+    vgm_push_utf16le_z(mut body, "RequiemDAW")                                   // 3. Game (EN)
+    vgm_push_utf16le_z(mut body, "")                                             // 4. Game (JP)
+    vgm_push_utf16le_z(mut body, "Sega Mega Drive / Genesis")                    // 5. System (EN)
+    vgm_push_utf16le_z(mut body, "")                                             // 6. System (JP)
+    vgm_push_utf16le_z(mut body, "RequiemDAW Composer")                          // 7. Author (EN)
+    vgm_push_utf16le_z(mut body, "")                                             // 8. Author (JP)
+    vgm_push_utf16le_z(mut body, "2026")                                         // 9. Date
+    vgm_push_utf16le_z(mut body, "RequiemDAW VGM v1.70")                         // 10. Ripper/Creator
+    vgm_push_utf16le_z(mut body, "YM2612 4-Op FM + Ch6 PCM DAC + SN76489 PSG")   // 11. Notes
+    let body_vec = std.bytes.Bytes.into_vec(move body)
+
+    let chunk = std.bytes.Bytes.with_capacity(12u64 + body_vec.len())
+    chunk.push_str("Gd3 ")
+    chunk.push_u32_le(0x00000100u32) // GD3 v1.00
+    chunk.push_u32_le(body_vec.len().to_u32())
+    for bv in body_vec { chunk.push_byte(bv) }
+    std.bytes.Bytes.into_vec(move chunk)
+}
+
+/// Compute exact NTSC SN76489 10-bit square-wave period divider (`1..1023`) for a MIDI pitch.
+/// Folds sub-110 Hz notes up by octaves so overflowing bass tracks stay in tune on real PSG hardware!
+priv fn midi_to_sn76489_div(pitch: u8) -> u16 {
+    let p = pitch
+    while p < 45u8 { p += 12u8 }
+    let freq = 440.0 * std.f64.exp2((p.to_f64() - 69.0) / 12.0)
+    let div = std.f64.round(3579545.0 / (32.0 * freq)).to_u64()
+    std.num.clamp(div, 1u64, 1023u64).to_u16()
 }
 
 /// Synthesize a punchy 11,025 Hz 8-bit unsigned PCM (0x80-centered) Sega Genesis YM2612 DAC Kick + Snare bank!
@@ -287,11 +366,13 @@ pub fn export_vgm_bytes_with_dac(project: Project, custom_kick_pcm: [u8], custom
     vgm_write_psg(mut data, 0xDFu8)
     vgm_write_psg(mut data, 0xFFu8)
 
-    // Assign melodic tracks -> YM2612 channels (0..4 when Ch6 is PCM DAC, else 0..5); Kick/Snare -> Ch6 DAC; Hats -> SN76489!
+    // Assign melodic tracks -> YM2612 channels (0..4 when Ch6 is PCM DAC, else 0..5),
+    // overflowing tracks #6-#8 -> SN76489 PSG Square-Wave Tone Channels 0..2 (all 10 Genesis hardware voices!)
     let max_ym_ch: u8 = if has_dac_drums { 5u8 } else { 6u8 }
     let events: Vec<VgmEvent> = []
     let ch_algo = Vec.filled(6u64, 2u8)
     let next_ym_ch: u8 = 0u8
+    let next_psg_ch: u8 = 0u8
 
     for ti in 0..project.tracks.len() {
         let tr = project.tracks[ti]
@@ -346,7 +427,13 @@ pub fn export_vgm_bytes_with_dac(project: Project, custom_kick_pcm: [u8], custom
             .Some(assigned)
         } else { .None }
 
-        if !is_drum && ym_ch.is_none() { continue }
+        let psg_ch: Option<u8> = if !is_drum && ym_ch.is_none() && next_psg_ch < 3u8 {
+            let assigned = next_psg_ch
+            next_psg_ch += 1u8
+            .Some(assigned)
+        } else { .None }
+
+        if !is_drum && ym_ch.is_none() && psg_ch.is_none() { continue }
 
         for cl in tr.clips {
             if project.pattern_index(cl.pattern_id) is .Some(pix) {
@@ -369,16 +456,19 @@ pub fn export_vgm_bytes_with_dac(project: Project, custom_kick_pcm: [u8], custom
                             let dp = if fixed_drum_pitch is .Some(fp) { fp } else { n.pitch }
                             if has_dac_drums && (dp <= 37u8 || dp == 38u8 || dp == 40u8) {
                                 // Kick / Snare -> 8-Bit YM2612 Ch6 PCM DAC Stream!
-                                events.push(VgmEvent { sample_time: s0, kind: 4u8, ch: 6u8, pitch: dp, vel: v8 })
+                                events.push(VgmEvent { sample_time: s0, kind: 6u8, ch: 6u8, pitch: dp, vel: v8 })
                             } else {
                                 // Hats / Crash / Ride -> SN76489 Metallic White Noise!
                                 let psg_end = std.num.min(s0 + 2400u64, total_samples)
-                                events.push(VgmEvent { sample_time: s0, kind: 3u8, ch: 3u8, pitch: dp, vel: v8 })
+                                events.push(VgmEvent { sample_time: s0, kind: 4u8, ch: 3u8, pitch: dp, vel: v8 })
                                 events.push(VgmEvent { sample_time: psg_end, kind: 1u8, ch: 3u8, pitch: dp, vel: 0u8 })
                             }
                         } else if ym_ch is .Some(ych) {
-                            events.push(VgmEvent { sample_time: s0, kind: 2u8, ch: ych, pitch: n.pitch, vel: v8 })
+                            events.push(VgmEvent { sample_time: s0, kind: 3u8, ch: ych, pitch: n.pitch, vel: v8 })
                             events.push(VgmEvent { sample_time: std.num.min(s1, total_samples), kind: 0u8, ch: ych, pitch: n.pitch, vel: 0u8 })
+                        } else if psg_ch is .Some(pch) {
+                            events.push(VgmEvent { sample_time: s0, kind: 5u8, ch: pch, pitch: n.pitch, vel: v8 })
+                            events.push(VgmEvent { sample_time: std.num.min(s1, total_samples), kind: 2u8, ch: pch, pitch: n.pitch, vel: 0u8 })
                         }
                     }
                     off += plen
@@ -387,7 +477,7 @@ pub fn export_vgm_bytes_with_dac(project: Project, custom_kick_pcm: [u8], custom
         }
     }
 
-    // Chronological sort (YM Off [0] & PSG Off [1] ALWAYS sort BEFORE YM On [2], PSG On [3], DAC On [4]!)
+    // Chronological sort (ALL Offs [0,1,2] ALWAYS sort strictly BEFORE ALL Ons [3,4,5,6]!)
     events.sort_by { (a: VgmEvent, b: VgmEvent) -> Ordering =>
         if a.sample_time < b.sample_time { .Less }
         else if a.sample_time > b.sample_time { .Greater }
@@ -400,6 +490,7 @@ pub fn export_vgm_bytes_with_dac(project: Project, custom_kick_pcm: [u8], custom
     let cur_sample: u64 = 0u64
     let loop_byte_pos: Option<u64> = if do_loop && loop_start_s == 0u64 { .Some(data.len()) } else { .None }
     let active_pitch = Vec.filled(6u64, 255u8)
+    let active_psg_pitch = Vec.filled(3u64, 255u8)
     let psg_active_gates: u64 = 0u64
     let dac_pos: u64 = 0u64
     let dac_end: u64 = 0u64
@@ -423,7 +514,7 @@ pub fn export_vgm_bytes_with_dac(project: Project, custom_kick_pcm: [u8], custom
             vgm_advance_with_dac(mut data, ev.sample_time - cur_sample, mut dac_pos, dac_end, mut dac_sub)
             cur_sample = ev.sample_time
         }
-        if ev.kind == 2u8 && ev.ch < 6u8 {
+        if ev.kind == 3u8 && ev.ch < 6u8 {
             let code = ym_ch_codes[ev.ch.to_u64()]
             // Brief Key-Off before re-triggering for clean YM2612 envelope attack!
             vgm_write_ym(mut data, 0u8, 0x28u8, code)
@@ -452,7 +543,21 @@ pub fn export_vgm_bytes_with_dac(project: Project, custom_kick_pcm: [u8], custom
                 vgm_write_ym(mut data, 0u8, 0x28u8, ym_ch_codes[ev.ch.to_u64()])
                 active_pitch[ev.ch.to_u64()] = 255u8
             }
-        } else if ev.kind == 4u8 && has_dac_drums {
+        } else if ev.kind == 5u8 && ev.ch < 3u8 {
+            // SN76489 Square-Wave Tone Channel (overflow melodic tracks #6-#8!)
+            let div = midi_to_sn76489_div(ev.pitch)
+            let sh = ev.ch << 5u8
+            vgm_write_psg(mut data, 0x80u8 | sh | (div & 0x0Fu16).to_u8())
+            vgm_write_psg(mut data, ((div >> 4u16) & 0x3Fu16).to_u8())
+            let pattn = std.num.clamp(12u64 - (ev.vel.to_u64() * 10u64) / 127u64, 1u64, 13u64).to_u8()
+            vgm_write_psg(mut data, 0x90u8 | sh | pattn)
+            active_psg_pitch[ev.ch.to_u64()] = ev.pitch
+        } else if ev.kind == 2u8 && ev.ch < 3u8 {
+            if active_psg_pitch[ev.ch.to_u64()] == ev.pitch {
+                vgm_write_psg(mut data, 0x90u8 | (ev.ch << 5u8) | 0x0Fu8)
+                active_psg_pitch[ev.ch.to_u64()] = 255u8
+            }
+        } else if ev.kind == 6u8 && has_dac_drums {
             // Trigger 8-bit PCM DAC Kick or Snare via VGM opcode 0xE0 <u32_le bank_offset>!
             let is_kick = ev.pitch <= 37u8
             let off = if is_kick { 0u64 } else { dac_snare_off }
@@ -462,7 +567,7 @@ pub fn export_vgm_bytes_with_dac(project: Project, custom_kick_pcm: [u8], custom
             dac_pos = off
             dac_end = off + len
             dac_sub = 0u64
-        } else if ev.kind == 3u8 {
+        } else if ev.kind == 4u8 {
             // SN76489 PSG percussion (crisp metallic Hi-Hats / Crash / Ride)!
             let nctrl: u8 = if ev.pitch <= 37u8 { 0xE2u8 } else if ev.pitch == 38u8 || ev.pitch == 40u8 { 0xE5u8 } else { 0xE4u8 }
             let pattn = std.num.clamp(12u64 - (ev.vel.to_u64() * 10u64) / 127u64, 1u64, 14u64).to_u8()
@@ -495,8 +600,10 @@ pub fn export_vgm_bytes_with_dac(project: Project, custom_kick_pcm: [u8], custom
     data.push_byte(0x66u8) // End of VGM sound data!
 
     let payload = std.bytes.Bytes.into_vec(move data)
+    let gd3 = build_vgm_gd3(project.name)
     let hdr_size: u32 = 256u32
-    let file_size = hdr_size + payload.len().to_u32()
+    let gd3_abs = hdr_size + payload.len().to_u32()
+    let file_size = gd3_abs + gd3.len().to_u32()
 
     let out = std.bytes.Bytes.with_capacity(file_size.to_u64())
     out.push_str("Vgm ")                                           // 0x00: Magic
@@ -504,7 +611,7 @@ pub fn export_vgm_bytes_with_dac(project: Project, custom_kick_pcm: [u8], custom
     out.push_u32_le(0x00000170u32)                                 // 0x08: Version 1.70
     out.push_u32_le(3579545u32)                                    // 0x0C: SN76489 NTSC clock
     out.push_u32_le(0u32)                                          // 0x10: YM2413 unused
-    out.push_u32_le(0u32)                                          // 0x14: GD3 offset
+    out.push_u32_le(gd3_abs - 0x14u32)                             // 0x14: GD3 tag offset (relative to 0x14!)
     out.push_u32_le(total_samples.to_u32())                        // 0x18: Total # samples
     let loop_abs_off: u32 = if loop_byte_pos is .Some(lb) {
         (hdr_size + lb.to_u32()) - 0x1Cu32
@@ -524,6 +631,7 @@ pub fn export_vgm_bytes_with_dac(project: Project, custom_kick_pcm: [u8], custom
     // Pad remainder of 256-byte v1.70 header with zeros (0x38..0xFF)
     for _ in 0x38u64..256u64 { out.push_byte(0u8) }
     for b in payload { out.push_byte(b) }
+    for b in gd3 { out.push_byte(b) }
     std.bytes.Bytes.into_vec(move out)
 }
 

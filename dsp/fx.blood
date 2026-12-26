@@ -1173,6 +1173,7 @@ pub struct BusGlueState {
     pub mud_bp_l: Biquad = Biquad {}
     pub mud_bp_r: Biquad = Biquad {}
     pub mud_env: f32 = 0.0
+    pub mud_gr_db: f32 = 0.0
 }
 
 pub fn BusGlueState.reset(mut g: BusGlueState) {
@@ -1183,6 +1184,7 @@ pub fn BusGlueState.reset(mut g: BusGlueState) {
     g.mud_bp_l.z1 = 0.0; g.mud_bp_l.z2 = 0.0
     g.mud_bp_r.z1 = 0.0; g.mud_bp_r.z2 = 0.0
     g.mud_env = 0.0
+    g.mud_gr_db = 0.0
 }
 
 pub fn BusGlueState.process_block(mut g: BusGlueState, glue: f32, vol: f32, mut l: [f32], mut r: [f32]) {
@@ -1226,6 +1228,7 @@ pub fn BusGlueState.process_block_full(
     let n = std.num.min(l.len(), r.len())
     let pk_l: f32 = 0.0
     let pk_r: f32 = 0.0
+    let mud_peak_cut: f32 = 0.0
     for i in 0..n {
         let sl = l[i]
         let sr_v = r[i]
@@ -1239,6 +1242,7 @@ pub fn BusGlueState.process_block_full(
             let thresh = 0.16 - mt * 0.10
             if g.mud_env > thresh {
                 let cut = std.f32.clamp((g.mud_env - thresh) * mt * 3.2, 0.0, 0.62)
+                if cut > mud_peak_cut { mud_peak_cut = cut }
                 sl -= bpl * cut
                 sr_v -= bpr * cut
             }
@@ -1276,6 +1280,17 @@ pub fn BusGlueState.process_block_full(
         let ar = std.f32.abs(sr_v)
         if al > pk_l { pk_l = al }
         if ar > pk_r { pk_r = ar }
+    }
+    if mt <= 0.01 {
+        g.mud_gr_db = 0.0
+        g.mud_env = 0.0
+        g.mud_bp_l.z1 = 0.0; g.mud_bp_l.z2 = 0.0
+        g.mud_bp_r.z1 = 0.0; g.mud_bp_r.z2 = 0.0
+    } else {
+        let gr_dec = std.f32.exp(-n.to_f32() / (0.12 * sr))
+        let inst_db = if mud_peak_cut > 0.002 { 20.0 * std.f32.log10(std.f32.max(1.0 - mud_peak_cut, 0.25)) } else { 0.0 }
+        g.mud_gr_db = if inst_db < g.mud_gr_db { inst_db } else { g.mud_gr_db * gr_dec }
+        if g.mud_gr_db > -0.01 { g.mud_gr_db = 0.0 }
     }
     (pk_l, pk_r)
 }

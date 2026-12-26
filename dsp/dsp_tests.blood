@@ -1327,5 +1327,26 @@ test "Cycle 11: Stereo Split Dual-Cab (Mesa/Engl), Live Master/Mud GR Telemetry 
         let saw_e0 = false
         for i in 256u64..vgm_live.len() { if vgm_live[i] == 0xE0u8 { saw_e0 = true; break } }
         assert(saw_e0)
+
+        // 4. Guitar Sub-Bus 190 Hz Mud-Tamer GR Telemetry (BusGlueState + RenderCore mute/panic clearing)!
+        let bg = BusGlueState {}
+        let gbl = Vec.filled(n, 0.0f32); let gbr = Vec.filled(n, 0.0f32)
+        for i in 0..n {
+            let v = std.f32.sin(std.f32.TAU * 190.0 * i.to_f32() / sr) * 0.72
+            gbl[i] = v; gbr[i] = v
+        }
+        let _ = bg.process_block_full(sr, 0.2, 1.0, 0.0, 0.0, 0.0, 0.90, mut gbl.items.slice_mut(0u64, n), mut gbr.items.slice_mut(0u64, n))
+        assert(bg.mud_gr_db < -1.0)
+        let _ = bg.process_block_full(sr, 0.2, 1.0, 0.0, 0.0, 0.0, 0.0, mut gbl.items.slice_mut(0u64, n), mut gbr.items.slice_mut(0u64, n))
+        assert(bg.mud_gr_db == 0.0)
+        let pg = requiem_core.Project.boss_battle_metal()
+        pg.master_fx.guitar_bus_mud_tamer = 0.90
+        let cg = RenderCore.new(sr, move pg)
+        cg.playing = true
+        let rbl = Vec.filled(4096u64, 0.0f32); let rbr = Vec.filled(4096u64, 0.0f32)
+        cg.render_block(mut rbl.items.slice_mut(0u64, 4096u64), mut rbr.items.slice_mut(0u64, 4096u64))
+        cg.project.master_fx.guitar_bus_mute = true
+        cg.render_block(mut rbl.items.slice_mut(0u64, 4096u64), mut rbr.items.slice_mut(0u64, 4096u64))
+        assert(cg.guitar_bus_mud_gr_db() == 0.0)
     }
 }
