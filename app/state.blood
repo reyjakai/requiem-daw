@@ -668,6 +668,7 @@ pub struct BrowserFileItem {
 pub struct DawState {
     pub core: requiem_dsp.RenderCore
     pub audio_active: bool = false
+    pub gpu_label: str = "Vulkan 1.3"
     pub audio_in_active: bool = false
     pub input_monitor: bool = false
     pub midi_in_active: bool = false
@@ -1120,7 +1121,7 @@ pub fn DawState.init() -> DawState needs { std.sys.Fs, requiem_native.NativeSys,
     let want_max = load_saved_maximized()
     let midi_tag = if midi_ok { " | MIDI In Active" } else { "" }
     let status = if started {
-        "${proj.name} (${fmt_f1(proj.bpm.to_f32())} BPM) — D3D12 + 44.1 kHz Audio${midi_tag} | Space to Play"
+        "${proj.name} (${fmt_f1(proj.bpm.to_f32())} BPM) — Vulkan 1.3 + 44.1 kHz Audio${midi_tag} | Space to Play"
     } else {
         "${proj.name} (${fmt_f1(proj.bpm.to_f32())} BPM) — Headless/Offline Mode"
     }

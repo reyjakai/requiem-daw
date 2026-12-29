@@ -1,12 +1,12 @@
 # RequiemDAW `v2.0.0`
 
-An obsidian-and-crimson native digital audio workstation written in the **[Blood](https://github.com/anomalyco/blood)** systems programming language (`v0.0.22`) with a zero-dependency **C23** audio, GPU, MIDI I/O, and plugin bridge — engineered from the ground up for **video game music (VGM)**, **retro chiptune**, and **modern metal** production.
+An obsidian-and-crimson native digital audio workstation written in the **[Blood](https://github.com/anomalyco/blood)** systems programming language (`v0.0.26`) with a zero-dependency **C23** audio, GPU, MIDI I/O, and plugin bridge — engineered from the ground up for **video game music (VGM)**, **retro chiptune**, and **modern metal** production.
 
 > See [CHANGELOG.md](CHANGELOG.md) for the full `v2.0.0` release notes.
 
 ## Why RequiemDAW?
 
-- **Single Native Binary, Zero Electron Bloat** — Direct3D 12 + DirectWrite GPU UI (~80 µs median frame submission, 2× Retina DPI typography, custom machined vector knobs, vertical faders, segmented LED VU meters, live **Header Master Oscilloscope**, stereo **Goniometer**, and **Phase Correlation** meter).
+- **Single Native Binary, Zero Electron Bloat, Zero D3D12** — Dynamic **Vulkan 1.3** GPU presentation (`vulkan-1.dll` on Windows / `libvulkan.so.1` on Linux, zero Vulkan SDK required, ClearType DPI typography, custom machined vector knobs, vertical faders, segmented LED VU meters, live **Header Master Oscilloscope**, stereo **Goniometer**, and **Phase Correlation** meter).
 - **VGM + Metal First-Class Tooling** — Go straight from 7/8 progressive metal guitars through a built-in Neural Amp Modeler (`.nam`) and Dual-Cab IR blender to a hardware-accurate **10-voice Sega Genesis `.vgm` v1.70** export in the same DAW.
 - **Portable & Crash-Safe** — **Collect All & Save** project bundles, automatic crash-recovery autosave, and verified open-source sound packs.
 
@@ -78,9 +78,9 @@ An obsidian-and-crimson native digital audio workstation written in the **[Blood
 ## Building & Running
 
 ### Prerequisites
-- **[Blood `v0.0.22+`](https://github.com/anomalyco/blood/releases)** on `PATH`
+- **[Blood `v0.0.26+`](https://github.com/anomalyco/blood/releases)** on `PATH`
 - **LLVM Clang 16+ & `lld`** (`lld-link` on Windows)
-- **Windows 10/11 (x64)** for Direct3D 12 UI + `waveOut`/`waveIn`, or **Linux (x64)** with ALSA/PipeWire (`libasound.so.2`) for cross-platform audio/CLI builds
+- **Windows 10/11 (x64)** for native Vulkan 1.3 UI + `waveOut`/`waveIn`, or **Linux (x64)** with dynamic Vulkan 1.3 (`libvulkan.so.1`) + X11 (`libX11.so.6`) + ALSA/PipeWire (`libasound.so.2`) — zero link-time dev SDKs required
 - Optional: **`ffmpeg`** on `PATH` for MP3 / OGG / FLAC / M4A export
 
 ### Build, Test & Launch
@@ -105,6 +105,6 @@ blood build requiem_app.main -o requiem.exe
 | :--- | :--- |
 | `core/` | Pure-Blood project model, JSON codec, **Collect All & Save** bundler, `.mod`/`.xm` tracker importers, `music_theory` harmonizer/tab exporter, `presets_v2`, `.vgm`/`.dmp`, `.gp5`, `.flp`/`.fst`, `.mid`, `.sfz`, `.prismkit`, and sound pack manifest |
 | `dsp/` | Real-time audio engine, `RequiemSynth`, `phys_model` (Karplus Guitar/Bass & Pipe/Leslie Organ), `studio_fx_v2` (Velvet Hall / Exciter / Vocoder), CryptAmp/CryptBass, Dual-Cab IR convolver, WSOLA stretch, Audio→MIDI, BS.1770-4 LUFS & 4× Sinc True-Peak mastering |
-| `native/` | Zero-dependency C23 bridges for Direct3D 12 + DirectWrite UI, `waveOut`/`waveIn` & ALSA audio, MIDI I/O, VST2/VST3 host, and WaveNet/LSTM `.nam` inference |
+| `native/` | Zero-dependency C23 bridges for dynamic Vulkan 1.3 UI (Windows & Linux), `waveOut`/`waveIn` & ALSA audio, MIDI I/O, VST2/VST3 host, and WaveNet/LSTM `.nam` inference |
 | `app/` | Studio UI, Piano Roll, Guitar Tab Strip, Playlist, Mixer Console, FX Rack, and Export/Bundle workflows |
 | `assets/` | Bundled demo projects and retro 16-bit/8-bit `.prismkit` suites |

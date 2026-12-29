@@ -12,9 +12,9 @@ fn draw_studio(s: DawState, mut v: ui.View<Msg>) {
     let stat_r_st = v.style(ui.Style { color: .Some(c_text_dim()), font: f_micro_mono() })
 
     // Global Studio Keyboard Shortcuts (strictly gated while inline-renaming a track so Space/Esc/Enter/letters never hijack typing!)
-    let ctrl = ui.Mods { ctrl: true }
+    let ctrl = ui.Mods { cmd: true }
     let shift = ui.Mods { shift: true }
-    let csh = ui.Mods { ctrl: true, shift: true }
+    let csh = ui.Mods { cmd: true, shift: true }
     let is_renaming = s.renaming_track_id.is_some()
     let no_modal = !s.any_modal_open() && !is_renaming
     if is_renaming {
@@ -94,9 +94,9 @@ fn draw_studio(s: DawState, mut v: ui.View<Msg>) {
                 v.text("st_msg", s.status_msg, stat_txt_st)
                 let midi_s = if s.midi_in_active { "  |  MIDI IN" } else { "" }
                 let engine_lbl = if s.audio_active {
-                    "Blood v0.0.22  |  D3D12  |  44.1 kHz${midi_s}  |  ${s.core.project.tracks.len()} Tracks  |  ${fmt_f1(s.core.master_lufs)} LUFS"
+                    "Blood v0.0.26  |  ${s.gpu_label}  |  44.1 kHz${midi_s}  |  ${s.core.project.tracks.len()} Tracks  |  ${fmt_f1(s.core.master_lufs)} LUFS"
                 } else {
-                    "Blood v0.0.22  |  D3D12  |  Offline  |  ${s.core.project.tracks.len()} Tracks"
+                    "Blood v0.0.26  |  ${s.gpu_label}  |  Offline  |  ${s.core.project.tracks.len()} Tracks"
                 }
                 v.text("st_eng", engine_lbl, stat_r_st)
             }
@@ -112,8 +112,145 @@ fn draw_studio(s: DawState, mut v: ui.View<Msg>) {
     }
 }
 
+priv struct ReqText {}
+
+priv fn req_char_adv(b: u8, size_pt: f32, face: u8) -> f32 {
+    if face == ui.FACE_MONO || face == ui.FACE_TABULAR_MONO {
+        return size_pt * 0.58
+    }
+    let mul: f32 = if face == ui.FACE_BOLD { 1.12 } else if face == ui.FACE_SEMIBOLD { 1.06 } else { 1.0 }
+    let w: f32 = if b == 32u8 {
+        0.30
+    } else if b == 77u8 || b == 87u8 { // M, W
+        0.86
+    } else if b == 73u8 || b == 105u8 || b == 108u8 || b == 106u8 || b == 46u8 || b == 58u8 || b == 124u8 { // I, i, l, j, ., :, |
+        0.32
+    } else if b == 102u8 || b == 116u8 || b == 114u8 || b == 45u8 || b == 47u8 { // f, t, r, -, /
+        0.38
+    } else if b == 109u8 || b == 119u8 { // m, w
+        0.80
+    } else if b >= 65u8 && b <= 90u8 { // A-Z
+        0.68
+    } else if b >= 48u8 && b <= 57u8 { // 0-9
+        0.56
+    } else {
+        0.54
+    }
+    size_pt * w * mul
+}
+
+priv fn req_measure_span(font: ui.Font, bytes: Vec<u8>, at: u32, len: u32) -> f32 {
+    let sz = font.effective_pt()
+    let start = at.to_u64()
+    let end = std.num.min<u64>(start + len.to_u64(), bytes.len())
+    let w: f32 = 0.0
+    let i = start
+    while i < end {
+        let b = bytes[i]
+        // Count UTF-8 leading bytes only (skip continuation bytes 0x80..0xBF)
+        if (b & 0xC0u8) != 0x80u8 {
+            w += req_char_adv(b, sz, font.face)
+        }
+        i += 1u64
+    }
+    if w > 0.0 { w + 2.0 } else { 0.0 }
+}
+
+impl ui.engine.TextSystem for ReqText {
+    fn line(_t: ReqText, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32) -> ui.engine.GlyphMetrics {
+        let sc = font.effective_scale()
+        let w = req_measure_span(font, bytes, at, len)
+        ui.engine.GlyphMetrics { w, h: 16.0 * sc, base: 12.0 * sc, cap: 9.0 * sc }
+    }
+    fn wrap(_t: ReqText, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32, width: f32) -> ui.engine.GlyphMetrics {
+        let sc = font.effective_scale()
+        let line_h = 16.0 * sc
+        let full_w = req_measure_span(font, bytes, at, len)
+        if !(width > 1.0) || full_w <= width {
+            return ui.engine.GlyphMetrics { w: full_w, h: line_h, base: 12.0 * sc, cap: 9.0 * sc }
+        }
+        let lines = std.f32.ceil(full_w / width)
+        let nlines = if lines < 1.0 { 1.0 } else { lines }
+        ui.engine.GlyphMetrics { w: width, h: line_h * nlines, base: 12.0 * sc, cap: 9.0 * sc }
+    }
+    fn empty(_t: ReqText, font: ui.Font) -> ui.engine.GlyphMetrics {
+        let sc = font.effective_scale()
+        ui.engine.GlyphMetrics { w: 0.0, h: 16.0 * sc, base: 12.0 * sc, cap: 9.0 * sc }
+    }
+}
+
+priv struct VulkanBackend {
+    fb: ui.engine.FrameBuffers
+    dirty: bool = false
+    want_fullscreen: bool = false
+}
+
+impl ui.engine.Backend for VulkanBackend {
+    fn present(mut sh: VulkanBackend, decl: ui.engine.Decl, shown: ui.engine.Shown, _out: ui.engine.Projected, _kind: ui.engine.FrameKind) {
+        sh.fb.ensure_for(decl, shown)
+        ui.engine.encode_gpu(decl, shown, .Dark, mut sh.fb)
+        sh.dirty = true
+    }
+    fn access(mut _sh: VulkanBackend, _a: ui.engine.Access) {}
+    fn fullscreen(mut sh: VulkanBackend) { sh.want_fullscreen = true }
+    fn projects_paint() -> bool { false }
+}
+
+priv fn pump_vulkan_input(
+    mut scene: ui.Scene<Msg>,
+    mut state: DawState,
+    mut drv: ui.engine.InputDriver,
+    move first: ui.engine.Pump<Msg>,
+) needs { std.sys.Fs, requiem_native.NativeSys, requiem_core.VstHost, requiem_core.NamHost } {
+    let p = move first
+    loop {
+        match move p {
+            .Done => break
+            .Draw => {
+                draw_studio(state, mut scene.draft)
+                p = drv.after_draw(mut scene)
+            }
+            .On { msg } => {
+                let sink = ui.dispatch_prepare(mut scene)
+                state.handle(move msg, mut sink)
+                ui.dispatch_enqueue(mut scene, move sink)
+                p = drv.after_on(mut scene)
+            }
+        }
+    }
+}
+
+priv fn build_input_meta(ev: ui.engine.HostEvent) -> ui.engine.InputMeta {
+    if ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP {
+        ui.engine.InputMeta {
+            button: ui.engine.button_from_mods(ev.mods),
+            mods: ui.engine.mac_mods(ev.mods),
+            time_ns: ev.t_ns,
+        }
+    } else if ev.kind == ui.engine.EV_MOVE || ev.kind == ui.engine.EV_SCROLL {
+        ui.engine.InputMeta { mods: ui.engine.mac_mods(ev.mods), time_ns: ev.t_ns }
+    } else if ev.kind == ui.engine.EV_KEY {
+        ui.engine.InputMeta {
+            mods: ui.engine.mac_mods(ev.mods),
+            time_ns: ev.t_ns,
+            repeat: (ev.mods & ui.engine.MOD_REPEAT) != 0u32,
+        }
+    } else if ev.kind == ui.engine.EV_TEXT {
+        let sc: u32 = if ev.b > 0 { ev.b.to_u32() } else { 0u32 }
+        ui.engine.InputMeta {
+            mods: ui.engine.mac_mods(ev.mods),
+            time_ns: ev.t_ns,
+            text_scalar: sc,
+            repeat: (ev.mods & ui.engine.MOD_REPEAT) != 0u32,
+            from_text: true,
+        }
+    } else {
+        ui.engine.InputMeta { time_ns: ev.t_ns }
+    }
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, requiem_native.NativeSys, requiem_native.LiveVstHost, requiem_native.LiveNamHost } {
+    provide { std.sys.Host, requiem_native.NativeSys, requiem_native.LiveVstHost, requiem_native.LiveNamHost } {
         let args = std.os.args()
         for i in 0..args.len() {
             if args[i] == "--render-wav" && i + 1u64 < args.len() {
@@ -1547,65 +1684,112 @@ pub fn main() -> u8 {
             requiem_native.audio_stop()
         }
 
-        let r = ui.app.Runner.open<ui.app.Main, Msg>()
-        defer r.close()
-        let opened = false
-        let clean = true
-        defer { if !clean { r.abort_turn() } }
+        let vk_smoke_path: Option<str> = .None
+        for i in 0..args.len() {
+            if args[i] == "--vk-smoke" && i + 1u64 < args.len() {
+                vk_smoke_path = .Some(args[i + 1u64].clone())
+            }
+        }
 
-        while !r.should_exit() {
-            clean = false
-            r.sh.clear()
-            r.sh.window(ui.app.MAIN, "REQUIEM — Obsidian Studio DAW (Blood)", 1520.0, 920.0)
-            r.sh.every("audio_tick", std.time.millis(12), Msg.AudioTick)
-            r.reconcile_windows()
-            if !opened {
-                if !r.is_open(ui.app.MAIN) {
-                    clean = true
-                    return 2u8
+        let win_h = requiem_native.ui_open(1520u32, 920u32, "REQUIEM — Obsidian Studio DAW (Blood + Vulkan)", state.want_maximized)
+        if win_h == 0u64 {
+            return 2u8
+        }
+        defer requiem_native.ui_close(win_h)
+
+        state.gpu_label = requiem_native.ui_gpu_name(win_h)
+        let (init_w, init_h) = requiem_native.ui_size_pt(win_h)
+        let scene = ui.Scene.open<Msg>(16384u64, init_w, init_h)
+        scene.set_pixel_scale(requiem_native.ui_scale(win_h))
+        let backend = VulkanBackend { fb: ui.engine.FrameBuffers.new() }
+        let text = ReqText {}
+
+        let ev_buf = Vec.filled(64u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+        let pointer_x: f32 = 0.0
+        let pointer_y: f32 = 0.0
+        let serial: u64 = 1u64
+        let last_audio_ms: u64 = requiem_native.monotonic_ms()
+        let last_idle_draw_ms: u64 = last_audio_ms
+        let smoke_frames: u32 = 0u32
+
+        loop {
+            let _ = scene.step_with(state, mut backend, text) { s, mut v => draw_studio(s, mut v) }
+            if backend.want_fullscreen {
+                backend.want_fullscreen = false
+                requiem_native.ui_toggle_fullscreen(win_h)
+            }
+            if backend.dirty {
+                backend.dirty = false
+                let ftxt: [u8] = if backend.fb.text.len() > 0u64 {
+                    backend.fb.text.view_of()
+                } else {
+                    scene.slab.v.decl.bytes.view_of()
                 }
-                opened = true
-                if state.want_maximized {
-                    requiem_native.maximize_window()
+                let _ = requiem_native.ui_present(
+                    win_h,
+                    backend.fb.quads.view_of(),
+                    backend.fb.tris.view_of(),
+                    backend.fb.strokes.view_of(),
+                    backend.fb.runs.view_of(),
+                    backend.fb.clips.view_of(),
+                    ftxt,
+                )
+                if vk_smoke_path is .Some(sp) {
+                    smoke_frames += 1u32
+                    if smoke_frames >= 3u32 {
+                        let _ = requiem_native.ui_save_bmp(win_h, sp)
+                        let _ = std.sys.Stdio.write_out(std.bytes.of_str("Vulkan Smoke OK: ${state.gpu_label} -> ${sp}\n").view_of()) catch { _ => () }
+                        return 0u8
+                    }
+                    scene.invalidate()
                 }
             }
-            let pump = r.begin_pre_shell()
-            loop {
-                match move pump {
-                    .Done => {
-                        if r.is_post_route() { break }
-                        if r.check_quit_after_step() {
-                            clean = true
-                            return 0u8
-                        }
-                        let qp = r.maybe_queue_quit()
-                        if !(qp is .Done) {
-                            pump = move qp
-                            continue
-                        }
-                        r.reconcile_wakes()
-                        r.begin_post_route()
-                        pump = r.poll_and_begin_route()
-                    }
-                    .Draw { slot } => {
-                        let leased = r.take_slot(slot)
-                        if move leased is .Some(lw) {
-                            defer r.restore_slot(slot, move lw)
-                            draw_studio(state, mut lw.session.scene.draft)
-                        }
-                        pump = r.after_draw()
-                    }
-                    .On { slot, msg } => {
-                        let sink = r.begin_on_any(slot)
-                        state.handle(move msg, mut sink)
-                        pump = r.end_on_any(slot, move sink)
-                    }
-                    .ShellChange { .. } => {
-                        pump = .Done
+
+            if scene.quit {
+                return 0u8
+            }
+
+            let wait_ms: u32 = if state.core.playing { 8u32 } else { 12u32 }
+            let ev_n = requiem_native.ui_poll(win_h, wait_ms, mut ev_buf.items.slice_mut(0u64, 64u64))
+            let had_input = ev_n > 0u64
+            for ei in 0..ev_n {
+                let ev = ev_buf[ei]
+                if ev.kind == ui.engine.EV_QUIT {
+                    return 0u8
+                }
+                if ev.kind == ui.engine.EV_MOVE || ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP {
+                    pointer_x = ev.a.to_f32() / 16.0
+                    pointer_y = ev.b.to_f32() / 16.0
+                }
+                if ev.kind == ui.engine.EV_RESIZE {
+                    scene.set_pixel_scale(requiem_native.ui_scale(win_h))
+                }
+                if ev.kind == ui.engine.EV_KEY && (ev.mods & 1u32) != 0u32 && (ev.a == 118 || ev.a == 86) {
+                    scene.clipboard = requiem_native.ui_clipboard_get()
+                }
+                if ev.input(pointer_x, pointer_y) is .Some(inp) {
+                    let meta = build_input_meta(ev)
+                    let (drv, first) = ui.engine.InputDriver.begin_input_with_meta(mut scene, inp, serial, meta)
+                    serial += 1u64
+                    pump_vulkan_input(mut scene, mut state, mut drv, move first)
+                    if scene.clipboard_dirty {
+                        requiem_native.ui_clipboard_set(scene.clipboard)
+                        scene.clipboard_dirty = false
                     }
                 }
             }
-            clean = true
+
+            let now_ms = requiem_native.monotonic_ms()
+            if now_ms >= last_audio_ms + 12u64 {
+                last_audio_ms = now_ms
+                let sink = ui.dispatch_prepare(mut scene)
+                state.handle(Msg.AudioTick, mut sink)
+                ui.dispatch_enqueue(mut scene, move sink)
+                if state.core.playing || had_input || now_ms >= last_idle_draw_ms + 66u64 {
+                    last_idle_draw_ms = now_ms
+                    scene.invalidate()
+                }
+            }
         }
         0u8
     }

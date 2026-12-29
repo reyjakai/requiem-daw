@@ -19,7 +19,7 @@ jobs:
       - name: Install Blood Toolchain
         shell: pwsh
         run: |
-          $tag = "v0.0.22"
+          $tag = "v0.0.26"
           $url = "https://github.com/anomalyco/blood/releases/download/$tag/blood-$tag-x86_64-pc-windows-msvc.zip"
           Invoke-WebRequest -Uri $url -OutFile blood.zip
           Expand-Archive -Path blood.zip -DestinationPath "$env:RUNNER_TEMP\blood" -Force
@@ -55,8 +55,8 @@ jobs:
       - name: Install System Dependencies & Blood Toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang lld libasound2-dev libx11-dev libvulkan-dev
-          TAG="v0.0.22"
+          sudo apt-get install -y clang lld
+          TAG="v0.0.26"
           curl -fsSL "https://github.com/anomalyco/blood/releases/download/${TAG}/blood-${TAG}-x86_64-unknown-linux-gnu.tar.gz" -o blood.tar.gz
           mkdir -p "$RUNNER_TEMP/blood"
           tar -xzf blood.tar.gz -C "$RUNNER_TEMP/blood"

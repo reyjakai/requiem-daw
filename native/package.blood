@@ -3,25 +3,26 @@ Package {
     version: "0.1.0"
     deps: [
         Dep { name: "requiem_core" }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
     ]
     ffi: .Some { value: Ffi {
         symbols: ["req_*"]
         windows: Link {
-            c_sources: ["c/requiem_win.c", "c/requiem_vst.c", "c/requiem_nam.c", "c/requiem_net.c"]
+            c_sources: ["c/requiem_win.c", "c/requiem_vst.c", "c/requiem_nam.c", "c/requiem_net.c", "c/requiem_vk.c", "c/requiem_vk_win.c"]
             include_dirs: ["c"]
-            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE"]
-            libs: ["winmm", "comdlg32", "ole32", "user32", "shell32", "advapi32", "winhttp"]
+            c_flags: ["-std=c23", "-O3", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DVK_USE_PLATFORM_WIN32_KHR", "-DVK_NO_PROTOTYPES"]
+            libs: ["winmm", "comdlg32", "ole32", "user32", "gdi32", "dwmapi", "shell32", "advapi32", "winhttp"]
         }
         linux: Link {
-            c_sources: ["c/requiem_unix.c", "c/requiem_nam.c", "c/requiem_net.c"]
+            c_sources: ["c/requiem_unix.c", "c/requiem_nam.c", "c/requiem_net.c", "c/requiem_vk_linux.c"]
             include_dirs: ["c"]
-            c_flags: ["-std=c23"]
+            c_flags: ["-std=c23", "-O3", "-DVK_NO_PROTOTYPES"]
             libs: ["m", "dl", "pthread"]
         }
         macos: Link {
-            c_sources: ["c/requiem_unix.c", "c/requiem_nam.c", "c/requiem_net.c"]
+            c_sources: ["c/requiem_unix.c", "c/requiem_nam.c", "c/requiem_net.c", "c/requiem_vk_linux.c"]
             include_dirs: ["c"]
-            c_flags: ["-std=c23"]
+            c_flags: ["-std=c23", "-O3"]
         }
     } }
 }
